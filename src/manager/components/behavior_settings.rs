@@ -227,7 +227,7 @@ fn behavior_settings(
         ui,
         &mut profile.thumbnail_pixmap_render_path,
         "Enable Pixmap Render Path for Previews",
-        "May fix preview windows on some distributions, desktop environments, or window managers.",
+        "Stage the full window, including child surfaces, into a pixmap before scaling the preview.",
         action,
     );
 

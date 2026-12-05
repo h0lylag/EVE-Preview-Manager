@@ -31,6 +31,14 @@ enum RenderSource {
     StagedPixmap,
 }
 
+fn default_render_source(pixmap_render_path_enabled: bool) -> RenderSource {
+    if pixmap_render_path_enabled {
+        RenderSource::StagedPixmap
+    } else {
+        RenderSource::Window
+    }
+}
+
 fn resolve_render_source(source: &str, source_window: Window) -> Result<RenderSource> {
     let source = source.to_lowercase();
     if source == "staged-pixmap" {
@@ -652,15 +660,11 @@ impl<'a> ThumbnailRenderer<'a> {
             return Ok(false);
         }
 
-        let default_source = if self.pixmap_render_path_enabled {
-            "pixmap"
-        } else {
-            "window"
+        let render_source = match std::env::var("EPM_RENDER_SOURCE") {
+            Ok(render_source) => resolve_render_source(&render_source, self.src)?,
+            Err(_) => default_render_source(self.pixmap_render_path_enabled),
         };
-        let render_source = std::env::var("EPM_RENDER_SOURCE")
-            .unwrap_or_else(|_| default_source.to_string())
-            .to_lowercase();
-        let source_picture = match resolve_render_source(&render_source, self.src)? {
+        let source_picture = match render_source {
             RenderSource::Window => self.src_picture,
             RenderSource::Pixmap => {
                 self.ensure_named_source_pixmap(character_name, src_width, src_height)?
@@ -1512,7 +1516,13 @@ impl Drop for ThumbnailRenderer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RenderSource, resolve_render_source};
+    use super::{RenderSource, default_render_source, resolve_render_source};
+
+    #[test]
+    fn pixmap_setting_defaults_to_staged_capture() {
+        assert_eq!(default_render_source(true), RenderSource::StagedPixmap);
+        assert_eq!(default_render_source(false), RenderSource::Window);
+    }
 
     #[test]
     fn staged_pixmap_source_can_be_limited_to_one_window() {
