@@ -546,8 +546,8 @@ impl<'a> Thumbnail<'a> {
                 crate::common::types::PreviewMode::Live => {
                     // `renderer.update` returns `Ok(false)` when the source is
                     // unmapped or the window is not yet sized and the capture
-                    // was skipped. We discard the bool — the thumbnail keeps
-                    // its current content and the next event will retry.
+                    // was skipped. Keep the frozen base, but still apply a
+                    // freshly rebuilt overlay for explicit style invalidations.
                     let character_name = self.effective_character_name().to_string();
                     let dimensions = self.dimensions;
                     self.renderer
@@ -556,7 +556,9 @@ impl<'a> Thumbnail<'a> {
                             self.source_kind,
                             self.live_character_name(),
                         ));
-                    let _ = self.renderer.update(&character_name, dimensions)?;
+                    if !self.renderer.update(&character_name, dimensions)? {
+                        self.renderer.overlay(&character_name, dimensions)?;
+                    }
                 }
                 crate::common::types::PreviewMode::Static { color } => {
                     let color_u32 = crate::manager::utils::parse_hex_color(color)
