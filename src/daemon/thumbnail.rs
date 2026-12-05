@@ -179,6 +179,7 @@ impl<'a> Thumbnail<'a> {
             "Creating thumbnail"
         );
 
+        let damage_metrics = DamageMetrics::new_if_enabled();
         let renderer = ThumbnailRenderer::new(
             ctx,
             source_kind,
@@ -191,6 +192,7 @@ impl<'a> Thumbnail<'a> {
             x,
             y,
             dimensions,
+            damage_metrics.is_some(),
         )?;
 
         let mut thumbnail = Self {
@@ -204,7 +206,7 @@ impl<'a> Thumbnail<'a> {
             preview_mode,
             dimensions,
             current_position: Position::new(x, y),
-            damage_metrics: DamageMetrics::new_if_enabled(),
+            damage_metrics,
             renderer,
         };
         thumbnail.reconcile_visibility(display_config)?;
@@ -279,6 +281,10 @@ impl<'a> Thumbnail<'a> {
     /// Returns the DAMAGE extension object ID tracking the source window.
     pub fn damage(&self) -> Damage {
         self.renderer.damage
+    }
+
+    pub fn output_damage(&self) -> Option<Damage> {
+        self.renderer.output_damage
     }
 
     /// Returns the parent window ID, if known.

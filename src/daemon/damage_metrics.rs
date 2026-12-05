@@ -17,6 +17,7 @@ struct Counts {
     live_unavailable: u64,
     errors: u64,
     handler_time: Duration,
+    output_damage_notifications: u64,
     expose_update_attempts: u64,
     expose_errors: u64,
 }
@@ -31,8 +32,11 @@ impl DamageMetrics {
     // The application's tracing filter is fixed at startup. Disabled previews initialize no
     // counter state and never read the clock on the damage path.
     pub(super) fn new_if_enabled() -> Option<Self> {
-        tracing::enabled!(target: "epm_damage_metrics", tracing::Level::DEBUG)
-            .then(|| Self::new(Instant::now()))
+        if !tracing::enabled!(target: "epm_damage_metrics", tracing::Level::DEBUG) {
+            return None;
+        }
+        tracing::debug!(target: "epm_damage_metrics", "Damage metrics enabled");
+        Some(Self::new(Instant::now()))
     }
 
     fn new(now: Instant) -> Self {
@@ -61,6 +65,10 @@ impl DamageMetrics {
         self.counts.expose_errors += u64::from(failed);
     }
 
+    pub(super) fn record_output_damage(&mut self) {
+        self.counts.output_damage_notifications += 1;
+    }
+
     fn take_interval(&mut self, now: Instant) -> Option<(Duration, Counts)> {
         let interval = now.duration_since(self.since);
         if interval < REPORT_INTERVAL {
@@ -85,6 +93,7 @@ impl DamageMetrics {
             live_unavailable = counts.live_unavailable,
             errors = counts.errors,
             handler_us = counts.handler_time.as_micros() as u64,
+            output_damage_notifications = counts.output_damage_notifications,
             expose_update_attempts = counts.expose_update_attempts,
             expose_errors = counts.expose_errors,
             "Damage pipeline interval");
@@ -109,6 +118,7 @@ mod tests {
         ] {
             metrics.record_damage(outcome, Duration::from_micros(7));
         }
+        metrics.record_output_damage();
         metrics.record_expose(false);
         metrics.record_expose(true);
         let (interval, counts) = metrics.take_interval(start + REPORT_INTERVAL).unwrap();
@@ -121,6 +131,7 @@ mod tests {
         assert_eq!(counts.live_unavailable, 1);
         assert_eq!(counts.errors, 1);
         assert_eq!(counts.handler_time, Duration::from_micros(42));
+        assert_eq!(counts.output_damage_notifications, 1);
         assert_eq!(counts.expose_update_attempts, 2);
         assert_eq!(counts.expose_errors, 1);
         assert_eq!(metrics.counts, Counts::default());

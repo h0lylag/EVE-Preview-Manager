@@ -24,6 +24,39 @@ use super::font::FontRenderer;
 use super::overlay::{OverlayIdentity, OverlayRenderer};
 use crate::config::DisplayConfig;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderSource {
+    Window,
+    Pixmap,
+    StagedPixmap,
+}
+
+fn resolve_render_source(source: &str, source_window: Window) -> Result<RenderSource> {
+    let source = source.to_lowercase();
+    if source == "staged-pixmap" {
+        return Ok(RenderSource::StagedPixmap);
+    }
+    if let Some(target) = source.strip_prefix("staged-pixmap:") {
+        let target = target
+            .parse::<Window>()
+            .context("EPM_RENDER_SOURCE staged-pixmap target must be a decimal X11 window ID")?;
+        return Ok(if target == source_window {
+            RenderSource::StagedPixmap
+        } else {
+            RenderSource::Window
+        });
+    }
+
+    match source.as_str() {
+        "window" => Ok(RenderSource::Window),
+        "pixmap" => Ok(RenderSource::Pixmap),
+        other => anyhow::bail!(
+            "Unsupported EPM_RENDER_SOURCE '{}'; expected 'window', 'pixmap', or 'staged-pixmap[:WINDOW_ID]'",
+            other
+        ),
+    }
+}
+
 #[derive(Debug)]
 /// Handles low-level X11 window creation, rendering, and resource management.
 ///
@@ -42,6 +75,8 @@ pub struct ThumbnailRenderer<'a> {
     pub parent: Option<Window>,
     /// The DAMAGE extension handle used to track updates to the source window.
     pub damage: Damage,
+    /// Optional DAMAGE handle used to observe updates to the thumbnail window.
+    pub output_damage: Option<Damage>,
     root: Window,
 
     // === X11 Render Resources (private, owned resources) ===
@@ -50,6 +85,7 @@ pub struct ThumbnailRenderer<'a> {
     render_filter: &'static str,
     pixmap_render_path_enabled: bool,
     source_pixmap: Option<(Pixmap, Picture, u16, u16, String)>,
+    staging_pixmap: Option<(Pixmap, Picture, u16, u16)>,
     source_pixmap_stale: bool,
     composite_version_queried: bool,
     source_redirected: bool,
@@ -320,6 +356,24 @@ impl<'a> ThumbnailRenderer<'a> {
         Ok(damage)
     }
 
+    fn create_output_damage_tracking(
+        ctx: &AppContext,
+        window: Window,
+        character_name: &str,
+    ) -> Result<Damage> {
+        let damage = ctx
+            .conn
+            .generate_id()
+            .context("Failed to generate ID for output damage tracking")?;
+        ctx.conn
+            .damage_create(damage, window, DamageReportLevel::NON_EMPTY)
+            .context(format!(
+                "Failed to create output damage tracking for '{}'",
+                character_name
+            ))?;
+        Ok(damage)
+    }
+
     /// Creates a new `ThumbnailRenderer`.
     ///
     /// # Arguments
@@ -346,6 +400,7 @@ impl<'a> ThumbnailRenderer<'a> {
         x: i16,
         y: i16,
         dimensions: Dimensions,
+        track_output_damage: bool,
     ) -> Result<Self> {
         // Create window and setup properties
         let window = Self::create_window(ctx, character_name, x, y, dimensions)?;
@@ -412,6 +467,9 @@ impl<'a> ThumbnailRenderer<'a> {
 
         // Setup damage tracking
         let damage = Self::create_damage_tracking(ctx, src, character_name)?;
+        let output_damage = track_output_damage
+            .then(|| Self::create_output_damage_tracking(ctx, window, character_name))
+            .transpose()?;
 
         let renderer = Self {
             // X11 Window Handles
@@ -445,6 +503,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 }
             },
             damage,
+            output_damage,
             root: ctx.screen.root,
 
             // X11 Render Resources
@@ -453,6 +512,7 @@ impl<'a> ThumbnailRenderer<'a> {
             render_filter,
             pixmap_render_path_enabled: display_config.pixmap_render_path_enabled,
             source_pixmap: None,
+            staging_pixmap: None,
             source_pixmap_stale: false,
             composite_version_queried: false,
             source_redirected: false,
@@ -600,13 +660,14 @@ impl<'a> ThumbnailRenderer<'a> {
         let render_source = std::env::var("EPM_RENDER_SOURCE")
             .unwrap_or_else(|_| default_source.to_string())
             .to_lowercase();
-        let source_picture = match render_source.as_str() {
-            "window" => self.src_picture,
-            "pixmap" => self.ensure_named_source_pixmap(character_name, src_width, src_height)?,
-            other => anyhow::bail!(
-                "Unsupported EPM_RENDER_SOURCE '{}'; expected 'window' or 'pixmap'",
-                other
-            ),
+        let source_picture = match resolve_render_source(&render_source, self.src)? {
+            RenderSource::Window => self.src_picture,
+            RenderSource::Pixmap => {
+                self.ensure_named_source_pixmap(character_name, src_width, src_height)?
+            }
+            RenderSource::StagedPixmap => {
+                self.stage_source_window(character_name, src_width, src_height, geom.depth)?
+            }
         };
 
         // Legacy transform-based path (known to leave a black band in some setups).
@@ -646,6 +707,155 @@ impl<'a> ThumbnailRenderer<'a> {
         self.debug_capture(character_name, dimensions, src_width, src_height);
 
         Ok(true)
+    }
+
+    fn ensure_staging_pixmap(
+        &mut self,
+        character_name: &str,
+        width: u16,
+        height: u16,
+        depth: u8,
+    ) -> Result<Picture> {
+        if let Some((_, picture, current_width, current_height)) = self.staging_pixmap
+            && current_width == width
+            && current_height == height
+        {
+            return Ok(picture);
+        }
+
+        let pixmap = self
+            .conn
+            .generate_id()
+            .context("Failed to generate staging pixmap ID")?;
+        self.conn
+            .create_pixmap(depth, pixmap, self.src, width, height)
+            .context(format!(
+                "Failed to create staging pixmap for '{}'",
+                character_name
+            ))?
+            .check()
+            .context(format!(
+                "Failed to allocate staging pixmap for '{}'",
+                character_name
+            ))?;
+
+        let picture = self
+            .conn
+            .generate_id()
+            .context("Failed to generate staging picture ID")?;
+        let create_picture = self
+            .conn
+            .render_create_picture(
+                picture,
+                pixmap,
+                self.src_format,
+                &CreatePictureAux::new().repeat(Repeat::PAD),
+            )
+            .context(format!(
+                "Failed to create staging picture for '{}'",
+                character_name
+            ))?;
+        if let Err(error) = create_picture.check() {
+            if let Err(cleanup_error) = self.conn.free_pixmap(pixmap) {
+                error!(pixmap, error = %cleanup_error, "Failed to free rejected staging pixmap");
+            }
+            return Err(error).context(format!(
+                "Failed to create staging picture for '{}'",
+                character_name
+            ));
+        }
+
+        let set_filter = self
+            .conn
+            .render_set_picture_filter(picture, self.render_filter.as_bytes(), &[])
+            .context(format!(
+                "Failed to set filter on staging picture for '{}'",
+                character_name
+            ))?;
+        if let Err(error) = set_filter.check() {
+            if let Err(cleanup_error) = self.conn.render_free_picture(picture) {
+                error!(picture, error = %cleanup_error, "Failed to free rejected staging picture");
+            }
+            if let Err(cleanup_error) = self.conn.free_pixmap(pixmap) {
+                error!(pixmap, error = %cleanup_error, "Failed to free rejected staging pixmap");
+            }
+            return Err(error).context(format!(
+                "Failed to set filter on staging picture for '{}'",
+                character_name
+            ));
+        }
+
+        if let Some((previous_pixmap, previous_picture, _, _)) = self
+            .staging_pixmap
+            .replace((pixmap, picture, width, height))
+        {
+            if let Err(error) = self.conn.render_free_picture(previous_picture) {
+                error!(
+                    picture = previous_picture,
+                    error = %error,
+                    "Failed to free previous staging picture"
+                );
+            }
+            if let Err(error) = self.conn.free_pixmap(previous_pixmap) {
+                error!(
+                    pixmap = previous_pixmap,
+                    error = %error,
+                    "Failed to free previous staging pixmap"
+                );
+            }
+        }
+
+        info!(
+            source_window = self.src,
+            pixmap,
+            width,
+            height,
+            character = %character_name,
+            "Created staging pixmap for INCLUDE_INFERIORS rendering"
+        );
+        Ok(picture)
+    }
+
+    fn stage_source_window(
+        &mut self,
+        character_name: &str,
+        width: u16,
+        height: u16,
+        depth: u8,
+    ) -> Result<Picture> {
+        let staging_picture = self.ensure_staging_pixmap(character_name, width, height, depth)?;
+        let identity_transform = Transform {
+            matrix11: to_fixed(1.0),
+            matrix22: to_fixed(1.0),
+            matrix33: to_fixed(1.0),
+            ..Default::default()
+        };
+        self.conn
+            .render_set_picture_transform(self.src_picture, identity_transform)
+            .context(format!(
+                "Failed to reset source transform before staging '{}'",
+                character_name
+            ))?;
+        self.conn
+            .render_composite(
+                PictOp::SRC,
+                self.src_picture,
+                0u32,
+                staging_picture,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                width,
+                height,
+            )
+            .context(format!(
+                "Failed to stage source window with inferior windows for '{}'",
+                character_name
+            ))?;
+        Ok(staging_picture)
     }
 
     fn ensure_named_source_pixmap(
@@ -1232,6 +1442,15 @@ impl Drop for ThumbnailRenderer<'_> {
         if let Err(e) = self.conn.damage_destroy(self.damage) {
             error!(damage = self.damage, error = %e, "Failed to destroy damage");
         }
+        if let Some(output_damage) = self.output_damage
+            && let Err(e) = self.conn.damage_destroy(output_damage)
+        {
+            error!(
+                damage = output_damage,
+                error = %e,
+                "Failed to destroy output damage"
+            );
+        }
 
         // OverlayRenderer Drop will handle overlay resources
 
@@ -1241,6 +1460,15 @@ impl Drop for ThumbnailRenderer<'_> {
                 error = %e,
                 "Failed to free source picture"
             );
+        }
+
+        if let Some((pixmap, picture, _, _)) = self.staging_pixmap {
+            if let Err(e) = self.conn.render_free_picture(picture) {
+                error!(picture, error = %e, "Failed to free staging picture");
+            }
+            if let Err(e) = self.conn.free_pixmap(pixmap) {
+                error!(pixmap, error = %e, "Failed to free staging pixmap");
+            }
         }
 
         if let Some((pixmap, picture, _, _, _)) = self.source_pixmap {
@@ -1279,5 +1507,35 @@ impl Drop for ThumbnailRenderer<'_> {
         if let Err(e) = self.conn.flush() {
             error!(error = %e, "Failed to flush X11 connection during cleanup");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RenderSource, resolve_render_source};
+
+    #[test]
+    fn staged_pixmap_source_can_be_limited_to_one_window() {
+        assert_eq!(
+            resolve_render_source("staged-pixmap:155189249", 155189249).unwrap(),
+            RenderSource::StagedPixmap
+        );
+        assert_eq!(
+            resolve_render_source("staged-pixmap:155189249", 163577857).unwrap(),
+            RenderSource::Window
+        );
+    }
+
+    #[test]
+    fn staged_pixmap_source_without_target_selects_all_windows() {
+        assert_eq!(
+            resolve_render_source("staged-pixmap", 155189249).unwrap(),
+            RenderSource::StagedPixmap
+        );
+    }
+
+    #[test]
+    fn staged_pixmap_source_rejects_non_numeric_target() {
+        assert!(resolve_render_source("staged-pixmap:invalid", 155189249).is_err());
     }
 }
