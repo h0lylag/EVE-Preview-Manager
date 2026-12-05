@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -49,6 +50,86 @@ struct DaemonResources<'a> {
     sources: SourceRegistry,
     eve_clients: HashMap<Window, Thumbnail<'a>>,
     group_drag: GroupDragState,
+}
+
+#[derive(Default)]
+struct EventBatchCounts {
+    batches: u64,
+    events: u64,
+    duration_limit_hits: u64,
+    event_limit_hits: u64,
+    max_events: u64,
+    total_batch_time: Duration,
+    max_batch_time: Duration,
+    total_flush_time: Duration,
+    flush_errors: u64,
+}
+
+struct EventBatchMetrics {
+    since: Instant,
+    counts: EventBatchCounts,
+}
+
+impl EventBatchMetrics {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            counts: EventBatchCounts::default(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        events: u64,
+        batch_time: Duration,
+        duration_limited: bool,
+        batch_full: bool,
+        flush_time: Duration,
+        flush_failed: bool,
+    ) {
+        self.counts.batches += 1;
+        self.counts.events += events;
+        self.counts.duration_limit_hits += u64::from(duration_limited);
+        self.counts.event_limit_hits += u64::from(batch_full && !duration_limited);
+        self.counts.max_events = self.counts.max_events.max(events);
+        self.counts.total_batch_time += batch_time;
+        self.counts.max_batch_time = self.counts.max_batch_time.max(batch_time);
+        self.counts.total_flush_time += flush_time;
+        self.counts.flush_errors += u64::from(flush_failed);
+    }
+
+    fn report_if_due(&mut self, now: Instant) {
+        const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+        let interval = now.duration_since(self.since);
+        if interval < REPORT_INTERVAL {
+            return;
+        }
+
+        let counts = std::mem::take(&mut self.counts);
+        self.since = now;
+        let average_batch_us = if counts.batches == 0 {
+            0
+        } else {
+            (counts.total_batch_time.as_micros() / u128::from(counts.batches)) as u64
+        };
+        let average_flush_us = if counts.batches == 0 {
+            0
+        } else {
+            (counts.total_flush_time.as_micros() / u128::from(counts.batches)) as u64
+        };
+        tracing::debug!(target: "epm_damage_metrics",
+            interval_ms = interval.as_millis() as u64,
+            batches = counts.batches,
+            events = counts.events,
+            duration_limit_hits = counts.duration_limit_hits,
+            event_limit_hits = counts.event_limit_hits,
+            max_events = counts.max_events,
+            average_batch_us,
+            max_batch_us = counts.max_batch_time.as_micros() as u64,
+            average_flush_us,
+            flush_errors = counts.flush_errors,
+            "X11 event batch interval");
+    }
 }
 
 fn restore_interrupted_group_drag(
@@ -517,6 +598,9 @@ async fn run_event_loop(
     tokio::pin!(focus_timer);
     let mut armed_deadline = None;
     let mut reconcile_startup = true;
+    let batch_metrics_enabled =
+        tracing::enabled!(target: "epm_damage_metrics", tracing::Level::DEBUG);
+    let mut batch_metrics = EventBatchMetrics::new();
 
     loop {
         let mut batch_full = true;
@@ -554,8 +638,17 @@ async fn run_event_loop(
                 reconcile_startup = false;
             }
 
-            // Bound each batch so continuous damage/input cannot starve focus deadlines.
+            // Bound each batch by both event count and duration so continuous damage/input
+            // cannot starve focus deadlines or async control work.
+            const MAX_BATCH_DURATION: Duration = Duration::from_millis(100);
+            let batch_start = Instant::now();
+            let mut batch_events = 0;
+            let mut duration_limited = false;
             for _ in 0..256 {
+                if batch_start.elapsed() >= MAX_BATCH_DURATION {
+                    duration_limited = true;
+                    break;
+                }
                 let Some(event) = ctx
                     .conn
                     .poll_for_event()
@@ -564,6 +657,7 @@ async fn run_event_loop(
                     batch_full = false;
                     break;
                 };
+                batch_events += 1;
                 // Scope the mutable borrows for event handling
                 {
                     let mut context = EventContext {
@@ -586,7 +680,19 @@ async fn run_event_loop(
             }
 
             // Flush any pending requests to X server
-            let _ = ctx.conn.flush();
+            let flush_start = Instant::now();
+            let flush_result = ctx.conn.flush();
+            if batch_metrics_enabled {
+                batch_metrics.record(
+                    batch_events,
+                    batch_start.elapsed(),
+                    duration_limited,
+                    batch_full,
+                    flush_start.elapsed(),
+                    flush_result.is_err(),
+                );
+                batch_metrics.report_if_due(Instant::now());
+            }
         }
 
         // Sync allowed windows with backend
@@ -1393,13 +1499,14 @@ mod tests {
         );
         reply
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|bytes| {
-                let bytes = bytes.try_into().unwrap();
                 let pixel = if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
-                    u32::from_le_bytes(bytes)
+                    u32::from_le_bytes(*bytes)
                 } else {
-                    u32::from_be_bytes(bytes)
+                    u32::from_be_bytes(*bytes)
                 };
                 pixel & 0xFFFFFF
             })
@@ -1908,7 +2015,7 @@ mod tests {
                         .sources
                         .register(src, TrackedSource::from(identity.clone()));
                     let display = resources.config.build_display_config();
-                    let thumbnail = Thumbnail::new(
+                    let mut thumbnail = Thumbnail::new(
                         render_ctx,
                         identity.kind,
                         identity.name.clone(),

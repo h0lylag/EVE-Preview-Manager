@@ -243,6 +243,8 @@ pub struct Profile {
     pub thumbnail_preserve_position_on_swap: bool,
     /// When an EVE client logs out, keep showing the last known character name in its thumbnail label
     pub thumbnail_show_logged_out_character_name: bool,
+    /// Use the Composite named-pixmap source instead of the production window-source path
+    pub thumbnail_pixmap_render_path: bool,
 
     // Client behavior settings
     pub client_minimize_on_switch: bool,
@@ -423,6 +425,7 @@ fn default_profiles() -> Vec<Profile> {
         thumbnail_hide_active: false,
         thumbnail_preserve_position_on_swap: default_preserve_thumbnail_position_on_swap(),
         thumbnail_show_logged_out_character_name: default_show_logged_out_character_name(),
+        thumbnail_pixmap_render_path: false,
         client_minimize_on_switch:
             crate::common::constants::defaults::behavior::MINIMIZE_CLIENTS_ON_SWITCH,
         client_minimize_show_overlay: false, // Default: off (clean minimized look)

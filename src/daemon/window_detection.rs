@@ -1467,16 +1467,18 @@ mod tests {
                 for _ in 0..20 {
                     dispatch_damage(events, pending[0]).unwrap();
                 }
-                let thumbnail = &events.eve_clients[&src];
                 assert!(
-                    preview_image(events.app_ctx, thumbnail) == before,
+                    preview_image(events.app_ctx, &events.eve_clients[&src]) == before,
                     "unmapped={unmapped}: unchanged overlay must not accumulate alpha"
                 );
-                thumbnail
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
                     .border(events.display_config, true, true, events.font_renderer)
                     .unwrap();
                 assert!(
-                    preview_image(events.app_ctx, thumbnail) != before,
+                    preview_image(events.app_ctx, &events.eve_clients[&src]) != before,
                     "non-damage invalidation must still show a changed overlay on the frozen base"
                 );
             });
@@ -1660,33 +1662,40 @@ mod tests {
                     .border(events.display_config, true, true, events.font_renderer)
                     .unwrap();
                 swap_character(ctx, events, src, "Bob");
-                let thumbnail = &events.eve_clients[&src];
-                assert!(thumbnail.state.is_focused());
-                let actual = preview_image(ctx, thumbnail);
-                thumbnail
+                assert!(events.eve_clients[&src].state.is_focused());
+                let actual = preview_image(ctx, &events.eve_clients[&src]);
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
                     .border(events.display_config, true, false, events.font_renderer)
                     .unwrap();
                 assert!(
-                    preview_image(ctx, thumbnail) == actual,
+                    preview_image(ctx, &events.eve_clients[&src]) == actual,
                     "login must remove Alice's skip mark and keep focus"
                 );
 
                 events.cycle_state.toggle_skip(&SourceIdentity::eve("Bob"));
-                thumbnail
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
                     .border(events.display_config, true, true, events.font_renderer)
                     .unwrap();
                 set_title(ctx, src, crate::common::constants::eve::LOGGED_OUT_TITLE);
                 handle_event(events, property_event(src, ctx.atoms.wm_name)).unwrap();
-                let thumbnail = &events.eve_clients[&src];
-                assert!(thumbnail.live_character_name().is_empty());
-                assert_eq!(thumbnail.effective_character_name(), "Bob");
-                assert!(thumbnail.state.is_focused());
-                let actual = preview_image(ctx, thumbnail);
-                thumbnail
+                assert!(events.eve_clients[&src].live_character_name().is_empty());
+                assert_eq!(events.eve_clients[&src].effective_character_name(), "Bob");
+                assert!(events.eve_clients[&src].state.is_focused());
+                let actual = preview_image(ctx, &events.eve_clients[&src]);
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
                     .border(events.display_config, true, true, events.font_renderer)
                     .unwrap();
                 assert!(
-                    preview_image(ctx, thumbnail) == actual,
+                    preview_image(ctx, &events.eve_clients[&src]) == actual,
                     "logout must keep remembered skip/focus styling"
                 );
             });
@@ -2156,13 +2165,14 @@ mod tests {
                             .unwrap();
                         let pixels: Vec<u32> = reply
                             .data
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|bytes| {
-                                let bytes = bytes.try_into().unwrap();
                                 if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
-                                    u32::from_le_bytes(bytes)
+                                    u32::from_le_bytes(*bytes)
                                 } else {
-                                    u32::from_be_bytes(bytes)
+                                    u32::from_be_bytes(*bytes)
                                 }
                             })
                             .collect();

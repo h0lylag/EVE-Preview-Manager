@@ -83,11 +83,26 @@ pub fn handle_damage_notify(
     // some thumbnails might have per-source "Always Show" overrides.
     // Instead, we check the override status for the specific thumbnail below.
 
-    if let Some((&source_window, thumbnail)) = ctx
-        .eve_clients
-        .iter_mut()
-        .find(|(_, thumbnail)| thumbnail.damage() == event.damage)
-    {
+    if let Some((&source_window, thumbnail)) = ctx.eve_clients.iter_mut().find(|(_, thumbnail)| {
+        thumbnail.damage() == event.damage || thumbnail.output_damage() == Some(event.damage)
+    }) {
+        if thumbnail.output_damage() == Some(event.damage) {
+            ctx.app_ctx
+                .conn
+                .damage_subtract(event.damage, 0u32, 0u32)
+                .with_context(|| {
+                    format!(
+                        "Failed to subtract output damage region (damage={})",
+                        event.damage
+                    )
+                })?;
+            if let Some(metrics) = thumbnail.damage_metrics.as_mut() {
+                metrics.record_output_damage();
+            }
+            thumbnail.report_damage_metrics();
+            return Ok(());
+        }
+
         // NON_EMPTY only notifies after the region becomes empty again. Re-arm before
         // updating, even if rendering is hidden or fails, and retain damage during capture.
         // Draws before the server processes this subtract do not notify again. Content-
@@ -105,6 +120,7 @@ pub fn handle_damage_notify(
         if let (Some(started), Some(metrics)) = (started, thumbnail.damage_metrics.as_mut()) {
             metrics.record_damage(update_result.as_ref().ok().copied(), started.elapsed());
         }
+        thumbnail.report_damage_metrics();
 
         return finish_thumbnail_update(ctx, source_window, update_result.map(|_| ()))
             .with_context(|| {
@@ -161,7 +177,7 @@ pub(in crate::daemon) fn draw_initial_border(
     ctx: &mut EventContext,
     source_window: Window,
 ) -> Result<()> {
-    let Some(thumbnail) = ctx.eve_clients.get(&source_window) else {
+    let Some(thumbnail) = ctx.eve_clients.get_mut(&source_window) else {
         return Ok(());
     };
     let result = thumbnail.border(
