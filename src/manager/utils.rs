@@ -19,12 +19,16 @@ pub fn load_tray_icon_pixmap() -> Result<ksni::Icon> {
     // Convert RGBA to ARGB for ksni
     let argb: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => {
-            rgba.chunks_exact(4)
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|chunk| [chunk[3], chunk[0], chunk[1], chunk[2]]) // RGBA → ARGB
                 .collect()
         }
         png::ColorType::Rgb => {
-            rgba.chunks_exact(3)
+            rgba.as_chunks::<3>()
+                .0
+                .iter()
                 .flat_map(|chunk| [0xFF, chunk[0], chunk[1], chunk[2]]) // RGB → ARGB (full alpha)
                 .collect()
         }
@@ -64,7 +68,7 @@ pub fn load_window_icon() -> Result<egui::IconData> {
         png::ColorType::Rgb => {
             // Convert RGB to RGBA
             let mut rgba_data = Vec::with_capacity(rgba.len() / 3 * 4);
-            for chunk in rgba.chunks_exact(3) {
+            for chunk in rgba.as_chunks::<3>().0 {
                 rgba_data.extend_from_slice(chunk);
                 rgba_data.push(0xFF); // Add full alpha
             }

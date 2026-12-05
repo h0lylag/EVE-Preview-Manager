@@ -554,8 +554,14 @@ async fn run_event_loop(
                 reconcile_startup = false;
             }
 
-            // Bound each batch so continuous damage/input cannot starve focus deadlines.
+            // Bound each batch by both event count and duration so continuous damage/input
+            // cannot starve focus deadlines or async control work.
+            const MAX_BATCH_DURATION: std::time::Duration = std::time::Duration::from_millis(100);
+            let batch_start = std::time::Instant::now();
             for _ in 0..256 {
+                if batch_start.elapsed() >= MAX_BATCH_DURATION {
+                    break;
+                }
                 let Some(event) = ctx
                     .conn
                     .poll_for_event()
@@ -1393,13 +1399,14 @@ mod tests {
         );
         reply
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|bytes| {
-                let bytes = bytes.try_into().unwrap();
                 let pixel = if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
-                    u32::from_le_bytes(bytes)
+                    u32::from_le_bytes(*bytes)
                 } else {
-                    u32::from_be_bytes(bytes)
+                    u32::from_be_bytes(*bytes)
                 };
                 pixel & 0xFFFFFF
             })
@@ -1908,7 +1915,7 @@ mod tests {
                         .sources
                         .register(src, TrackedSource::from(identity.clone()));
                     let display = resources.config.build_display_config();
-                    let thumbnail = Thumbnail::new(
+                    let mut thumbnail = Thumbnail::new(
                         render_ctx,
                         identity.kind,
                         identity.name.clone(),

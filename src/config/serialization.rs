@@ -91,6 +91,8 @@ struct ProfileHelper {
     #[serde(default = "default_show_logged_out_character_name")]
     thumbnail_show_logged_out_character_name: bool,
     #[serde(default)]
+    thumbnail_pixmap_render_path: bool,
+    #[serde(default)]
     client_minimize_on_switch: bool,
     #[serde(default)]
     client_minimize_show_overlay: bool,
@@ -241,6 +243,7 @@ impl From<ProfileHelper> for Profile {
             thumbnail_preserve_position_on_swap: helper.thumbnail_preserve_position_on_swap,
             thumbnail_show_logged_out_character_name: helper
                 .thumbnail_show_logged_out_character_name,
+            thumbnail_pixmap_render_path: helper.thumbnail_pixmap_render_path,
             client_minimize_on_switch: helper.client_minimize_on_switch,
             client_minimize_show_overlay: helper.client_minimize_show_overlay,
             hotkey_backend: helper.hotkey_backend,
@@ -335,6 +338,8 @@ impl<'de> Deserialize<'de> for Profile {
                 pub thumbnail_preserve_position_on_swap: bool,
                 #[serde(default = "default_show_logged_out_character_name")]
                 pub thumbnail_show_logged_out_character_name: bool,
+                #[serde(default)]
+                pub thumbnail_pixmap_render_path: bool,
                 #[serde(default)]
                 pub client_minimize_on_switch: bool,
                 #[serde(default)]
@@ -440,6 +445,7 @@ impl<'de> Deserialize<'de> for Profile {
                 thumbnail_preserve_position_on_swap: p.thumbnail_preserve_position_on_swap,
                 thumbnail_show_logged_out_character_name: p
                     .thumbnail_show_logged_out_character_name,
+                thumbnail_pixmap_render_path: p.thumbnail_pixmap_render_path,
                 client_minimize_on_switch: p.client_minimize_on_switch,
                 client_minimize_show_overlay: p.client_minimize_show_overlay,
                 hotkey_backend: p.hotkey_backend,
@@ -470,6 +476,24 @@ impl<'de> Deserialize<'de> for Profile {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pixmap_render_path_defaults_off_and_roundtrips() {
+        assert!(!Profile::default().thumbnail_pixmap_render_path);
+
+        let mut value = serde_json::to_value(Profile::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("thumbnail_pixmap_render_path");
+
+        let legacy_profile: Profile = serde_json::from_value(value.clone()).unwrap();
+        assert!(!legacy_profile.thumbnail_pixmap_render_path);
+
+        value["thumbnail_pixmap_render_path"] = json!(true);
+        let enabled_profile: Profile = serde_json::from_value(value).unwrap();
+        assert!(enabled_profile.thumbnail_pixmap_render_path);
+    }
 
     #[test]
     fn unidentified_cycle_migrates_legacy_enable_flag() {

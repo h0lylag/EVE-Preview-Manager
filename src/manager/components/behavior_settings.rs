@@ -223,6 +223,14 @@ fn behavior_settings(
         action,
     );
 
+    setting_row(
+        ui,
+        &mut profile.thumbnail_pixmap_render_path,
+        "Enable Pixmap Render Path for Previews",
+        "May fix preview windows on some distributions, desktop environments, or window managers.",
+        action,
+    );
+
     let mut append_unidentified = profile.hotkey_logged_out_unidentified_cycle_mode
         == LoggedOutUnidentifiedCycleMode::AppendToGroups;
     if ui

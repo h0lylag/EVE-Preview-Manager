@@ -161,7 +161,7 @@ pub(in crate::daemon) fn draw_initial_border(
     ctx: &mut EventContext,
     source_window: Window,
 ) -> Result<()> {
-    let Some(thumbnail) = ctx.eve_clients.get(&source_window) else {
+    let Some(thumbnail) = ctx.eve_clients.get_mut(&source_window) else {
         return Ok(());
     };
     let result = thumbnail.border(
