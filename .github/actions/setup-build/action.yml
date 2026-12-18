@@ -1,0 +1,32 @@
+name: Set up the build environment
+description: Install the system packages EPM builds against and the Rust toolchain from rust-toolchain.toml.
+
+inputs:
+  system-deps:
+    description: Install the apt packages the build links against.
+    default: "true"
+  cache:
+    description: Restore and save the Cargo cache.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install system dependencies
+      if: inputs.system-deps == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          pkg-config libfontconfig1-dev libdbus-1-dev \
+          libx11-dev libxext-dev libxrender-dev libxrandr-dev libxcomposite-dev \
+          libxdamage-dev libxfixes-dev libxkbcommon-dev libwayland-dev \
+          libegl1-mesa-dev libgl1-mesa-dev
+
+    - uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        cache: false
+        rustflags: ""
+
+    - uses: Swatinem/rust-cache@v2
+      if: inputs.cache == 'true'

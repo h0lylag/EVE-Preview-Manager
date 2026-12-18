@@ -1,83 +1,267 @@
-name: Build
+name: Release binary
 
+# A pushed v* tag checks the version, runs the full CI, builds, and drafts a GitHub release.
+# A hand-dispatched run only builds a test binary named after its commit; it never touches
+# a release, even when dispatched on a tag.
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Distinct from the group CI uses when this workflow calls it. Release runs are never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  # The newest glibc the binary may require: Ubuntu 24.04 and Mint 22, as in 1.9.x.
+  GLIBC_FLOOR: "2.39"
 
 jobs:
-  check:
-    name: Check & Lint
-    runs-on: ubuntu-latest
+  validate:
+    name: Check the version
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Dependencies
+      - name: Match the tag against Cargo.toml and the metainfo
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libdbus-1-dev \
-            libx11-dev libxext-dev libxrender-dev libxrandr-dev libxcomposite-dev \
-            libxdamage-dev libxfixes-dev libxkbcommon-dev libwayland-dev \
-            libegl1-mesa-dev libgl1-mesa-dev
+          python3 - <<'EOF'
+          import os
+          import sys
+          import tomllib
+          import xml.etree.ElementTree as ET
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache: false
-          rustflags: ""
+          tag = os.environ["TAG"]
+          version = tag.removeprefix("v")
+          errors = []
 
-      - name: Setup Rust Cache
-        uses: Swatinem/rust-cache@v2
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)["package"]["version"]
+          if cargo != version:
+              errors.append(f"Cargo.toml has version {cargo}, but the tag is {tag}")
 
-      - name: Check Formatting
-        run: cargo fmt --all -- --check
+          root = ET.parse("assets/com.evepreview.manager.metainfo.xml").getroot()
+          entry = next((r for r in root.findall("./releases/release") if r.get("version") == version), None)
+          if entry is None:
+              errors.append(f"the metainfo has no <release> entry for {version}")
+          else:
+              kind = entry.get("type", "stable")
+              expected = "development" if "-" in version else "stable"
+              if kind != expected:
+                  errors.append(f'the metainfo marks {version} as type="{kind}"; expected "{expected}"')
 
-      - name: Clippy Lint
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+          for error in errors:
+              print(f"::error::{error}")
+          sys.exit(1 if errors else 0)
+          EOF
+
+  ci:
+    name: CI
+    needs: validate
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
 
   build:
-    name: Build & Test
-    runs-on: ubuntu-latest
-    needs: check
+    name: Build
+    needs: [validate, ci]
+    # After validate and CI pass on a tag push; on its own when dispatched by hand.
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      zip: ${{ steps.package.outputs.zip }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libdbus-1-dev \
-            libx11-dev libxext-dev libxrender-dev libxrandr-dev libxcomposite-dev \
-            libxdamage-dev libxfixes-dev libxkbcommon-dev libwayland-dev \
-            libegl1-mesa-dev libgl1-mesa-dev
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      # No Cargo cache: release binaries come from a clean build.
+      - uses: ./.github/actions/setup-build
         with:
-          cache: false
-          rustflags: ""
+          cache: "false"
 
-      - name: Setup Rust Cache
-        uses: Swatinem/rust-cache@v2
+      - name: Build (release)
+        run: cargo build --locked --release
 
-      - name: Build (Release)
-        run: cargo build --locked --release --verbose
-
-      - name: Run Tests
-        run: cargo test --locked --all-features --verbose
-
-      - name: Get Artifact Name
-        id: artifact
+      - name: Check the glibc requirement
         run: |
-          version="$(
-            cargo metadata --locked --no-deps --format-version 1 |
-              jq -er '.packages[] | select(.name == "eve-preview-manager") | .version'
-          )"
-          artifact_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-          echo "name=eve-preview-manager-v${version}-${artifact_os}-$(uname -m)" >> "$GITHUB_OUTPUT"
+          bin=target/release/eve-preview-manager
+          required="$(readelf -V --wide "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -n1)"
+          if [ -z "$required" ]; then
+            echo "::error::Found no glibc version requirements in $bin"
+            exit 1
+          fi
+          echo "Requires glibc $required (floor $GLIBC_FLOOR)" | tee -a "$GITHUB_STEP_SUMMARY"
+          highest="$(printf '%s\n%s\n' "$required" "$GLIBC_FLOOR" | sort -V | tail -n1)"
+          if [ "$highest" != "$GLIBC_FLOOR" ]; then
+            echo "::error::The binary requires glibc $required, newer than the $GLIBC_FLOOR floor"
+            readelf --dyn-syms --wide "$bin" | grep -F "GLIBC_$required" || true
+            exit 1
+          fi
 
-      - name: Upload Binary
-        uses: actions/upload-artifact@v4
+      - name: Package
+        id: package
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          name="eve-preview-manager-v${version}-linux-$(uname -m)"
+          # Test builds share a version with the release, so they carry the commit too.
+          if [ "$EVENT" != push ]; then
+            name="${name}-$(git rev-parse --short HEAD)"
+          fi
+          mkdir -p dist/stage
+          install -m 755 target/release/eve-preview-manager dist/stage/
+          (cd dist/stage && zip -9 "../${name}.zip" eve-preview-manager)
+          (cd dist && sha256sum "${name}.zip" > "${name}.zip.sha256")
+          echo "zip=${name}.zip" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # Runs the binary from the final zip, so it also tests the packaging and the exec bit,
+      # and checks that the zip holds this build.
+      - name: Run the packaged binary on a clean Ubuntu 24.04
+        env:
+          ZIP: ${{ steps.package.outputs.zip }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          docker run --rm -i -v "$PWD/dist:/dist:ro" -e ZIP -e VERSION ubuntu:24.04 bash -euo pipefail -s <<'EOF'
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends libfontconfig1 unzip >/dev/null
+          dir="$(mktemp -d)"
+          unzip -q "/dist/$ZIP" -d "$dir"
+          if [ ! -x "$dir/eve-preview-manager" ]; then
+            echo "::error::The zip's eve-preview-manager is missing or not executable"
+            exit 1
+          fi
+          reported="$("$dir/eve-preview-manager" --version)"
+          echo "$reported"
+          if [ "$reported" != "eve-preview-manager $VERSION" ]; then
+            echo "::error::The packaged binary reports '$reported'; expected version $VERSION"
+            exit 1
+          fi
+          EOF
+
+      # archive: false uploads each file as is and names the artifact after the file.
+      - name: Upload the zip
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.artifact.outputs.name }}
-          path: target/release/eve-preview-manager
+          path: dist/${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the checksum
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ steps.package.outputs.zip }}.sha256
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    name: Draft the GitHub release
+    needs: build
+    # Tag pushes only, so a hand-dispatched run on a tag still produces just a test build.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Write the release notes from the metainfo
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - > notes.md <<'EOF'
+          import os
+          import xml.etree.ElementTree as ET
+
+          def text(element):
+              return " ".join("".join(element.itertext()).split())
+
+          version = os.environ["TAG"].removeprefix("v")
+          root = ET.parse("assets/com.evepreview.manager.metainfo.xml").getroot()
+          entry = next(r for r in root.findall("./releases/release") if r.get("version") == version)
+          lines = []
+          for element in entry.find("description"):
+              if element.tag == "p":
+                  heading = text(element)
+                  lines += ["", f"**{heading}**" if heading.endswith(":") else heading, ""]
+              elif element.tag in ("ul", "ol"):
+                  lines += [f"- {text(item)}" for item in element.findall("li")]
+          print("\n".join(lines).strip())
+          EOF
+          cat notes.md
+
+      - name: Check the release assets
+        env:
+          TAG: ${{ github.ref_name }}
+          ZIP: ${{ needs.build.outputs.zip }}
+        working-directory: dist
+        run: |
+          expected="eve-preview-manager-${TAG}-linux-x86_64.zip"
+          if [ "$ZIP" != "$expected" ]; then
+            echo "::error::The build produced $ZIP; expected $expected"
+            exit 1
+          fi
+          shopt -s nullglob dotglob
+          found=(*)
+          if [ "${#found[@]}" -ne 2 ] || [ ! -f "$ZIP" ] || [ ! -f "$ZIP.sha256" ]; then
+            echo "::error::Expected exactly $ZIP and $ZIP.sha256, found: ${found[*]}"
+            exit 1
+          fi
+          # Same hash and same file name, byte for byte.
+          if [ "$(cat "$ZIP.sha256")" != "$(sha256sum "$ZIP")" ]; then
+            echo "::error::$ZIP.sha256 does not match $ZIP"
+            exit 1
+          fi
+
+      - name: Create the draft, or refresh a draft's assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          ZIP: ${{ needs.build.outputs.zip }}
+        run: |
+          files=("dist/$ZIP" "dist/$ZIP.sha256")
+          # Lists drafts too. Any API failure stops the job; only a clean empty answer means
+          # the release does not exist yet.
+          if ! drafts="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG) | .draft')"; then
+            echo "::error::Could not list the releases; not creating or changing $TAG"
+            exit 1
+          fi
+          case "$drafts" in
+            "")
+              prerelease=false
+              case "$TAG" in *-*) prerelease=true ;; esac
+              gh release create "$TAG" "${files[@]}" --draft --verify-tag \
+                --prerelease="$prerelease" --title "$TAG" --notes-file notes.md
+              ;;
+            true)
+              echo "Replacing the assets of the existing draft $TAG"
+              gh release upload "$TAG" "${files[@]}" --clobber
+              ;;
+            *false*)
+              echo "::error::Release $TAG is already published; refusing to change it"
+              exit 1
+              ;;
+            *)
+              echo "::error::Several draft releases use $TAG; delete the extras and rerun"
+              exit 1
+              ;;
+          esac

@@ -1,45 +1,42 @@
-name: Rust CI
+name: CI
 
 on:
   pull_request:
   push:
     branches: [ main, dev ]
   workflow_dispatch:
+  # The release workflow calls this before it builds a tagged release.
+  workflow_call:
 
 permissions:
   contents: read
+
+# When called, github.workflow is the caller's name, so this group never matches the
+# caller's own group. Superseded branch and PR runs are cancelled; tag runs never are.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The job names fmt, clippy and test are required checks on main; keep them.
   check:
     name: ${{ matrix.job }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         job: [fmt, clippy, test]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Dependencies
-        if: matrix.job != 'fmt'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libdbus-1-dev \
-            libx11-dev libxext-dev libxrender-dev libxrandr-dev libxcomposite-dev \
-            libxdamage-dev libxfixes-dev libxkbcommon-dev libwayland-dev \
-            libegl1-mesa-dev libgl1-mesa-dev
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: ./.github/actions/setup-build
         with:
-          cache: false
-          rustflags: ""
-
-      - uses: Swatinem/rust-cache@v2
-        if: matrix.job != 'fmt'
+          system-deps: ${{ matrix.job != 'fmt' }}
+          cache: ${{ matrix.job != 'fmt' }}
 
       - name: cargo fmt (check)
         if: matrix.job == 'fmt'
@@ -56,10 +53,6 @@ jobs:
       - name: Install display test dependencies
         if: matrix.job == 'test'
         run: sudo apt-get install -y --no-install-recommends xvfb xauth fonts-dejavu-core
-
-      - name: Build display tests
-        if: matrix.job == 'test'
-        run: cargo test --locked --all-features --no-run
 
       - name: Display regressions on isolated Xvfb
         if: matrix.job == 'test'
@@ -80,7 +73,19 @@ jobs:
   nix:
     name: Nix build and tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: DeterminateSystems/determinate-nix-action@v3
       - run: nix flake check --no-update-lock-file --print-build-logs
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # The image bundles shellcheck, so run: scripts are checked too.
+      - uses: docker://rhysd/actionlint:1.7.12
+        with:
+          args: -color
