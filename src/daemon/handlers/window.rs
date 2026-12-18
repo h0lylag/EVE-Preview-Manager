@@ -179,7 +179,10 @@ fn is_stale_x11_window_error(error: &anyhow::Error, source_window: Window) -> bo
         matches!(
             cause.downcast_ref::<ReplyError>(),
             Some(ReplyError::X11Error(x11_error))
-                if x11_error.error_kind == ErrorKind::Window
+                // A BadWindow naming another window, such as the frame a preview reads
+                // through, says nothing about the source.
+                if (x11_error.error_kind == ErrorKind::Window
+                    && x11_error.bad_value == source_window)
                     // The source may disappear between attributes and geometry replies.
                     // Other drawable errors do not justify removing this source's tracking.
                     || (x11_error.error_kind == ErrorKind::Drawable
@@ -1006,10 +1009,18 @@ mod tests {
                 .unwrap()
                 .reply()
                 .unwrap_err();
-            for error in [unrelated_error, other_request_error] {
-                assert!(
-                    matches!(&error, ReplyError::X11Error(packet) if packet.error_kind == ErrorKind::Drawable)
-                );
+            // A BadWindow naming another window, such as a destroyed WM frame the preview
+            // reads through, must not remove the source either.
+            let other_window_error = conn
+                .translate_coordinates(screen.root, unrelated, 0, 0)
+                .unwrap()
+                .reply()
+                .unwrap_err();
+            assert!(matches!(&other_window_error, ReplyError::X11Error(packet)
+                if packet.error_kind == ErrorKind::Window && packet.bad_value == unrelated));
+            for error in [unrelated_error, other_request_error, other_window_error] {
+                assert!(matches!(&error, ReplyError::X11Error(packet)
+                    if [ErrorKind::Drawable, ErrorKind::Window].contains(&packet.error_kind)));
                 assert!(finish_thumbnail_update(&mut ctx, source, Err(error.into())).is_err());
                 assert_eq!(ctx.eve_clients.len(), 2);
                 assert_eq!(ctx.sources.len(), 2);

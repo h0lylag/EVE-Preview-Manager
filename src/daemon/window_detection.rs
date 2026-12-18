@@ -1152,6 +1152,16 @@ mod tests {
     }
 
     fn damage_preview_color(events: &EventContext<'_, '_>, src: Window) -> u32 {
+        let dimensions = events.eve_clients[&src].dimensions;
+        preview_pixel(
+            events,
+            src,
+            dimensions.width as i16 - 10,
+            dimensions.height as i16 - 10,
+        )
+    }
+
+    fn preview_pixel(events: &EventContext<'_, '_>, src: Window, x: i16, y: i16) -> u32 {
         let thumbnail = &events.eve_clients[&src];
         let reply = events
             .app_ctx
@@ -1159,8 +1169,8 @@ mod tests {
             .get_image(
                 ImageFormat::Z_PIXMAP,
                 thumbnail.window(),
-                thumbnail.dimensions.width as i16 - 10,
-                thumbnail.dimensions.height as i16 - 10,
+                x,
+                y,
                 1,
                 1,
                 u32::MAX,
@@ -4684,6 +4694,565 @@ mod tests {
                 );
                 assert!(events.daemon_config.character_thumbnails.is_empty());
             });
+        });
+    }
+
+    // Frame offsets: Xvfb renders through fb, which applies a window's offset inside its
+    // backing pixmap correctly, so these check the offset math and rebinds, not the glamor bug.
+    // Each step paints new colors and checks the damage-driven repaint, so a stale image fails.
+    const RED: u32 = 0xFF0000;
+    const GREEN: u32 = 0x00FF00;
+    const BLUE: u32 = 0x0000FF;
+    const YELLOW: u32 = 0xFFFF00;
+    const CYAN: u32 = 0x00FFFF;
+    const MAGENTA: u32 = 0xFF00FF;
+    const WHITE: u32 = 0xFFFFFF;
+    const TITLE_BAR: i16 = 32;
+
+    /// A 500x280 custom source and the child window that covers its top half.
+    struct Halves {
+        src: Window,
+        top: Window,
+    }
+
+    fn with_frame_fixture(test: impl FnOnce(&mut EventContext<'_, '_>)) {
+        with_x11(|ctx| {
+            // Negotiated DAMAGE keeps its requests valid, so every async error is the test's.
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_sources(ctx, |events, _| test(events));
+        });
+    }
+
+    fn halves_source(ctx: &AppContext<'_>) -> Halves {
+        let halves = Halves {
+            src: ctx.conn.generate_id().unwrap(),
+            top: ctx.conn.generate_id().unwrap(),
+        };
+        for (window, parent, height) in [
+            (halves.src, ctx.screen.root, 280),
+            (halves.top, halves.src, 140),
+        ] {
+            ctx.conn
+                .create_window(
+                    ctx.screen.root_depth,
+                    window,
+                    parent,
+                    0,
+                    0,
+                    500,
+                    height,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    ctx.screen.root_visual,
+                    &CreateWindowAux::new().background_pixel(WHITE),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        set_title(ctx, halves.src, "YouTube");
+        ctx.conn
+            .change_property8(
+                PropMode::REPLACE,
+                halves.src,
+                ctx.atoms.wm_class,
+                AtomEnum::STRING,
+                b"instance\0browser\0",
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        ctx.conn.map_window(halves.top).unwrap().check().unwrap();
+        ctx.conn.map_window(halves.src).unwrap().check().unwrap();
+        halves
+    }
+
+    /// Repaints both halves; clearing the source's own area reports damage on it.
+    fn paint(ctx: &AppContext<'_>, halves: &Halves, top: u32, bottom: u32) {
+        for (window, color) in [(halves.top, top), (halves.src, bottom)] {
+            ctx.conn
+                .change_window_attributes(
+                    window,
+                    &ChangeWindowAttributesAux::new().background_pixel(color),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            ctx.conn
+                .clear_area(false, window, 0, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    }
+
+    /// Creates and maps a red window. A depth unlike the parent's needs its own colormap and
+    /// border, so both are always given.
+    fn create_red_window(
+        ctx: &AppContext<'_>,
+        window: Window,
+        parent: Window,
+        (x, y, width, height): (i16, i16, u16, u16),
+        argb: bool,
+    ) {
+        let (depth, visual, colormap, background) = if argb {
+            let visual = ctx
+                .screen
+                .allowed_depths
+                .iter()
+                .find(|depth| depth.depth == 32)
+                .and_then(|depth| depth.visuals.first())
+                .expect("the X server should offer a 32-bit visual")
+                .visual_id;
+            let colormap = ctx.conn.generate_id().unwrap();
+            ctx.conn
+                .create_colormap(ColormapAlloc::NONE, colormap, ctx.screen.root, visual)
+                .unwrap()
+                .check()
+                .unwrap();
+            (32, visual, colormap, 0xFF00_0000 | RED)
+        } else {
+            let screen = ctx.screen;
+            (
+                screen.root_depth,
+                screen.root_visual,
+                screen.default_colormap,
+                RED,
+            )
+        };
+        ctx.conn
+            .create_window(
+                depth,
+                window,
+                parent,
+                x,
+                y,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                visual,
+                &CreateWindowAux::new()
+                    .colormap(colormap)
+                    .border_pixel(0)
+                    .background_pixel(background),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        ctx.conn.map_window(window).unwrap().check().unwrap();
+    }
+
+    /// Creates a WM-style frame at the origin with a red title bar above the source.
+    fn create_frame(ctx: &AppContext<'_>, frame: Window, argb: bool) {
+        let size = (0, 0, 500, 280 + TITLE_BAR as u16);
+        create_red_window(ctx, frame, ctx.screen.root, size, argb);
+    }
+
+    fn test_frame(ctx: &AppContext<'_>, argb: bool) -> Window {
+        let frame = ctx.conn.generate_id().unwrap();
+        create_frame(ctx, frame, argb);
+        frame
+    }
+
+    fn reparent(ctx: &AppContext<'_>, window: Window, parent: Window, y: i16) {
+        ctx.conn
+            .reparent_window(window, parent, 0, y)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    fn sync(ctx: &AppContext<'_>) {
+        ctx.conn.get_input_focus().unwrap().reply().unwrap();
+    }
+
+    fn dispatch_all(
+        events: &mut EventContext<'_, '_>,
+        queued: impl IntoIterator<Item = Event>,
+    ) -> Vec<x11rb::x11_utils::X11Error> {
+        let mut errors = Vec::new();
+        for event in queued {
+            if let Event::Error(error) = &event {
+                errors.push(error.clone());
+            }
+            handle_event(events, event).unwrap();
+        }
+        errors
+    }
+
+    fn take_queued(ctx: &AppContext<'_>) -> Vec<Event> {
+        sync(ctx);
+        let mut queued = Vec::new();
+        while let Some(event) = ctx.conn.poll_for_event().unwrap() {
+            queued.push(event);
+            assert!(queued.len() < 1024, "frame fixture events did not quiesce");
+        }
+        queued
+    }
+
+    /// Dispatches queued events like the main loop and returns the async errors among them.
+    fn pump(events: &mut EventContext<'_, '_>) -> Vec<x11rb::x11_utils::X11Error> {
+        let mut errors = Vec::new();
+        loop {
+            let queued = take_queued(events.app_ctx);
+            if queued.is_empty() {
+                return errors;
+            }
+            errors.extend(dispatch_all(events, queued));
+        }
+    }
+
+    /// Like `pump`, but dispatches queued damage ahead of the reparent events queued before it,
+    /// as when the daemon reads damage from before a WM unframed the source. `after_damage`
+    /// runs before the rest, whose MapNotify refreshes the preview after the rebind.
+    fn pump_damage_first(
+        events: &mut EventContext<'_, '_>,
+        after_damage: impl FnOnce(&EventContext<'_, '_>),
+    ) -> Vec<x11rb::x11_utils::X11Error> {
+        let (damage, rest): (Vec<_>, Vec<_>) = take_queued(events.app_ctx)
+            .into_iter()
+            .partition(|event| matches!(event, Event::DamageNotify(_)));
+        assert!(!damage.is_empty(), "the fixture should have queued damage");
+        let mut errors = dispatch_all(events, damage);
+        sync(events.app_ctx);
+        after_damage(events);
+        errors.extend(dispatch_all(events, rest));
+        errors.extend(pump(events));
+        errors
+    }
+
+    /// Detects the source and moves its 250x140 preview clear of the fixture windows.
+    fn detect_halves(events: &mut EventContext<'_, '_>, halves: &Halves) {
+        handle_event(events, create_event(events.app_ctx, halves.src)).unwrap();
+        let thumbnail = events.eve_clients.get_mut(&halves.src).unwrap();
+        assert_eq!(
+            (thumbnail.dimensions.width, thumbnail.dimensions.height),
+            (250, 140)
+        );
+        thumbnail.reposition(700, 0).unwrap();
+    }
+
+    /// The preview scales the 500x280 source by exactly 2, so row 8 reads source row 17 (red
+    /// if the title bar offset is lost) and row 131 reads row 263 (black past the frame if the
+    /// offset is applied twice). Column 240 stays clear of the name text.
+    fn preview_halves(events: &EventContext<'_, '_>, src: Window) -> (u32, u32) {
+        (
+            preview_pixel(events, src, 240, 8),
+            preview_pixel(events, src, 240, 131),
+        )
+    }
+
+    /// Paints new colors and checks that the damage-driven repaint shows them.
+    fn assert_repainted(
+        events: &mut EventContext<'_, '_>,
+        halves: &Halves,
+        colors: (u32, u32),
+        case: &str,
+    ) -> Vec<x11rb::x11_utils::X11Error> {
+        paint(events.app_ctx, halves, colors.0, colors.1);
+        let errors = pump(events);
+        assert_eq!(preview_halves(events, halves.src), colors, "{case}");
+        errors
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn framed_source_preview_reads_through_its_same_depth_frame() {
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            assert_eq!(events.eve_clients[&halves.src].parent(), Some(frame));
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), frame);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+            errors.extend(assert_repainted(events, &halves, (YELLOW, CYAN), "repaint"));
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn source_in_an_argb_frame_is_read_directly() {
+        // A 24-bit client in a 32-bit frame (KWin) has its own pixmap, so the preview reads the
+        // client directly. A painted sibling stacked over the client inside the frame must not show.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, true);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            let sibling = ctx.conn.generate_id().unwrap();
+            ctx.conn
+                .create_window(
+                    ctx.screen.root_depth,
+                    sibling,
+                    frame,
+                    400,
+                    TITLE_BAR,
+                    100,
+                    280,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    ctx.screen.root_visual,
+                    // A depth unlike the frame's needs its own colormap and border.
+                    &CreateWindowAux::new()
+                        .background_pixel(MAGENTA)
+                        .border_pixel(0)
+                        .colormap(ctx.screen.default_colormap),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            ctx.conn.map_window(sibling).unwrap().check().unwrap();
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            assert_eq!(events.eve_clients[&halves.src].parent(), Some(frame));
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), halves.src);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (BLUE, GREEN),
+                "ARGB frame",
+            ));
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_follows_source_reparents() {
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let halves = halves_source(ctx);
+            let src = halves.src;
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            assert_eq!(events.eve_clients[&src].capture_window(), src);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "unframed"));
+
+            let frame = test_frame(ctx, false);
+            reparent(ctx, src, frame, TITLE_BAR);
+            errors.extend(pump(events));
+            assert_eq!(events.eve_clients[&src].parent(), Some(frame));
+            assert_eq!(events.eve_clients[&src].capture_window(), frame);
+            errors.extend(assert_repainted(events, &halves, (YELLOW, CYAN), "framed"));
+
+            let argb_frame = test_frame(ctx, true);
+            reparent(ctx, src, argb_frame, TITLE_BAR);
+            errors.extend(pump(events));
+            assert_eq!(events.eve_clients[&src].parent(), Some(argb_frame));
+            assert_eq!(events.eve_clients[&src].capture_window(), src);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (GREEN, BLUE),
+                "ARGB frame swap",
+            ));
+
+            let second_frame = test_frame(ctx, false);
+            reparent(ctx, src, second_frame, TITLE_BAR);
+            errors.extend(pump(events));
+            assert_eq!(events.eve_clients[&src].capture_window(), second_frame);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (CYAN, YELLOW),
+                "frame swap",
+            ));
+
+            reparent(ctx, src, ctx.screen.root, 0);
+            errors.extend(pump(events));
+            assert_eq!(events.eve_clients[&src].parent(), None);
+            assert_eq!(events.eve_clients[&src].capture_window(), src);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (BLUE, GREEN),
+                "unframed again",
+            ));
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn destroyed_frame_does_not_drop_the_source() {
+        // The WM unframes the source and destroys the frame, and the daemon reads damage from
+        // before the ReparentNotify. The capture's BadWindow names the frame, not the source.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+            assert!(errors.is_empty(), "{errors:?}");
+
+            reparent(ctx, halves.src, ctx.screen.root, 0);
+            ctx.conn.destroy_window(frame).unwrap().check().unwrap();
+            paint(ctx, &halves, YELLOW, CYAN);
+            let errors = pump_damage_first(events, |events| {
+                assert!(events.sources.contains(halves.src));
+                assert!(events.eve_clients.contains_key(&halves.src));
+                assert_eq!(events.eve_clients[&halves.src].capture_window(), frame);
+            });
+            assert!(events.sources.contains(halves.src));
+            assert!(events.eve_clients.contains_key(&halves.src));
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), halves.src);
+            // The picture the server freed with the frame is freed again without an error.
+            assert!(errors.is_empty(), "{errors:?}");
+            let errors = assert_repainted(events, &halves, (GREEN, BLUE), "after the rebind");
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn unmapped_stale_frame_is_not_read() {
+        // After unframing, the old frame can be unmapped but alive when damage from before the
+        // ReparentNotify is read. Composites from unmapped windows are what the map-state
+        // guard prevents, so the capture must skip and keep the previous image.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+
+            reparent(ctx, halves.src, ctx.screen.root, 0);
+            ctx.conn.unmap_window(frame).unwrap().check().unwrap();
+            paint(ctx, &halves, YELLOW, CYAN);
+            errors.extend(pump_damage_first(events, |events| {
+                assert_eq!(
+                    preview_halves(events, halves.src),
+                    (BLUE, GREEN),
+                    "the stale capture must be skipped"
+                );
+            }));
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), halves.src);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (GREEN, BLUE),
+                "after the rebind",
+            ));
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn frame_recreated_with_the_same_id_rebinds() {
+        // The WM destroys the frame and creates a new one with the same ID before the daemon
+        // reads either ReparentNotify. The old picture died with the old frame.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+            assert!(errors.is_empty(), "{errors:?}");
+
+            reparent(ctx, halves.src, ctx.screen.root, 0);
+            ctx.conn.destroy_window(frame).unwrap().check().unwrap();
+            create_frame(ctx, frame, false);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            let errors = pump(events);
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), frame);
+            assert!(errors.is_empty(), "{errors:?}");
+            let errors = assert_repainted(events, &halves, (YELLOW, CYAN), "after the new frame");
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn nested_frames_read_through_the_window_that_owns_the_pixmap() {
+        // A frame holding a wrapper holding the client, offset on both axes, as KWin X11
+        // frames and wraps clients. A same-depth wrapper shares the frame's pixmap, so the
+        // preview reads the frame; a 24-bit wrapper in a 32-bit frame has its own pixmap.
+        for argb in [false, true] {
+            with_frame_fixture(|events| {
+                let ctx = events.app_ctx;
+                let frame = ctx.conn.generate_id().unwrap();
+                let wrapper = ctx.conn.generate_id().unwrap();
+                create_red_window(ctx, frame, ctx.screen.root, (0, 0, 600, 400), argb);
+                create_red_window(ctx, wrapper, frame, (40, TITLE_BAR, 540, 340), false);
+                let halves = halves_source(ctx);
+                ctx.conn
+                    .reparent_window(halves.src, wrapper, 8, 4)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                detect_halves(events, &halves);
+                let mut errors = pump(events);
+                let thumbnail = &events.eve_clients[&halves.src];
+                assert_eq!(thumbnail.parent(), Some(wrapper));
+                let expected = if argb { wrapper } else { frame };
+                assert_eq!(thumbnail.capture_window(), expected, "argb={argb}");
+                let case = format!("nested, argb={argb}");
+                errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), &case));
+                // Column 12 reads source column 25, which is the frame's red at x = 25 if the
+                // x offset is lost. Column 240 and row 131 hit the wrapper's red if doubled.
+                assert_eq!(preview_pixel(events, halves.src, 12, 131), GREEN, "{case}");
+                assert!(errors.is_empty(), "{errors:?}");
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn one_pixel_frame_is_not_read() {
+        // A 1×1 frame can hold a viewable source, and the frame is the drawable read, so the
+        // size guard must apply to it as well. The preview keeps its last image.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+
+            ctx.conn
+                .configure_window(frame, &ConfigureWindowAux::new().width(1).height(1))
+                .unwrap()
+                .check()
+                .unwrap();
+            paint(ctx, &halves, YELLOW, CYAN);
+            errors.extend(pump(events));
+            let attrs = ctx
+                .conn
+                .get_window_attributes(halves.src)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(attrs.map_state, MapState::VIEWABLE);
+            let (display, font) = (events.display_config, events.font_renderer);
+            events
+                .eve_clients
+                .get_mut(&halves.src)
+                .unwrap()
+                .update(display, font)
+                .unwrap();
+            assert_eq!(
+                preview_halves(events, halves.src),
+                (BLUE, GREEN),
+                "the 1×1 frame must not be read"
+            );
+            assert!(errors.is_empty(), "{errors:?}");
         });
     }
 }

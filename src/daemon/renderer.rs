@@ -3,8 +3,11 @@
 //! Handles low-level X11 window creation, rendering, and resource management.
 
 use anyhow::{Context, Result};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use x11rb::connection::Connection;
+use x11rb::cookie::Cookie;
+use x11rb::errors::{ConnectionError, ReplyError};
+use x11rb::protocol::ErrorKind;
 use x11rb::protocol::damage::{
     ConnectionExt as DamageExt, Damage, ReportLevel as DamageReportLevel,
 };
@@ -22,6 +25,157 @@ use crate::x11::{AppContext, to_fixed};
 use super::font::FontRenderer;
 use super::overlay::{OverlayIdentity, OverlayRenderer};
 use crate::config::DisplayConfig;
+
+/// Most parent links followed when looking for the window to read a source through.
+const MAX_ANCESTRY_DEPTH: usize = 16;
+
+/// Where a source window sits in the window tree, and the window its preview reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceAncestry {
+    /// The immediate parent, or `None` when the source is a child of root.
+    parent: Option<Window>,
+    /// The window the source picture reads; see [`query_ancestry`].
+    capture: Window,
+    /// The depth of `capture`, which picks the source picture format.
+    capture_depth: u8,
+}
+
+/// Finds the window that owns the pixmap the source draws into.
+///
+/// A window with the same depth as its parent normally has no pixmap of its own. It draws into
+/// the parent's pixmap at its offset, as a client does inside a same-depth WM frame (muffin,
+/// KWin X11). Some X servers (glamor) apply that offset before a scale transform, so reading
+/// the client shifts the preview by offset × (scale − 1). The walk climbs while depths match
+/// and stops at a child of root, which a compositor redirects into a pixmap at (0, 0), or at a
+/// window whose depth differs from its parent's. The X server redirects such a window into its
+/// own pixmap (a 24-bit client in a 32-bit frame), so it is read directly.
+///
+/// Equal depth is a heuristic for a shared pixmap, not a guarantee: a client that a compositor
+/// redirects on its own (manual redirection below the top level) has its own pixmap at the
+/// same depth, and reading the frame then shows the frame instead. No supported setup is known
+/// to do that.
+///
+/// A failed query or a chain deeper than [`MAX_ANCESTRY_DEPTH`] reads the source directly.
+fn query_ancestry(conn: &RustConnection, src: Window, src_depth: u8) -> SourceAncestry {
+    let mut parent = None;
+    let walk = (|| -> Result<Option<(Window, u8)>, ReplyError> {
+        let (mut window, mut depth) = (src, src_depth);
+        for _ in 0..MAX_ANCESTRY_DEPTH {
+            let tree = conn.query_tree(window)?.reply()?;
+            if tree.parent == tree.root {
+                return Ok(Some((window, depth)));
+            }
+            if window == src {
+                parent = Some(tree.parent);
+            }
+            let parent_depth = conn.get_geometry(tree.parent)?.reply()?.depth;
+            if parent_depth != depth {
+                return Ok(Some((window, depth)));
+            }
+            (window, depth) = (tree.parent, parent_depth);
+        }
+        Ok(None)
+    })();
+    let (capture, capture_depth) = match walk {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            warn!(
+                window = src,
+                "Window tree is deeper than {MAX_ANCESTRY_DEPTH} levels; reading the source window directly"
+            );
+            (src, src_depth)
+        }
+        Err(error) => {
+            warn!(window = src, error = %error, "Failed to query the source's ancestors; reading the source window directly");
+            (src, src_depth)
+        }
+    };
+    SourceAncestry {
+        parent,
+        capture,
+        capture_depth,
+    }
+}
+
+/// Replies about the window the source is read through, pipelined with the source's own.
+struct CaptureWindowCookies<'c> {
+    offset: Cookie<'c, RustConnection, TranslateCoordinatesReply>,
+    attrs: Cookie<'c, RustConnection, GetWindowAttributesReply>,
+    geometry: Cookie<'c, RustConnection, GetGeometryReply>,
+}
+
+impl CaptureWindowCookies<'_> {
+    fn discard(self) {
+        self.offset.discard_reply_and_errors();
+        self.attrs.discard_reply_and_errors();
+        self.geometry.discard_reply_and_errors();
+    }
+
+    /// Returns the source's offset inside `window`, or `None` when `window` cannot be read.
+    ///
+    /// After a WM unframes the source, the old frame can be unmapped or destroyed before the
+    /// ReparentNotify that rebinds the preview is read. So `window` gets its own checks:
+    ///
+    /// - Unmapped: skipped, for the same reason as the source's map-state guard.
+    /// - Destroyed: a `BadWindow` or `BadDrawable` naming `window` is not the source's own
+    ///   destruction, so it skips instead of failing.
+    /// - 1 px wide or high: skipped. Such a frame can hold a viewable source, so the source's
+    ///   size guard does not cover it.
+    ///
+    /// A stale frame that is still mapped is read until the rebind, which can show the frame's
+    /// own content for a moment.
+    fn readable_offset(self, window: Window) -> Result<Option<(i16, i16)>, ReplyError> {
+        let missing = |error: ReplyError| match &error {
+            ReplyError::X11Error(x11_error)
+                if matches!(
+                    x11_error.error_kind,
+                    ErrorKind::Window | ErrorKind::Drawable
+                ) && x11_error.bad_value == window =>
+            {
+                Ok(None)
+            }
+            _ => Err(error),
+        };
+        // Take every reply before deciding, so none is left to report an error later.
+        let (offset, attrs, geometry) = (
+            self.offset.reply(),
+            self.attrs.reply(),
+            self.geometry.reply(),
+        );
+        let offset = match offset {
+            Ok(offset) => offset,
+            Err(error) => return missing(error),
+        };
+        let attrs = match attrs {
+            Ok(attrs) => attrs,
+            Err(error) => return missing(error),
+        };
+        let geometry = match geometry {
+            Ok(geometry) => geometry,
+            Err(error) => return missing(error),
+        };
+        if attrs.map_state != MapState::VIEWABLE || geometry.width <= 1 || geometry.height <= 1 {
+            return Ok(None);
+        }
+        Ok(Some((offset.dst_x, offset.dst_y)))
+    }
+}
+
+/// Maps destination pixel `(u, v)` to source point `(sx·u + dx, sy·v + dy)` in 16.16 fixed point.
+///
+/// `(dx, dy)` is the source's offset inside the picture's window. It lives in the matrix,
+/// which Render applies in source space, so it is correct whether or not the server applies
+/// a window's offset inside its backing pixmap before the scale.
+fn source_transform(src_w: u16, src_h: u16, dx: i16, dy: i16, dst: Dimensions) -> Transform {
+    Transform {
+        matrix11: to_fixed(f32::from(src_w) / f32::from(dst.width)),
+        matrix13: to_fixed(f32::from(dx)),
+        matrix22: to_fixed(f32::from(src_h) / f32::from(dst.height)),
+        matrix23: to_fixed(f32::from(dy)),
+        matrix33: to_fixed(1.0),
+        ..Default::default()
+    }
+}
 
 #[derive(Debug)]
 /// Handles low-level X11 window creation, rendering, and resource management.
@@ -42,6 +196,12 @@ pub struct ThumbnailRenderer<'a> {
     /// The DAMAGE extension handle used to track updates to the source window.
     pub damage: Damage,
     root: Window,
+    /// The source's depth, kept for walking its ancestors again after a reparent.
+    src_depth: u8,
+    /// The window the source picture reads: the source itself when it has its own pixmap,
+    /// otherwise the same-depth ancestor whose pixmap it draws into (normally the WM frame).
+    /// The source's offset inside it goes into the transform; see [`query_ancestry`].
+    pub capture_window: Window,
 
     // === X11 Render Resources (private, owned resources) ===
     src_picture: Picture,
@@ -58,6 +218,35 @@ pub struct ThumbnailRenderer<'a> {
 impl<'a> ThumbnailRenderer<'a> {
     pub fn set_parent(&mut self, parent: Option<Window>) {
         self.parent = parent;
+    }
+
+    /// Rebuilds the source picture after the source was reparented.
+    ///
+    /// A window manager frames a client, unframes it on exit, or swaps its frame; each sends
+    /// the source a ReparentNotify. The picture is rebuilt even when the window it reads keeps
+    /// its ID: a WM can destroy a frame and create one with the same ID before this event is
+    /// read, and the old picture died with the old frame. A WM that later reparents the frame
+    /// itself sends the source nothing, so the old binding stays until the next reparent.
+    pub fn rebind_source(&mut self, ctx: &AppContext, character_name: &str) -> Result<()> {
+        let ancestry = query_ancestry(self.conn, self.src, self.src_depth);
+        let (picture, capture_window) =
+            Self::bind_source_picture(ctx, self.src, self.src_depth, ancestry, character_name)?;
+        let old_picture = std::mem::replace(&mut self.src_picture, picture);
+        let old_capture_window = std::mem::replace(&mut self.capture_window, capture_window);
+        // Destroying a window frees its pictures, so the old frame may have taken this one
+        // with it. Ignore the BadPicture that freeing it again would report.
+        self.conn
+            .render_free_picture(old_picture)
+            .with_context(|| format!("Failed to free old source picture for '{character_name}'"))?
+            .ignore_error();
+        info!(
+            character = %character_name,
+            window = self.src,
+            old_capture_window,
+            capture_window,
+            "Rebound preview after the source was reparented"
+        );
+        Ok(())
     }
 
     /// Create and configure the X11 window
@@ -207,47 +396,94 @@ impl<'a> ThumbnailRenderer<'a> {
         Ok(())
     }
 
-    /// Create render pictures and resources
-    fn create_render_resources(
+    /// Creates the picture that reads `src` through `capture`, checking that the server made it.
+    fn create_source_picture(
         ctx: &AppContext,
-        window: Window,
         src: Window,
-        src_depth: u8,
+        capture: Window,
+        capture_depth: u8,
         character_name: &str,
-    ) -> Result<(Picture, Picture)> {
-        // Determine source format based on window depth
-        let src_format = if src_depth == 32 {
-            info!(character = %character_name, depth = src_depth, format = "ARGB32", "Using ARGB format for source window");
+    ) -> Result<Picture> {
+        // Determine source format based on the depth of the window read
+        let src_format = if capture_depth == 32 {
+            info!(character = %character_name, depth = capture_depth, format = "ARGB32", "Using ARGB format for source window");
             ctx.formats.argb
         } else {
             // Default to RGB (usually 24-bit)
             // If it's not 32 or root depth, this might still be wrong, but it covers standard cases.
-            debug!(character = %character_name, depth = src_depth, format = "RGB24", "Using RGB format for source window");
+            debug!(character = %character_name, depth = capture_depth, format = "RGB24", "Using RGB format for source window");
             ctx.formats.rgb
         };
 
-        // Source picture
         let src_picture = ctx
             .conn
             .generate_id()
             .context("Failed to generate ID for source picture")?;
 
+        // Reading through an ancestor must include the source and its children. Reading the
+        // source itself uses the default mode, which already includes its own content.
+        let aux = if capture == src {
+            CreatePictureAux::new()
+        } else {
+            CreatePictureAux::new().subwindowmode(SubwindowMode::INCLUDE_INFERIORS)
+        };
         ctx.conn
-            .render_create_picture(src_picture, src, src_format, &CreatePictureAux::new())
-            .context(format!(
-                "Failed to create source picture for '{}'",
-                character_name
-            ))?;
+            .render_create_picture(src_picture, capture, src_format, &aux)
+            .map_err(ReplyError::from)
+            .and_then(|cookie| cookie.check())
+            .with_context(|| format!("Failed to create source picture for '{character_name}'"))?;
 
         // Apply bilinear filter for smoother downscaling (better text readability)
-        ctx.conn
+        if let Err(error) = ctx
+            .conn
             .render_set_picture_filter(src_picture, "bilinear".as_bytes(), &[])
-            .context(format!(
-                "Failed to set bilinear filter for '{}'",
-                character_name
-            ))?;
+            .map_err(ReplyError::from)
+            .and_then(|cookie| cookie.check())
+        {
+            // Best effort: if the window died, the server already freed the picture with it.
+            if let Ok(cookie) = ctx.conn.render_free_picture(src_picture) {
+                cookie.ignore_error();
+            }
+            return Err(error)
+                .with_context(|| format!("Failed to set bilinear filter for '{character_name}'"));
+        }
 
-        // Destination picture
+        Ok(src_picture)
+    }
+
+    /// Creates the source picture for `ancestry`, reading the source directly when the window
+    /// found by the walk vanished before the picture was made. Returns the window it reads.
+    fn bind_source_picture(
+        ctx: &AppContext,
+        src: Window,
+        src_depth: u8,
+        ancestry: SourceAncestry,
+        character_name: &str,
+    ) -> Result<(Picture, Window)> {
+        match Self::create_source_picture(
+            ctx,
+            src,
+            ancestry.capture,
+            ancestry.capture_depth,
+            character_name,
+        ) {
+            Ok(picture) => Ok((picture, ancestry.capture)),
+            Err(error) if ancestry.capture != src => {
+                warn!(character = %character_name, window = src, capture_window = ancestry.capture, error = ?error, "Failed to read the source through its frame; reading the source window directly");
+                let picture =
+                    Self::create_source_picture(ctx, src, src, src_depth, character_name)?;
+                Ok((picture, src))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Create the picture the preview is drawn into
+    fn create_destination_picture(
+        ctx: &AppContext,
+        window: Window,
+        character_name: &str,
+    ) -> Result<Picture> {
         let dst_picture = ctx
             .conn
             .generate_id()
@@ -263,8 +499,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 "Failed to create destination picture for '{}'",
                 character_name
             ))?;
-
-        Ok((src_picture, dst_picture))
+        Ok(dst_picture)
     }
 
     /// Create damage tracking for source window
@@ -357,9 +592,21 @@ impl<'a> ThumbnailRenderer<'a> {
             display_character_name,
         )?;
 
+        // Find the existing parent and the window to read (handles already-running windowed clients)
+        let ancestry = query_ancestry(ctx.conn, src, src_depth);
+        if let Some(parent) = ancestry.parent {
+            info!(
+                window = src,
+                parent,
+                capture_window = ancestry.capture,
+                "Detected existing parent for window"
+            );
+        }
+
         // Create rendering resources
-        let (src_picture, dst_picture) =
-            Self::create_render_resources(ctx, window, src, src_depth, character_name)?;
+        let (src_picture, capture_window) =
+            Self::bind_source_picture(ctx, src, src_depth, ancestry, character_name)?;
+        let dst_picture = Self::create_destination_picture(ctx, window, character_name)?;
 
         // Create overlay renderer
         let overlay = OverlayRenderer::new(
@@ -383,35 +630,11 @@ impl<'a> ThumbnailRenderer<'a> {
             // X11 Window Handles
             window,
             src,
-            parent: {
-                // Proactively check for existing parent (handle already-running windowed clients)
-                match ctx.conn.query_tree(src) {
-                    Ok(cookie) => match cookie.reply() {
-                        Ok(reply) => {
-                            if reply.parent != ctx.screen.root {
-                                info!(
-                                    window = src,
-                                    parent = reply.parent,
-                                    "Detected existing parent for window"
-                                );
-                                Some(reply.parent)
-                            } else {
-                                None
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to get query_tree reply: {:?}", e);
-                            None
-                        }
-                    },
-                    Err(e) => {
-                        tracing::warn!("Failed to send query_tree: {:?}", e);
-                        None
-                    }
-                }
-            },
+            parent: ancestry.parent,
             damage,
             root: ctx.screen.root,
+            src_depth,
+            capture_window,
 
             // X11 Render Resources
             src_picture,
@@ -443,6 +666,32 @@ impl<'a> ThumbnailRenderer<'a> {
         Ok(())
     }
 
+    /// Sends the per-frame queries about the window the source is read through.
+    fn capture_window_cookies(&self) -> Result<CaptureWindowCookies<'a>, ConnectionError> {
+        let offset = self
+            .conn
+            .translate_coordinates(self.src, self.capture_window, 0, 0)?;
+        let attrs = match self.conn.get_window_attributes(self.capture_window) {
+            Ok(attrs) => attrs,
+            Err(error) => {
+                offset.discard_reply_and_errors();
+                return Err(error);
+            }
+        };
+        match self.conn.get_geometry(self.capture_window) {
+            Ok(geometry) => Ok(CaptureWindowCookies {
+                offset,
+                attrs,
+                geometry,
+            }),
+            Err(error) => {
+                offset.discard_reply_and_errors();
+                attrs.discard_reply_and_errors();
+                Err(error)
+            }
+        }
+    }
+
     /// Captures the current content of the source window and composites it into the thumbnail.
     ///
     /// This applies the necessary scaling transform to fit the source content into the thumbnail dimensions.
@@ -451,7 +700,7 @@ impl<'a> ThumbnailRenderer<'a> {
     /// # Errors
     /// Returns an error if X11 composite operations fail.
     pub fn capture(&self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
-        // Pipeline the fresh queries instead of waiting before sending the second.
+        // Pipeline the fresh queries instead of waiting before sending the next.
         let attr_cookie = self.conn.get_window_attributes(self.src)?;
         let geom_cookie = match self.conn.get_geometry(self.src) {
             Ok(cookie) => cookie,
@@ -460,10 +709,27 @@ impl<'a> ThumbnailRenderer<'a> {
                 return Err(error.into());
             }
         };
+        // The window read through is asked about every frame too: the source's offset inside
+        // it moves with the frame's decorations, and it can go stale before a rebind.
+        let through_cookies = if self.capture_window == self.src {
+            None
+        } else {
+            match self.capture_window_cookies() {
+                Ok(cookies) => Some(cookies),
+                Err(error) => {
+                    attr_cookie.discard_reply_and_errors();
+                    geom_cookie.discard_reply_and_errors();
+                    return Err(error.into());
+                }
+            }
+        };
         let attrs = match attr_cookie.reply() {
             Ok(attrs) => attrs,
             Err(error) => {
                 geom_cookie.discard_reply_and_errors();
+                if let Some(cookies) = through_cookies {
+                    cookies.discard();
+                }
                 return Err(error.into());
             }
         };
@@ -473,6 +739,9 @@ impl<'a> ThumbnailRenderer<'a> {
         // triggers a "Double free or corruption" crash in glamor/Xwayland.
         if attrs.map_state != MapState::VIEWABLE {
             geom_cookie.discard_reply_and_errors();
+            if let Some(cookies) = through_cookies {
+                cookies.discard();
+            }
             // Debug logging for capture issues
             tracing::trace!(
                 character = character_name,
@@ -487,7 +756,30 @@ impl<'a> ThumbnailRenderer<'a> {
         // Steam/Proton windows race between events and actual state, leading to
         // invalid reads if we trust the cache. Always ask the server.
         // Query source window geometry fresh
-        let geom = geom_cookie.reply()?;
+        let geom = match geom_cookie.reply() {
+            Ok(geom) => geom,
+            Err(error) => {
+                if let Some(cookies) = through_cookies {
+                    cookies.discard();
+                }
+                return Err(error.into());
+            }
+        };
+        let (offset_x, offset_y) = match through_cookies {
+            None => (0, 0),
+            Some(cookies) => match cookies.readable_offset(self.capture_window)? {
+                Some(offset) => offset,
+                None => {
+                    debug!(
+                        character = character_name,
+                        src_window = self.src,
+                        capture_window = self.capture_window,
+                        "Skipping capture through an unreadable frame until the rebind"
+                    );
+                    return Ok(false);
+                }
+            },
+        };
         let src_width = geom.width;
         let src_height = geom.height;
 
@@ -497,6 +789,8 @@ impl<'a> ThumbnailRenderer<'a> {
             src_window = self.src,
             width = src_width,
             height = src_height,
+            offset_x,
+            offset_y,
             "Capturing source window"
         );
 
@@ -512,12 +806,8 @@ impl<'a> ThumbnailRenderer<'a> {
             return Ok(false);
         }
 
-        let transform = Transform {
-            matrix11: to_fixed(src_width as f32 / dimensions.width as f32),
-            matrix22: to_fixed(src_height as f32 / dimensions.height as f32),
-            matrix33: to_fixed(1.0),
-            ..Default::default()
-        };
+        // The source origin stays (0, 0) in the composite; the offset is only in the matrix.
+        let transform = source_transform(src_width, src_height, offset_x, offset_y, dimensions);
         self.conn
             .render_set_picture_transform(self.src_picture, transform)
             .with_context(|| format!("Failed to set transform for '{}'", character_name))?;
@@ -761,5 +1051,119 @@ impl Drop for ThumbnailRenderer<'_> {
         if let Err(e) = self.conn.flush() {
             error!(error = %e, "Failed to flush X11 connection during cleanup");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::x11::{CachedAtoms, CachedFormats};
+    use x11rb::protocol::Event;
+
+    const ONE: i32 = 1 << 16;
+
+    /// Row-major entries; `Transform` has no `PartialEq` without x11rb's extra-traits feature.
+    fn entries(t: &Transform) -> [i32; 9] {
+        [
+            t.matrix11, t.matrix12, t.matrix13, t.matrix21, t.matrix22, t.matrix23, t.matrix31,
+            t.matrix32, t.matrix33,
+        ]
+    }
+
+    #[test]
+    fn source_transform_identity() {
+        let transform = source_transform(250, 140, 0, 0, Dimensions::new(250, 140));
+        assert_eq!(entries(&transform), [ONE, 0, 0, 0, ONE, 0, 0, 0, ONE]);
+    }
+
+    #[test]
+    fn source_transform_scales_each_axis() {
+        let transform = source_transform(1920, 1008, 0, 0, Dimensions::new(250, 140));
+        let (sx, sy) = (to_fixed(7.68), to_fixed(7.2));
+        assert_eq!(entries(&transform), [sx, 0, 0, 0, sy, 0, 0, 0, ONE]);
+    }
+
+    #[test]
+    fn source_transform_translates_by_the_offset_in_source_space() {
+        let transform = source_transform(1920, 1008, 4, 32, Dimensions::new(500, 280));
+        let (sx, sy) = (to_fixed(3.84), to_fixed(3.6));
+        assert_eq!(
+            entries(&transform),
+            [sx, 0, 4 * ONE, 0, sy, 32 * ONE, 0, 0, ONE]
+        );
+
+        let negative = source_transform(100, 100, -3, -7, Dimensions::new(100, 100));
+        assert_eq!(
+            entries(&negative),
+            [ONE, 0, -3 * ONE, 0, ONE, -7 * ONE, 0, 0, ONE]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn binding_falls_back_to_the_source_when_the_frame_is_gone() {
+        assert_eq!(
+            std::env::var("EPM_X11_TESTS").as_deref(),
+            Ok("1"),
+            "run display tests with EPM_X11_TESTS=1 under an isolated Xvfb server"
+        );
+        let (conn, screen_number) = x11rb::connect(None).unwrap();
+        let screen = &conn.setup().roots[screen_number];
+        let atoms = CachedAtoms::new(&conn).unwrap();
+        let formats = CachedFormats::new(&conn, screen).unwrap();
+        let ctx = AppContext {
+            conn: &conn,
+            screen,
+            atoms: &atoms,
+            formats: &formats,
+        };
+        let window = || {
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                screen.root_depth,
+                window,
+                screen.root,
+                0,
+                0,
+                100,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            window
+        };
+        let assert_no_async_errors = || {
+            conn.get_input_focus().unwrap().reply().unwrap();
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                assert!(!matches!(event, Event::Error(_)), "{event:?}");
+            }
+        };
+        let (src, frame) = (window(), window());
+        // The frame dies between the ancestry walk and the picture.
+        conn.destroy_window(frame).unwrap().check().unwrap();
+        let ancestry = SourceAncestry {
+            parent: Some(frame),
+            capture: frame,
+            capture_depth: screen.root_depth,
+        };
+        let depth = screen.root_depth;
+        let (picture, capture) =
+            ThumbnailRenderer::bind_source_picture(&ctx, src, depth, ancestry, "test").unwrap();
+        assert_eq!(capture, src);
+        // The fallback picture is real, and the failed attempt left no async error behind.
+        conn.render_free_picture(picture).unwrap().check().unwrap();
+        assert_no_async_errors();
+
+        // With the source gone as well, binding fails instead of returning a dead picture.
+        conn.destroy_window(src).unwrap().check().unwrap();
+        assert!(
+            ThumbnailRenderer::bind_source_picture(&ctx, src, depth, ancestry, "test").is_err()
+        );
+        assert_no_async_errors();
     }
 }

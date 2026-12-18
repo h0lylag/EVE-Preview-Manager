@@ -278,9 +278,24 @@ impl<'a> Thumbnail<'a> {
         self.renderer.parent
     }
 
+    /// Returns the window the preview reads the source through.
+    #[cfg(test)]
+    pub fn capture_window(&self) -> Window {
+        self.renderer.capture_window
+    }
+
     /// Updates the parent window ID (e.g. after a ReparentNotify event).
     pub fn set_parent(&mut self, parent: Option<Window>) {
         self.renderer.set_parent(parent);
+    }
+
+    /// Rebuilds how the source is read after it was reparented (a ReparentNotify event).
+    pub fn rebind_source(&mut self, ctx: &AppContext<'_>) -> Result<()> {
+        let name = effective_character_name_from(
+            &self.character_name,
+            self.remembered_character_name.as_deref(),
+        );
+        self.renderer.rebind_source(ctx, name)
     }
 
     /// Checks if the thumbnail is currently visible (mapped and not hidden).

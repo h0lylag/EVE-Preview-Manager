@@ -69,6 +69,14 @@ pub(super) fn handle_event(ctx: &mut EventContext, event: Event) -> Result<()> {
                 thumbnail.set_parent(
                     super::focus::real_window(ctx.app_ctx, event.parent).then_some(event.parent),
                 );
+                // Framing, unframing and frame swaps change the window the preview reads through.
+                if let Err(error) = thumbnail.rebind_source(ctx.app_ctx) {
+                    tracing::warn!(
+                        window = event.window,
+                        error = ?error,
+                        "Failed to rebind preview after reparent"
+                    );
+                }
             }
             super::activation::reconcile(ctx, std::time::Instant::now());
             Ok(())
