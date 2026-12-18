@@ -1555,9 +1555,10 @@ mod tests {
             let lsb = conn.setup().image_byte_order == ImageOrder::LSB_FIRST;
             image
                 .data
-                .chunks_exact(4)
-                .map(|bytes| {
-                    let bytes = bytes.try_into().unwrap();
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&bytes| {
                     let pixel = if lsb {
                         u32::from_le_bytes(bytes)
                     } else {

@@ -1242,8 +1242,8 @@ mod tests {
     /// Asserts that every pixel of the preview has `alpha` (±1).
     fn assert_uniform_alpha(events: &EventContext<'_, '_>, src: Window, alpha: u32) {
         let image = preview_image(events.app_ctx, &events.eve_clients[&src]);
-        for bytes in image.chunks_exact(4) {
-            let pixel = pixel_from(events.app_ctx, bytes.try_into().unwrap());
+        for &bytes in image.as_chunks::<4>().0 {
+            let pixel = pixel_from(events.app_ctx, bytes);
             assert!(
                 (pixel >> 24).abs_diff(alpha) <= 1,
                 "pixel {pixel:#010x} does not have alpha {alpha:#04x}"
@@ -2548,8 +2548,10 @@ mod tests {
             assert_uniform_alpha(events, src, 0xBF);
             let image = preview_image(ctx, &events.eve_clients[&src]);
             let pixels: Vec<u32> = image
-                .chunks_exact(4)
-                .map(|bytes| pixel_from(ctx, bytes.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&bytes| pixel_from(ctx, bytes))
                 .collect();
             let green = pixels
                 .iter()
@@ -2876,9 +2878,10 @@ mod tests {
                             .unwrap();
                         let pixels: Vec<u32> = reply
                             .data
-                            .chunks_exact(4)
-                            .map(|bytes| {
-                                let bytes = bytes.try_into().unwrap();
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&bytes| {
                                 if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
                                     u32::from_le_bytes(bytes)
                                 } else {
