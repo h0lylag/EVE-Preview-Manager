@@ -52,6 +52,39 @@
   </screenshots>
 
   <releases>
+    <release version="1.10.0-beta.1" date="2026-12-18" type="development">
+      <description>
+        <p>New:</p>
+        <ul>
+          <li>Added an option to hide the preview when only one EVE client is running.</li>
+          <li>Added an option to hide the preview of the active window.</li>
+        </ul>
+        <p>Fixed:</p>
+        <ul>
+          <li>Fixed previews of windowed EVE clients being shifted, with the top cut off and a black
+            bar at the bottom, on Cinnamon and some other X11 desktops.</li>
+          <li>Fixed previews disappearing over fullscreen EVE clients on KDE Plasma 6.8.4.</li>
+          <li>Fixed previews at 100% opacity still being treated as slightly translucent.</li>
+          <li>Fixed the "Hide thumbnails when EVE loses focus" option incorrectly hiding previews
+            when switching between clients.</li>
+          <li>Fixed previews not redrawing after being uncovered or resized, and losing their name
+            and border overlay after a resize.</li>
+          <li>Fixed previews showing the wrong minimized state at startup or after a client was
+            restored.</li>
+          <li>Fixed EVE clients and custom sources being reclassified when their window title
+            changed, which could mix up their settings.</li>
+          <li>Fixed a backup test that caused builds to fail on Arch Linux when the temporary
+            directory used tmpfs.</li>
+        </ul>
+        <p>Other:</p>
+        <ul>
+          <li>Reduced CPU use when repainting previews.</li>
+          <li>Reworked client and custom-source tracking for more reliable cycling across logins
+            and character changes.</li>
+          <li>Updated Nix inputs and CI build artifact names.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.9.1-beta.1" date="2026-09-28" type="development">
       <description>
         <p>Fixed:</p>
