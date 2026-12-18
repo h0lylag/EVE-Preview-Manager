@@ -2,8 +2,11 @@
 //!
 //! Handles low-level X11 window creation, rendering, and resource management.
 
+use std::cell::Cell;
+
 use anyhow::{Context, Result};
 use tracing::{debug, error, info, warn};
+use x11rb::NONE;
 use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
 use x11rb::errors::{ConnectionError, ReplyError};
@@ -12,15 +15,18 @@ use x11rb::protocol::damage::{
     ConnectionExt as DamageExt, Damage, ReportLevel as DamageReportLevel,
 };
 use x11rb::protocol::render::{
-    ConnectionExt as RenderExt, CreatePictureAux, PictOp, Picture, Transform,
+    Color, ConnectionExt as RenderExt, CreatePictureAux, PictOp, Pictformat, Picture, Transform,
 };
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
+use crate::common::color::Opacity;
 use crate::common::constants::x11;
 use crate::common::types::{Dimensions, SourceKind};
-use crate::x11::{AppContext, to_fixed};
+use crate::x11::{
+    AppContext, ArgbWindowVisual, PendingResources, free_picture, free_pixmap, to_fixed,
+};
 
 use super::font::FontRenderer;
 use super::overlay::{OverlayIdentity, OverlayRenderer};
@@ -177,13 +183,264 @@ fn source_transform(src_w: u16, src_h: u16, dx: i16, dy: i16, dst: Dimensions) -
     }
 }
 
+/// Fills a canvas with opaque black and waits for the server to confirm it.
+fn clear_canvas(conn: &RustConnection, picture: Picture, dimensions: Dimensions) -> Result<()> {
+    let black = Color {
+        red: 0,
+        green: 0,
+        blue: 0,
+        alpha: 0xffff,
+    };
+    let everything = Rectangle {
+        x: 0,
+        y: 0,
+        width: dimensions.width,
+        height: dimensions.height,
+    };
+    conn.render_fill_rectangles(PictOp::SRC, picture, black, &[everything])
+        .map_err(ReplyError::from)
+        .and_then(|cookie| cookie.check())
+        .context("Failed to clear the preview canvas")
+}
+
+/// Creates an opaque canvas of `dimensions`, filled black.
+///
+/// A capture can be skipped (source unmapped or 1×1) right after the canvas is made, and the
+/// frame is still finished and shown. Black keeps undefined pixels off the screen. Nothing is
+/// left behind if any step fails.
+fn create_canvas(
+    conn: &RustConnection,
+    root: Window,
+    depth: u8,
+    format: Pictformat,
+    dimensions: Dimensions,
+    character_name: &str,
+) -> Result<(Pixmap, Picture)> {
+    let mut pending = PendingResources::new(conn);
+    let pixmap = conn
+        .generate_id()
+        .context("Failed to generate ID for preview canvas")?;
+    conn.create_pixmap(depth, pixmap, root, dimensions.width, dimensions.height)
+        .map_err(ReplyError::from)
+        .and_then(|cookie| cookie.check())
+        .with_context(|| format!("Failed to create preview canvas for '{character_name}'"))?;
+    pending.pixmaps.push(pixmap);
+    let picture = conn
+        .generate_id()
+        .context("Failed to generate ID for preview canvas picture")?;
+    conn.render_create_picture(picture, pixmap, format, &CreatePictureAux::new())
+        .map_err(ReplyError::from)
+        .and_then(|cookie| cookie.check())
+        .with_context(|| {
+            format!("Failed to create preview canvas picture for '{character_name}'")
+        })?;
+    pending.pictures.push(picture);
+    clear_canvas(conn, picture, dimensions).with_context(|| format!("for '{character_name}'"))?;
+    pending.keep();
+    Ok((pixmap, picture))
+}
+
+/// How finished frames reach the preview window.
+///
+/// KWin 6.8.4 ignores a window whose `_NET_WM_WINDOW_OPACITY` is below 1.0 when it decides
+/// whether a fullscreen window can be scanned out directly, so such previews vanish over a
+/// fullscreen EVE client (KDE bug 530138). A translucent preview therefore keeps window opacity
+/// at 1.0 and carries its alpha in its pixels: every frame is drawn into an opaque canvas as
+/// before, then copied into a depth-32 ARGB window through a solid alpha mask. Compositors treat
+/// such pixels as premultiplied, which is what that copy produces.
+#[derive(Debug)]
+enum Presentation {
+    /// An opaque preview, or one without an ARGB visual: frames are drawn into the window.
+    Direct { window_picture: Picture },
+    /// A translucent preview on an ARGB window.
+    Masked(MaskedPresentation),
+}
+
+#[derive(Debug)]
+struct MaskedPresentation {
+    /// Root-depth pixmap holding the last finished frame, overlay included.
+    canvas: Pixmap,
+    canvas_picture: Picture,
+    canvas_depth: u8,
+    canvas_format: Pictformat,
+    /// ARGB8888 picture of the preview window.
+    window_picture: Picture,
+    /// Solid fill at the configured opacity.
+    alpha_mask: Picture,
+    /// Whether a compositor blends the window. Without one the frame is copied opaque, since
+    /// the server would show premultiplied pixels as they are (darker, not see-through).
+    translucent: bool,
+}
+
+impl Presentation {
+    /// The picture frames are drawn into.
+    fn target(&self) -> Picture {
+        match self {
+            Self::Direct { window_picture } => *window_picture,
+            Self::Masked(masked) => masked.canvas_picture,
+        }
+    }
+
+    /// Creates the pictures for `window`. `argb` is `Some` when the window was made with it.
+    fn create(
+        ctx: &AppContext,
+        window: Window,
+        argb: Option<ArgbWindowVisual>,
+        opacity: Opacity,
+        dimensions: Dimensions,
+        character_name: &str,
+    ) -> Result<Self> {
+        let Some(argb) = argb else {
+            let window_picture = ctx
+                .conn
+                .generate_id()
+                .context("Failed to generate ID for destination picture")?;
+            ctx.conn
+                .render_create_picture(
+                    window_picture,
+                    window,
+                    ctx.formats.rgb,
+                    &CreatePictureAux::new(),
+                )
+                .with_context(|| {
+                    format!("Failed to create destination picture for '{character_name}'")
+                })?;
+            return Ok(Self::Direct { window_picture });
+        };
+
+        let (canvas, canvas_picture) = create_canvas(
+            ctx.conn,
+            ctx.screen.root,
+            ctx.screen.root_depth,
+            ctx.formats.rgb,
+            dimensions,
+            character_name,
+        )?;
+        // Built in steps; whatever exists is freed if a later step fails.
+        let mut masked = MaskedPresentation {
+            canvas,
+            canvas_picture,
+            canvas_depth: ctx.screen.root_depth,
+            canvas_format: ctx.formats.rgb,
+            window_picture: NONE,
+            alpha_mask: NONE,
+            translucent: ctx.compositor.is_active(),
+        };
+        let built = (|| -> Result<()> {
+            let window_picture = ctx.conn.generate_id()?;
+            ctx.conn
+                .render_create_picture(
+                    window_picture,
+                    window,
+                    argb.format,
+                    &CreatePictureAux::new(),
+                )
+                .map_err(ReplyError::from)
+                .and_then(|cookie| cookie.check())
+                .context("Failed to create the ARGB window picture")?;
+            masked.window_picture = window_picture;
+            let alpha_mask = ctx.conn.generate_id()?;
+            let alpha = Color {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: opacity.to_render_alpha(),
+            };
+            ctx.conn
+                .render_create_solid_fill(alpha_mask, alpha)
+                .map_err(ReplyError::from)
+                .and_then(|cookie| cookie.check())
+                .context("Failed to create the opacity mask")?;
+            masked.alpha_mask = alpha_mask;
+            Ok(())
+        })();
+        let presentation = Self::Masked(masked);
+        if let Err(error) = built {
+            presentation.release(ctx.conn);
+            return Err(error).with_context(|| {
+                format!("Failed to set up translucent presentation for '{character_name}'")
+            });
+        }
+        Ok(presentation)
+    }
+
+    /// Copies the finished canvas into a translucent window; draws nothing for `Direct`.
+    fn present(&self, conn: &RustConnection, dimensions: Dimensions) -> Result<()> {
+        let Self::Masked(masked) = self else {
+            return Ok(());
+        };
+        let mask = if masked.translucent {
+            masked.alpha_mask
+        } else {
+            NONE
+        };
+        conn.render_composite(
+            PictOp::SRC,
+            masked.canvas_picture,
+            mask,
+            masked.window_picture,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            dimensions.width,
+            dimensions.height,
+        )
+        .context("Failed to present the preview canvas")?;
+        Ok(())
+    }
+
+    /// Frees every resource this presentation created. `NONE` entries were never made.
+    fn release(&self, conn: &RustConnection) {
+        match self {
+            Self::Direct { window_picture } => free_picture(conn, *window_picture),
+            Self::Masked(masked) => {
+                for picture in [
+                    masked.alpha_mask,
+                    masked.window_picture,
+                    masked.canvas_picture,
+                ] {
+                    if picture != NONE {
+                        free_picture(conn, picture);
+                    }
+                }
+                free_pixmap(conn, masked.canvas);
+            }
+        }
+    }
+}
+
+/// Releases a presentation if renderer construction fails after it was made.
+struct PresentationGuard<'c> {
+    conn: &'c RustConnection,
+    presentation: Option<Presentation>,
+}
+
+impl PresentationGuard<'_> {
+    fn into_inner(mut self) -> Presentation {
+        self.presentation
+            .take()
+            .expect("presentation is taken only once")
+    }
+}
+
+impl Drop for PresentationGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(presentation) = self.presentation.take() {
+            presentation.release(self.conn);
+        }
+    }
+}
+
 #[derive(Debug)]
 /// Handles low-level X11 window creation, rendering, and resource management.
 ///
 /// This struct is responsible for:
 /// - Creating and managing the X11 thumbnail window.
-/// - Setting window properties (opacity, input masks, PID).
-/// - Compositing the source window and overlay onto the thumbnail window.
+/// - Setting window properties (input masks, PID, and opacity only as a fallback).
+/// - Compositing the source window and overlay, and presenting translucent frames.
 /// - Handling X11 resource cleanup via `Drop`.
 pub struct ThumbnailRenderer<'a> {
     // === X11 Window Handles ===
@@ -205,7 +462,11 @@ pub struct ThumbnailRenderer<'a> {
 
     // === X11 Render Resources (private, owned resources) ===
     src_picture: Picture,
-    dst_picture: Picture,
+    /// Where frames are drawn and how they reach the window; see [`Presentation`].
+    presentation: Presentation,
+    /// Whether the overlay changed since it was last composited onto a frame. A frame whose
+    /// capture is skipped redraws the overlay only then, so translucent pixels do not build up.
+    overlay_changed: Cell<bool>,
 
     // === Overlay Renderer (handles text, border, pixmap) ===
     overlay: OverlayRenderer<'a>,
@@ -249,14 +510,65 @@ impl<'a> ThumbnailRenderer<'a> {
         Ok(())
     }
 
-    /// Create and configure the X11 window
+    /// Creates the preview window: depth 32 with `argb`, otherwise at the root's depth.
+    ///
+    /// Returns the visual actually used. If the server refuses the ARGB window, the preview
+    /// falls back to an opaque window and `None`, and opacity goes through the window property.
     fn create_window(
         ctx: &AppContext,
         character_name: &str,
         x: i16,
         y: i16,
         dimensions: Dimensions,
-    ) -> Result<Window> {
+        argb: Option<ArgbWindowVisual>,
+    ) -> Result<(Window, Option<ArgbWindowVisual>)> {
+        let base = CreateWindowAux::new()
+            .override_redirect(x11::OVERRIDE_REDIRECT)
+            .event_mask(
+                EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION,
+            );
+        if let Some(argb) = argb {
+            let window = ctx
+                .conn
+                .generate_id()
+                .context("Failed to generate X11 window ID")?;
+            // A visual other than the parent's needs its own colormap and border pixel, or the
+            // server answers BadMatch. A transparent background covers the time before the
+            // first frame.
+            let created = ctx
+                .conn
+                .create_window(
+                    x11::ARGB_DEPTH,
+                    window,
+                    ctx.screen.root,
+                    x,
+                    y,
+                    dimensions.width,
+                    dimensions.height,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    argb.visual,
+                    &base
+                        .colormap(argb.colormap)
+                        .border_pixel(0)
+                        .background_pixel(0),
+                )
+                .map_err(ReplyError::from)
+                .and_then(|cookie| cookie.check());
+            match created {
+                Ok(()) => return Ok((window, Some(argb))),
+                Err(error) => warn!(
+                    character = %character_name,
+                    error = ?error,
+                    "Failed to create an ARGB preview window; using an opaque window and the opacity property"
+                ),
+            }
+        }
+
         let window = ctx
             .conn
             .generate_id()
@@ -273,22 +585,14 @@ impl<'a> ThumbnailRenderer<'a> {
                 0,
                 WindowClass::INPUT_OUTPUT,
                 ctx.screen.root_visual,
-                &CreateWindowAux::new()
-                    .override_redirect(x11::OVERRIDE_REDIRECT)
-                    .event_mask(
-                        EventMask::SUBSTRUCTURE_NOTIFY
-                            | EventMask::EXPOSURE
-                            | EventMask::BUTTON_PRESS
-                            | EventMask::BUTTON_RELEASE
-                            | EventMask::POINTER_MOTION,
-                    ),
+                &base,
             )
             .context(format!(
                 "Failed to create thumbnail window for '{}'",
                 character_name
             ))?;
 
-        Ok(window)
+        Ok((window, None))
     }
 
     fn set_window_title(
@@ -326,11 +630,14 @@ impl<'a> ThumbnailRenderer<'a> {
         Ok(())
     }
 
-    /// Setup window properties (title, opacity, WM_CLASS, always-on-top, PID)
+    /// Setup window properties (title, WM_CLASS, always-on-top, PID, and opacity if needed)
+    ///
+    /// `net_wm_opacity` is set only for a translucent preview without an ARGB window. KWin 6.8.4
+    /// hides such windows over a direct-scanout fullscreen window, so the pixel path is preferred.
     fn setup_window_properties(
         ctx: &AppContext,
         window: Window,
-        opacity: u32,
+        net_wm_opacity: Option<u32>,
         character_name: &str,
         display_character_name: &str,
     ) -> Result<()> {
@@ -350,19 +657,20 @@ impl<'a> ThumbnailRenderer<'a> {
                 character_name
             ))?;
 
-        // Set opacity
-        ctx.conn
-            .change_property32(
-                PropMode::REPLACE,
-                window,
-                ctx.atoms.net_wm_window_opacity,
-                AtomEnum::CARDINAL,
-                &[opacity],
-            )
-            .context(format!(
-                "Failed to set window opacity for '{}'",
-                character_name
-            ))?;
+        if let Some(opacity) = net_wm_opacity {
+            ctx.conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    window,
+                    ctx.atoms.net_wm_window_opacity,
+                    AtomEnum::CARDINAL,
+                    &[opacity],
+                )
+                .context(format!(
+                    "Failed to set window opacity for '{}'",
+                    character_name
+                ))?;
+        }
 
         // Set WM_CLASS
         ctx.conn
@@ -478,30 +786,6 @@ impl<'a> ThumbnailRenderer<'a> {
         }
     }
 
-    /// Create the picture the preview is drawn into
-    fn create_destination_picture(
-        ctx: &AppContext,
-        window: Window,
-        character_name: &str,
-    ) -> Result<Picture> {
-        let dst_picture = ctx
-            .conn
-            .generate_id()
-            .context("Failed to generate ID for destination picture")?;
-        ctx.conn
-            .render_create_picture(
-                dst_picture,
-                window,
-                ctx.formats.rgb,
-                &CreatePictureAux::new(),
-            )
-            .context(format!(
-                "Failed to create destination picture for '{}'",
-                character_name
-            ))?;
-        Ok(dst_picture)
-    }
-
     /// Create damage tracking for source window
     fn create_damage_tracking(
         ctx: &AppContext,
@@ -548,8 +832,16 @@ impl<'a> ThumbnailRenderer<'a> {
         y: i16,
         dimensions: Dimensions,
     ) -> Result<Self> {
-        // Create window and setup properties
-        let window = Self::create_window(ctx, character_name, x, y, dimensions)?;
+        // Create window and setup properties. Translucent previews get an ARGB window when the
+        // screen has one; see [`Presentation`].
+        let opacity = display_config.opacity;
+        let wanted_argb = if opacity.is_opaque() {
+            None
+        } else {
+            ctx.formats.argb_window
+        };
+        let (window, argb) =
+            Self::create_window(ctx, character_name, x, y, dimensions, wanted_argb)?;
 
         // RAII guard to automatically destroy the window if initialization fails partially
         // This ensures we don't leak orphaned windows if we error out before returning the valid Thumbnail struct
@@ -584,10 +876,12 @@ impl<'a> ThumbnailRenderer<'a> {
             should_cleanup: true,
         };
 
+        let net_wm_opacity =
+            (!opacity.is_opaque() && argb.is_none()).then(|| opacity.to_net_wm_opacity());
         Self::setup_window_properties(
             ctx,
             window,
-            display_config.opacity,
+            net_wm_opacity,
             character_name,
             display_character_name,
         )?;
@@ -606,7 +900,21 @@ impl<'a> ThumbnailRenderer<'a> {
         // Create rendering resources
         let (src_picture, capture_window) =
             Self::bind_source_picture(ctx, src, src_depth, ancestry, character_name)?;
-        let dst_picture = Self::create_destination_picture(ctx, window, character_name)?;
+        // The picture belongs to the source (or its frame), not to the preview window, so it
+        // outlives a failed construction unless freed here.
+        let mut source_guard = PendingResources::new(ctx.conn);
+        source_guard.pictures.push(src_picture);
+        let presentation = PresentationGuard {
+            conn: ctx.conn,
+            presentation: Some(Presentation::create(
+                ctx,
+                window,
+                argb,
+                opacity,
+                dimensions,
+                character_name,
+            )?),
+        };
 
         // Create overlay renderer
         let overlay = OverlayRenderer::new(
@@ -638,7 +946,9 @@ impl<'a> ThumbnailRenderer<'a> {
 
             // X11 Render Resources
             src_picture,
-            dst_picture,
+            presentation: presentation.into_inner(),
+            // The overlay was just drawn and is not on any frame yet.
+            overlay_changed: Cell::new(true),
 
             // Overlay
             overlay,
@@ -648,15 +958,24 @@ impl<'a> ThumbnailRenderer<'a> {
             atoms: ctx.atoms,
         };
 
-        // Success! Disable cleanup guard since Thumbnail's Drop will handle it now
+        // Success! Disable cleanup guards since Thumbnail's Drop will handle it now
+        source_guard.keep();
         window_guard.should_cleanup = false;
 
         Ok(renderer)
     }
 
     /// Maps the thumbnail window, making it visible on screen.
+    ///
+    /// The X server can discard an unmapped window's contents, for example with no compositor
+    /// and no backing store. A translucent preview presents again from its canvas, but a Direct
+    /// window has no copy of its last frame. So after a map, the next full update draws the
+    /// overlay again even if its capture is skipped, and the border and label come back.
     pub fn map(&self) -> Result<()> {
         self.conn.map_window(self.window)?.check()?;
+        if matches!(self.presentation, Presentation::Direct { .. }) {
+            self.overlay_changed.set(true);
+        }
         Ok(())
     }
 
@@ -816,7 +1135,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 PictOp::SRC,
                 self.src_picture,
                 0u32,
-                self.dst_picture,
+                self.presentation.target(),
                 0,
                 0,
                 0,
@@ -847,7 +1166,7 @@ impl<'a> ThumbnailRenderer<'a> {
         };
 
         self.conn
-            .render_fill_rectangles(PictOp::SRC, self.dst_picture, color, &[rect])
+            .render_fill_rectangles(PictOp::SRC, self.presentation.target(), color, &[rect])
             .with_context(|| format!("Failed to fill static color for '{}'", character_name))?;
         Ok(())
     }
@@ -866,6 +1185,7 @@ impl<'a> ThumbnailRenderer<'a> {
         skipped: bool,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
+        self.overlay_changed.set(true);
         self.overlay.draw_border(
             display_config,
             identity,
@@ -886,6 +1206,7 @@ impl<'a> ThumbnailRenderer<'a> {
         dimensions: Dimensions,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
+        self.overlay_changed.set(true);
         self.overlay
             .draw_minimized(display_config, identity, dimensions, font_renderer)?;
 
@@ -901,10 +1222,11 @@ impl<'a> ThumbnailRenderer<'a> {
         };
         self.fill_static(identity.style, dimensions, black)?;
 
-        self.overlay(identity.style, dimensions).context(format!(
-            "Failed to update minimized display for '{}'",
-            identity.style
-        ))?;
+        self.finish_frame(identity.style, dimensions)
+            .context(format!(
+                "Failed to update minimized display for '{}'",
+                identity.style
+            ))?;
         Ok(())
     }
 
@@ -913,14 +1235,16 @@ impl<'a> ThumbnailRenderer<'a> {
         Self::set_window_title(self.conn, self.atoms, self.window, name)
     }
 
-    /// Composites the text/border overlay on top of the thumbnail content.
-    pub fn overlay(&self, character_name: &str, dimensions: Dimensions) -> Result<()> {
+    /// Composites the text/border overlay onto the frame, then shows the finished frame.
+    ///
+    /// Every draw path ends here, so a translucent preview's window gets each finished frame.
+    pub fn finish_frame(&self, character_name: &str, dimensions: Dimensions) -> Result<()> {
         self.conn
             .render_composite(
                 PictOp::OVER,
                 self.overlay.overlay_picture,
                 0u32,
-                self.dst_picture,
+                self.presentation.target(),
                 0,
                 0,
                 0,
@@ -936,14 +1260,55 @@ impl<'a> ThumbnailRenderer<'a> {
                     character_name
                 )
             })?;
-        Ok(())
+        self.overlay_changed.set(false);
+        self.presentation
+            .present(self.conn, dimensions)
+            .with_context(|| format!("Failed to present the frame for '{character_name}'"))
+    }
+
+    /// Shows the last finished frame again. A translucent preview presents its canvas; an
+    /// opaque window already holds its frame and is left alone.
+    pub fn show_last_frame(&self, dimensions: Dimensions) -> Result<()> {
+        self.presentation.present(self.conn, dimensions)
+    }
+
+    /// Follows a compositor starting or stopping: a translucent preview shows its alpha only
+    /// while one runs. A `visible` preview shows its last finished frame again, without a new
+    /// capture or another overlay pass. A hidden one only records the state and uses it in its
+    /// next repaint.
+    pub fn set_compositing(
+        &mut self,
+        active: bool,
+        dimensions: Dimensions,
+        visible: bool,
+    ) -> Result<()> {
+        let Presentation::Masked(masked) = &mut self.presentation else {
+            return Ok(());
+        };
+        if masked.translucent == active {
+            return Ok(());
+        }
+        masked.translucent = active;
+        if !visible {
+            return Ok(());
+        }
+        self.presentation.present(self.conn, dimensions)
     }
 
     /// Logic for full update cycle: capture source -> apply overlay.
+    ///
+    /// A skipped capture (source unmapped or 1×1) leaves the last image in the frame. The
+    /// overlay is drawn onto it again only if it changed, so a changed border or label still
+    /// shows; drawing an unchanged overlay again would build up its translucent pixels. With
+    /// nothing new to draw, the last finished frame is shown again.
     pub fn update(&self, character_name: &str, dimensions: Dimensions) -> Result<()> {
-        self.capture(character_name, dimensions)
+        let captured = self
+            .capture(character_name, dimensions)
             .with_context(|| format!("Failed to capture source window for '{}'", character_name))?;
-        self.overlay(character_name, dimensions)
+        if !captured && !self.overlay_changed.get() {
+            return self.show_last_frame(dimensions);
+        }
+        self.finish_frame(character_name, dimensions)
             .with_context(|| format!("Failed to apply overlay for '{}'", character_name))?;
         Ok(())
     }
@@ -956,7 +1321,7 @@ impl<'a> ThumbnailRenderer<'a> {
         color: x11rb::protocol::render::Color,
     ) -> Result<()> {
         self.fill_static(character_name, dimensions, color)?;
-        self.overlay(character_name, dimensions)
+        self.finish_frame(character_name, dimensions)
             .with_context(|| format!("Failed to apply overlay for '{}'", character_name))?;
         Ok(())
     }
@@ -988,27 +1353,69 @@ impl<'a> ThumbnailRenderer<'a> {
     }
 
     /// Resizes the thumbnail window and recreates necessary render resources.
+    ///
+    /// Every new resource is made, and the server has accepted the window size, before anything
+    /// current is replaced. A failure leaves the preview as it was.
     pub fn resize(&mut self, character_name: &str, width: u16, height: u16) -> Result<()> {
+        let dimensions = Dimensions::new(width, height);
+        let mut pending = PendingResources::new(self.conn);
+        let canvas = match &self.presentation {
+            Presentation::Direct { .. } => None,
+            Presentation::Masked(masked) => {
+                let (pixmap, picture) = create_canvas(
+                    self.conn,
+                    self.root,
+                    masked.canvas_depth,
+                    masked.canvas_format,
+                    dimensions,
+                    character_name,
+                )?;
+                pending.pixmaps.push(pixmap);
+                pending.pictures.push(picture);
+                Some((pixmap, picture))
+            }
+        };
+        let overlay = self
+            .overlay
+            .prepare_resize(self.root, width, height)
+            .with_context(|| {
+                format!("Failed to resize overlay resources for '{character_name}'")
+            })?;
+        pending.pixmaps.push(overlay.0);
+        pending.pictures.push(overlay.1);
         self.conn
             .configure_window(
                 self.window,
                 &ConfigureWindowAux::new()
-                    .width(width as u32)
-                    .height(height as u32),
+                    .width(u32::from(width))
+                    .height(u32::from(height)),
             )
-            .context(format!("Failed to resize window for '{}'", character_name))?;
+            .map_err(ReplyError::from)
+            .and_then(|cookie| cookie.check())
+            .with_context(|| format!("Failed to resize window for '{character_name}'"))?;
 
-        // Recreate overlay resources via helper
-        self.overlay
-            .resize(self.root, width, height)
-            .context(format!(
-                "Failed to resize overlay resources for '{}'",
-                character_name
-            ))?;
+        // Nothing below can fail: install the new resources and free the old ones.
+        pending.keep();
+        if let (Some((pixmap, picture)), Presentation::Masked(masked)) =
+            (canvas, &mut self.presentation)
+        {
+            let old_picture = std::mem::replace(&mut masked.canvas_picture, picture);
+            let old_pixmap = std::mem::replace(&mut masked.canvas, pixmap);
+            free_picture(self.conn, old_picture);
+            free_pixmap(self.conn, old_pixmap);
+        }
+        self.overlay.commit_resize(overlay);
+        self.overlay_changed.set(true);
 
-        self.conn
-            .flush()
-            .context("Failed to flush X11 connection after resize")?;
+        // The resize is committed, so the caller must record the new size whatever happens here.
+        // The checked configure request already reached the server; this only sends the frees.
+        if let Err(error) = self.conn.flush() {
+            warn!(
+                character = %character_name,
+                error = %error,
+                "Failed to flush X11 connection after resize"
+            );
+        }
         Ok(())
     }
 }
@@ -1032,13 +1439,7 @@ impl Drop for ThumbnailRenderer<'_> {
             );
         }
 
-        if let Err(e) = self.conn.render_free_picture(self.dst_picture) {
-            error!(
-                picture = self.dst_picture,
-                error = %e,
-                "Failed to free destination picture"
-            );
-        }
+        self.presentation.release(self.conn);
 
         if let Err(e) = self.conn.destroy_window(self.window) {
             error!(
@@ -1101,6 +1502,80 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn clearing_a_canvas_overwrites_what_it_held() {
+        assert_eq!(
+            std::env::var("EPM_X11_TESTS").as_deref(),
+            Ok("1"),
+            "run display tests with EPM_X11_TESTS=1 under an isolated Xvfb server"
+        );
+        let (conn, screen_number) = x11rb::connect(None).unwrap();
+        let screen = &conn.setup().roots[screen_number];
+        let formats = CachedFormats::new(&conn, screen).unwrap();
+        let dimensions = Dimensions::new(40, 30);
+        let (pixmap, picture) = create_canvas(
+            &conn,
+            screen.root,
+            screen.root_depth,
+            formats.rgb,
+            dimensions,
+            "test",
+        )
+        .unwrap();
+        // Xvfb hands out zeroed pixmaps, so paint this one red: only the clear can make it black.
+        let red = Color {
+            red: 0xffff,
+            green: 0,
+            blue: 0,
+            alpha: 0xffff,
+        };
+        let everything = Rectangle {
+            x: 0,
+            y: 0,
+            width: dimensions.width,
+            height: dimensions.height,
+        };
+        conn.render_fill_rectangles(PictOp::SRC, picture, red, &[everything])
+            .unwrap()
+            .check()
+            .unwrap();
+        let pixels = |conn: &RustConnection| -> Vec<u32> {
+            let image = conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    pixmap,
+                    0,
+                    0,
+                    dimensions.width,
+                    dimensions.height,
+                    u32::MAX,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+            let lsb = conn.setup().image_byte_order == ImageOrder::LSB_FIRST;
+            image
+                .data
+                .chunks_exact(4)
+                .map(|bytes| {
+                    let bytes = bytes.try_into().unwrap();
+                    let pixel = if lsb {
+                        u32::from_le_bytes(bytes)
+                    } else {
+                        u32::from_be_bytes(bytes)
+                    };
+                    pixel & 0xFFFFFF
+                })
+                .collect()
+        };
+        assert!(pixels(&conn).iter().all(|&pixel| pixel == 0xFF0000));
+        clear_canvas(&conn, picture, dimensions).unwrap();
+        assert!(pixels(&conn).iter().all(|&pixel| pixel == 0));
+        free_picture(&conn, picture);
+        free_pixmap(&conn, pixmap);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn binding_falls_back_to_the_source_when_the_frame_is_gone() {
         assert_eq!(
             std::env::var("EPM_X11_TESTS").as_deref(),
@@ -1111,11 +1586,13 @@ mod tests {
         let screen = &conn.setup().roots[screen_number];
         let atoms = CachedAtoms::new(&conn).unwrap();
         let formats = CachedFormats::new(&conn, screen).unwrap();
+        let compositor = crate::x11::CompositorState::new(&conn, screen_number).unwrap();
         let ctx = AppContext {
             conn: &conn,
             screen,
             atoms: &atoms,
             formats: &formats,
+            compositor: &compositor,
         };
         let window = || {
             let window = conn.generate_id().unwrap();

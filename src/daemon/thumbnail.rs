@@ -375,11 +375,19 @@ impl<'a> Thumbnail<'a> {
             ));
         }
 
-        self.dimensions = crate::common::types::Dimensions::new(width, height);
         let effective_character_name = self.effective_character_name().to_string();
         self.renderer
             .resize(&effective_character_name, width, height)?;
+        // Committed only once the renderer holds resources of the new size.
+        self.dimensions = crate::common::types::Dimensions::new(width, height);
         Ok(())
+    }
+
+    /// Shows the last finished frame with or without its alpha after a compositor change.
+    pub fn set_compositing(&mut self, active: bool) -> Result<()> {
+        let visible = self.is_visible();
+        self.renderer
+            .set_compositing(active, self.dimensions, visible)
     }
 
     /// Rebuilds the overlay and repaints its base so removed marks do not leave pixels behind.
@@ -498,6 +506,10 @@ impl<'a> Thumbnail<'a> {
     }
 
     /// Restore exposed contents without layering an unchanged overlay over a frozen Live base.
+    ///
+    /// When the Live capture is unavailable, a translucent preview presents its last finished
+    /// frame again, so a cleared area does not stay transparent. The capture attempt still runs
+    /// first: its source query is what removes a preview whose source is gone.
     pub(super) fn update_for_expose(
         &mut self,
         display_config: &DisplayConfig,
@@ -515,7 +527,10 @@ impl<'a> Thumbnail<'a> {
         {
             return self.repaint(display_config, font_renderer);
         }
-        self.capture_live().map(|_| ())
+        if !self.capture_live()? {
+            self.renderer.show_last_frame(self.dimensions)?;
+        }
+        Ok(())
     }
 
     /// Damage and Expose leave unavailable Live content untouched; style changes use repaint.
@@ -527,7 +542,7 @@ impl<'a> Thumbnail<'a> {
             return Ok(false);
         }
         self.renderer
-            .overlay(self.effective_character_name(), self.dimensions)?;
+            .finish_frame(self.effective_character_name(), self.dimensions)?;
         Ok(true)
     }
 

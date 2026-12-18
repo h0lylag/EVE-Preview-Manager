@@ -817,7 +817,7 @@ mod tests {
             types::{SourceIdentity, SourceKind},
         },
         config::{DaemonConfig, profile::Profile},
-        x11::{AppContext, CachedAtoms, CachedFormats},
+        x11::{AppContext, CachedAtoms, CachedFormats, CompositorState},
     };
     use ipc_channel::{
         TryRecvError,
@@ -845,11 +845,13 @@ mod tests {
         let screen = &conn.setup().roots[screen_number];
         let atoms = CachedAtoms::new(&conn).unwrap();
         let formats = CachedFormats::new(&conn, screen).unwrap();
+        let compositor = crate::x11::CompositorState::new(&conn, screen_number).unwrap();
         let ctx = AppContext {
             conn: &conn,
             screen,
             atoms: &atoms,
             formats: &formats,
+            compositor: &compositor,
         };
         // All fixture windows are owned by this connection and die when it closes.
         test(&ctx);
@@ -903,6 +905,16 @@ mod tests {
         ctx: &AppContext<'_>,
         test: impl FnOnce(&mut EventContext<'_, '_>, &IpcReceiver<DaemonMessage>),
     ) {
+        with_sources_at(ctx, Profile::default().thumbnail_opacity, test);
+    }
+
+    /// Like [`with_sources`], with previews at `opacity` percent. 100 makes opaque windows;
+    /// anything less makes ARGB windows that carry their alpha in their pixels.
+    fn with_sources_at(
+        ctx: &AppContext<'_>,
+        opacity: u8,
+        test: impl FnOnce(&mut EventContext<'_, '_>, &IpcReceiver<DaemonMessage>),
+    ) {
         let rule = serde_json::from_value(serde_json::json!({
             "alias": "YouTube", "title_pattern": "YouTube", "limit": false
         }))
@@ -910,6 +922,7 @@ mod tests {
         let config = DaemonConfig {
             profile: Profile {
                 custom_windows: vec![rule],
+                thumbnail_opacity: opacity,
                 ..Profile::default()
             },
             character_thumbnails: HashMap::new(),
@@ -1075,6 +1088,15 @@ mod tests {
         overlap: bool,
         test: impl FnOnce(&mut EventContext<'_, '_>, &RustConnection, Window, Gcontext),
     ) {
+        with_damage_source_at(overlap, Profile::default().thumbnail_opacity, test);
+    }
+
+    /// Like [`with_damage_source`], with the preview at `opacity` percent.
+    fn with_damage_source_at(
+        overlap: bool,
+        opacity: u8,
+        test: impl FnOnce(&mut EventContext<'_, '_>, &RustConnection, Window, Gcontext),
+    ) {
         with_x11(|ctx| {
             // Keep real DAMAGE negotiation local to these tests, away from focus fixtures.
             ctx.conn
@@ -1082,7 +1104,7 @@ mod tests {
                 .unwrap()
                 .reply()
                 .unwrap();
-            with_sources(ctx, |events, _| {
+            with_sources_at(ctx, opacity, |events, _| {
                 let src = window(ctx, "YouTube", "browser");
                 handle_event(events, create_event(ctx, src)).unwrap();
                 if !overlap {
@@ -1162,6 +1184,11 @@ mod tests {
     }
 
     fn preview_pixel(events: &EventContext<'_, '_>, src: Window, x: i16, y: i16) -> u32 {
+        preview_raw_pixel(events, src, x, y) & 0xFFFFFF
+    }
+
+    /// The preview's pixel with its alpha byte, which [`preview_pixel`] masks off.
+    fn preview_raw_pixel(events: &EventContext<'_, '_>, src: Window, x: i16, y: i16) -> u32 {
         let thumbnail = &events.eve_clients[&src];
         let reply = events
             .app_ctx
@@ -1178,20 +1205,181 @@ mod tests {
             .unwrap()
             .reply()
             .unwrap();
-        let bytes = reply.data.as_slice().try_into().unwrap();
-        let pixel = if events.app_ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
+        pixel_from(events.app_ctx, reply.data.as_slice().try_into().unwrap())
+    }
+
+    /// A 32-bit Z-pixmap pixel in the server's byte order.
+    fn pixel_from(ctx: &AppContext<'_>, bytes: [u8; 4]) -> u32 {
+        if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
             u32::from_le_bytes(bytes)
         } else {
             u32::from_be_bytes(bytes)
-        };
-        pixel & 0xFFFFFF
+        }
+    }
+
+    /// The raw pixel where [`damage_preview_color`] looks, alpha included.
+    fn damage_preview_raw(events: &EventContext<'_, '_>, src: Window) -> u32 {
+        let dimensions = events.eve_clients[&src].dimensions;
+        preview_raw_pixel(
+            events,
+            src,
+            dimensions.width as i16 - 10,
+            dimensions.height as i16 - 10,
+        )
+    }
+
+    /// Asserts a premultiplied ARGB pixel, allowing one step of rounding per channel.
+    fn assert_argb_near(actual: u32, expected: u32, what: &str) {
+        for shift in [24, 16, 8, 0] {
+            let (got, want) = ((actual >> shift) & 0xFF, (expected >> shift) & 0xFF);
+            assert!(
+                got.abs_diff(want) <= 1,
+                "{what}: got {actual:#010x}, expected {expected:#010x}"
+            );
+        }
+    }
+
+    /// Asserts that every pixel of the preview has `alpha` (±1).
+    fn assert_uniform_alpha(events: &EventContext<'_, '_>, src: Window, alpha: u32) {
+        let image = preview_image(events.app_ctx, &events.eve_clients[&src]);
+        for bytes in image.chunks_exact(4) {
+            let pixel = pixel_from(events.app_ctx, bytes.try_into().unwrap());
+            assert!(
+                (pixel >> 24).abs_diff(alpha) <= 1,
+                "pixel {pixel:#010x} does not have alpha {alpha:#04x}"
+            );
+        }
+    }
+
+    fn opacity_property(ctx: &AppContext<'_>, window: Window) -> Option<u32> {
+        ctx.conn
+            .get_property(
+                false,
+                window,
+                ctx.atoms.net_wm_window_opacity,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .and_then(|mut values| values.next())
+    }
+
+    /// Stands in for a compositing manager by owning `_NET_WM_CM_S{n}` from its own connection.
+    /// Dropping it closes that connection, as a compositor that exits abruptly does.
+    struct FakeCompositor {
+        conn: RustConnection,
+        selection: Atom,
+    }
+
+    impl FakeCompositor {
+        fn start(ctx: &AppContext<'_>) -> Self {
+            let (conn, _) = x11rb::connect(None).unwrap();
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                ctx.screen.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            let selection = ctx.compositor.selection();
+            conn.set_selection_owner(window, selection, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            Self { conn, selection }
+        }
+
+        /// Gives the selection up without exiting.
+        fn release(self) {
+            self.conn
+                .set_selection_owner(x11rb::NONE, self.selection, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    }
+
+    /// Dispatches XFIXES selection events until the daemon sees the compositor as `active`.
+    ///
+    /// Damage and Expose events are not dispatched: repainting from them could hide a missing
+    /// presentation after the transition. Any X error fails the test, including one raised by
+    /// the transition itself.
+    fn follow_compositor(events: &mut EventContext<'_, '_>, active: bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while events.app_ctx.compositor.is_active() != active {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no compositor selection event arrived (want active={active})"
+            );
+            // The other client's request was checked, so its event is queued before this reply.
+            events
+                .app_ctx
+                .conn
+                .get_input_focus()
+                .unwrap()
+                .reply()
+                .unwrap();
+            while let Some(event) = events.app_ctx.conn.poll_for_event().unwrap() {
+                match event {
+                    Event::XfixesSelectionNotify(_) => handle_event(events, event).unwrap(),
+                    Event::Error(error) => {
+                        panic!("X error while following the compositor: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_no_x_errors(events.app_ctx);
+    }
+
+    /// Waits until the server has handled every request so far and fails on any X error.
+    /// Other events are dropped.
+    fn assert_no_x_errors(ctx: &AppContext<'_>) {
+        ctx.conn.get_input_focus().unwrap().reply().unwrap();
+        while let Some(event) = ctx.conn.poll_for_event().unwrap() {
+            assert!(
+                !matches!(event, Event::Error(_)),
+                "unexpected X error: {event:?}"
+            );
+        }
+    }
+
+    /// Fills the source green and repaints the preview from it.
+    fn paint_green(
+        events: &mut EventContext<'_, '_>,
+        drawer: &RustConnection,
+        src: Window,
+        gc: Gcontext,
+    ) {
+        draw_damage(drawer, src, gc, &[0x00FF00]);
+        let display = events.display_config.clone();
+        events
+            .eve_clients
+            .get_mut(&src)
+            .unwrap()
+            .update(&display, events.font_renderer)
+            .unwrap();
     }
 
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn damage_burst_coalesces_and_rearms() {
-        for overlap in [false, true] {
-            with_damage_source(overlap, |events, drawer, src, gc| {
+        for (opacity, overlap) in [(75, false), (75, true), (100, false), (100, true)] {
+            with_damage_source_at(overlap, opacity, |events, drawer, src, gc| {
                 let damage = events.eve_clients[&src].damage();
                 draw_damage(
                     drawer,
@@ -1445,8 +1633,8 @@ mod tests {
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn damage_unavailable_live_does_not_accumulate_overlay() {
-        for unmapped in [false, true] {
-            with_damage_source(false, |events, drawer, src, gc| {
+        for (opacity, unmapped) in [(75, false), (75, true), (100, false), (100, true)] {
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
                 draw_damage(drawer, src, gc, &[0x0000FF]);
                 let thumbnail = events.eve_clients.get_mut(&src).unwrap();
                 thumbnail
@@ -1480,7 +1668,23 @@ mod tests {
                 let thumbnail = &events.eve_clients[&src];
                 assert!(
                     preview_image(events.app_ctx, thumbnail) == before,
-                    "unmapped={unmapped}: unchanged overlay must not accumulate alpha"
+                    "opacity={opacity} unmapped={unmapped}: unchanged overlay must not accumulate alpha"
+                );
+                // Full updates (a reveal, a config change) skip the capture the same way and
+                // must not draw the unchanged overlay again either.
+                let display = events.display_config.clone();
+                for _ in 0..5 {
+                    events
+                        .eve_clients
+                        .get_mut(&src)
+                        .unwrap()
+                        .update(&display, events.font_renderer)
+                        .unwrap();
+                }
+                let thumbnail = &events.eve_clients[&src];
+                assert!(
+                    preview_image(events.app_ctx, thumbnail) == before,
+                    "opacity={opacity} unmapped={unmapped}: full updates must not accumulate alpha"
                 );
                 thumbnail
                     .border(events.display_config, true, true, events.font_renderer)
@@ -1488,6 +1692,100 @@ mod tests {
                 assert!(
                     preview_image(events.app_ctx, thumbnail) != before,
                     "non-damage invalidation must still show a changed overlay on the frozen base"
+                );
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn revealed_preview_with_an_unavailable_source_gets_its_overlay_back() {
+        // With no compositor, Xvfb discards an unmapped window's contents. An opaque preview
+        // must draw its overlay again when shown, and a translucent one presents its canvas.
+        for (opacity, unmapped) in [(100, true), (100, false), (75, true), (75, false)] {
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
+                draw_damage(drawer, src, gc, &[0x0000FF]);
+                let display = events.display_config.clone();
+                let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                thumbnail
+                    .border(&display, true, false, events.font_renderer)
+                    .unwrap();
+                let preview = thumbnail.window();
+                let before = preview_image(events.app_ctx, thumbnail);
+                let border_bytes = usize::from(thumbnail.dimensions.width)
+                    * 4
+                    * usize::from(display.active_border_size);
+                if unmapped {
+                    events
+                        .app_ctx
+                        .conn
+                        .unmap_window(src)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                } else {
+                    events
+                        .app_ctx
+                        .conn
+                        .configure_window(src, &ConfigureWindowAux::new().width(1).height(1))
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+
+                let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                thumbnail
+                    .set_visibility_blocked(true, &display, events.font_renderer)
+                    .unwrap();
+                thumbnail
+                    .set_visibility_blocked(false, &display, events.font_renderer)
+                    .unwrap();
+                for expose in take_exposes(events.app_ctx, preview) {
+                    handle_event(events, Event::Expose(expose)).unwrap();
+                }
+                let shown = preview_image(events.app_ctx, &events.eve_clients[&src]);
+                if opacity < 100 {
+                    assert!(
+                        shown == before,
+                        "unmapped={unmapped}: a translucent preview must show its last frame"
+                    );
+                } else {
+                    assert!(
+                        shown[..border_bytes] == before[..border_bytes],
+                        "unmapped={unmapped}: an opaque preview must get its border back"
+                    );
+                }
+
+                // The restored overlay must not build up over further skipped updates.
+                for _ in 0..5 {
+                    events
+                        .eve_clients
+                        .get_mut(&src)
+                        .unwrap()
+                        .update(&display, events.font_renderer)
+                        .unwrap();
+                }
+                events
+                    .app_ctx
+                    .conn
+                    .clear_area(true, preview, 40, 40, 1, 1)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                for expose in take_exposes(events.app_ctx, preview) {
+                    handle_event(events, Event::Expose(expose)).unwrap();
+                }
+                let settled = preview_image(events.app_ctx, &events.eve_clients[&src]);
+                let compared = if opacity < 100 {
+                    // The canvas restores every pixel, including the cleared one.
+                    settled.len()
+                } else {
+                    // An opaque window can't restore the cleared pixel; compare the rows above.
+                    usize::from(events.eve_clients[&src].dimensions.width) * 4 * 30
+                };
+                assert!(
+                    settled[..compared] == shown[..compared],
+                    "opacity={opacity} unmapped={unmapped}: skipped updates must not build up the overlay"
                 );
             });
         }
@@ -1719,8 +2017,8 @@ mod tests {
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn expose_preserves_unavailable_live_overlay() {
-        for unmapped in [false, true] {
-            with_damage_source(false, |events, drawer, src, gc| {
+        for (opacity, unmapped) in [(75, false), (75, true), (100, false), (100, true)] {
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
                 let mut display = events.display_config.clone();
                 display.active_border_size = 5;
                 display.text_offset = crate::common::types::TextOffset::from_border_edge(10, 10);
@@ -1736,6 +2034,7 @@ mod tests {
                 // The border and label above the exposed rectangle must remain intact.
                 let intact_bytes = usize::from(thumbnail.dimensions.width) * 4 * 30;
                 let before = preview_image(events.app_ctx, thumbnail)[..intact_bytes].to_vec();
+                let cleared_before = preview_raw_pixel(events, src, 40, 40);
                 take_exposes(events.app_ctx, preview);
                 if unmapped {
                     events
@@ -1770,8 +2069,17 @@ mod tests {
                     let after = preview_image(events.app_ctx, &events.eve_clients[&src]);
                     assert!(
                         before == after[..intact_bytes],
-                        "unmapped={unmapped}: Expose must not accumulate an unchanged overlay"
+                        "opacity={opacity} unmapped={unmapped}: Expose must not accumulate an unchanged overlay"
                     );
+                    // A translucent preview keeps its finished frame in the canvas and shows it
+                    // again; an opaque window has nothing to restore the cleared pixel from.
+                    if opacity < 100 {
+                        assert_eq!(
+                            preview_raw_pixel(events, src, 40, 40),
+                            cleared_before,
+                            "unmapped={unmapped}: Expose must restore the cleared pixel"
+                        );
+                    }
                 }
             });
         }
@@ -1780,8 +2088,9 @@ mod tests {
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn expose_restores_covered_idle_previews() {
-        for static_preview in [false, true] {
-            with_damage_source(false, |events, drawer, src, gc| {
+        for (opacity, static_preview) in [(100, false), (100, true), (75, false), (75, true)] {
+            let opaque = opacity == 100;
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
                 let mut display = events.display_config.clone();
                 if static_preview {
                     display
@@ -1816,10 +2125,20 @@ mod tests {
                 let expected = if static_preview { 0x0000FF } else { 0x00FF00 };
                 assert_eq!(damage_preview_color(&events, src), expected);
                 let geom = drawer.get_geometry(preview).unwrap().reply().unwrap();
+                assert_eq!(
+                    geom.depth,
+                    if opaque {
+                        events.app_ctx.screen.root_depth
+                    } else {
+                        32
+                    }
+                );
                 let cover = drawer.generate_id().unwrap();
                 drawer
                     .create_window(
-                        geom.depth,
+                        // The root's depth and visual go together; a translucent preview's
+                        // depth (32) with the root visual is a BadMatch.
+                        events.app_ctx.screen.root_depth,
                         cover,
                         events.app_ctx.screen.root,
                         geom.x,
@@ -1839,16 +2158,26 @@ mod tests {
                 drawer.map_window(cover).unwrap().check().unwrap();
                 drawer.unmap_window(cover).unwrap().check().unwrap();
                 let exposes = take_exposes(events.app_ctx, preview);
-                assert!(
-                    exposes.iter().any(|event| event.count == 0),
-                    "uncover must deliver a final Expose"
-                );
                 // No source damage is dispatched: this source is idle throughout uncovering.
-                assert_ne!(
-                    damage_preview_color(&events, src),
-                    expected,
-                    "fixture must lose preview contents on uncover"
-                );
+                if opaque {
+                    assert!(
+                        exposes.iter().any(|event| event.count == 0),
+                        "uncover must deliver a final Expose"
+                    );
+                    assert_ne!(
+                        damage_preview_color(&events, src),
+                        expected,
+                        "fixture must lose preview contents on uncover"
+                    );
+                } else {
+                    // The server redirects a window whose visual differs from its parent's
+                    // into its own pixmap, so covering an ARGB preview keeps its contents.
+                    assert_eq!(
+                        damage_preview_color(&events, src),
+                        expected,
+                        "an ARGB preview keeps its contents when uncovered"
+                    );
+                }
                 for event in exposes {
                     handle_event(&mut events, Event::Expose(event)).unwrap();
                 }
@@ -1860,11 +2189,392 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_preview_shows_its_alpha_only_while_a_compositor_runs() {
+        // 0% checks the low end of the alpha conversion.
+        for (opacity, alpha) in [(75u8, 0xBFu32), (0, 0)] {
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
+                let ctx = events.app_ctx;
+                ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+                assert!(!ctx.compositor.is_active(), "Xvfb runs no compositor");
+                let preview = events.eve_clients[&src].window();
+                let argb = ctx.formats.argb_window.expect("Xvfb offers an ARGB visual");
+                let attrs = ctx
+                    .conn
+                    .get_window_attributes(preview)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                assert_eq!(attrs.visual, argb.visual);
+                let geometry = ctx.conn.get_geometry(preview).unwrap().reply().unwrap();
+                assert_eq!(geometry.depth, 32);
+                // KWin 6.8.4 hides windows with reduced window opacity over direct scanout.
+                assert_eq!(opacity_property(ctx, preview), None);
+
+                paint_green(events, drawer, src, gc);
+                let opaque_green = 0xFF00FF00;
+                let translucent_green = (alpha << 24) | (alpha << 8);
+                assert_argb_near(
+                    damage_preview_raw(events, src),
+                    opaque_green,
+                    "no compositor",
+                );
+                let before = preview_image(ctx, &events.eve_clients[&src]);
+
+                let compositor = FakeCompositor::start(ctx);
+                follow_compositor(events, true);
+                assert_argb_near(
+                    damage_preview_raw(events, src),
+                    translucent_green,
+                    "compositor running",
+                );
+                assert_uniform_alpha(events, src, alpha);
+                let composited = preview_image(ctx, &events.eve_clients[&src]);
+
+                // A compositor that exits without releasing the selection still counts.
+                drop(compositor);
+                follow_compositor(events, false);
+                assert_argb_near(
+                    damage_preview_raw(events, src),
+                    opaque_green,
+                    "compositor exited",
+                );
+
+                let compositor = FakeCompositor::start(ctx);
+                follow_compositor(events, true);
+                assert!(
+                    composited == preview_image(ctx, &events.eve_clients[&src]),
+                    "a transition shows the finished frame again, without another overlay pass"
+                );
+                compositor.release();
+                follow_compositor(events, false);
+                assert!(
+                    before == preview_image(ctx, &events.eve_clients[&src]),
+                    "repeated transitions leave the opaque frame unchanged"
+                );
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_made_under_a_running_compositor_starts_translucent() {
+        // The usual KDE case: the compositor runs before EPM starts, so no ownership change
+        // ever arrives to correct a preview that started opaque.
+        with_x11(|ctx| {
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            let _compositor = FakeCompositor::start(ctx);
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            assert!(ctx.compositor.is_active());
+            with_sources_at(ctx, 75, |events, _| {
+                let src = window(ctx, "YouTube", "browser");
+                let gc = ctx.conn.generate_id().unwrap();
+                ctx.conn
+                    .create_gc(gc, src, &CreateGCAux::new())
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                draw_damage(ctx.conn, src, gc, &[0x00FF00]);
+                handle_event(events, create_event(ctx, src)).unwrap();
+                let display = events.display_config.clone();
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
+                    .update(&display, events.font_renderer)
+                    .unwrap();
+                assert_argb_near(damage_preview_raw(events, src), 0xBF00BF00, "first frame");
+                assert_uniform_alpha(events, src, 0xBF);
+                assert_no_x_errors(ctx);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn opaque_preview_keeps_an_opaque_window_without_the_opacity_property() {
+        with_damage_source_at(false, 100, |events, drawer, src, gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            let preview = events.eve_clients[&src].window();
+            let attrs = ctx
+                .conn
+                .get_window_attributes(preview)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(attrs.visual, ctx.screen.root_visual);
+            let geometry = ctx.conn.get_geometry(preview).unwrap().reply().unwrap();
+            assert_eq!(geometry.depth, ctx.screen.root_depth);
+            assert_eq!(opacity_property(ctx, preview), None);
+            paint_green(events, drawer, src, gc);
+            assert_eq!(damage_preview_color(events, src), 0x00FF00);
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            assert_eq!(damage_preview_color(events, src), 0x00FF00);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_preview_without_an_argb_visual_falls_back_to_the_opacity_property() {
+        assert_eq!(
+            std::env::var("EPM_X11_TESTS").as_deref(),
+            Ok("1"),
+            "run display tests with EPM_X11_TESTS=1 under an isolated Xvfb server"
+        );
+        let (conn, screen_number) = x11rb::connect(None).expect("connect to isolated Xvfb");
+        let screen = &conn.setup().roots[screen_number];
+        let atoms = CachedAtoms::new(&conn).unwrap();
+        let mut formats = CachedFormats::new(&conn, screen).unwrap();
+        formats.argb_window = None;
+        let compositor = CompositorState::new(&conn, screen_number).unwrap();
+        let ctx = AppContext {
+            conn: &conn,
+            screen,
+            atoms: &atoms,
+            formats: &formats,
+            compositor: &compositor,
+        };
+        // Negotiated DAMAGE keeps preview creation free of errors, so any error is the test's.
+        conn.damage_query_version(1, 1).unwrap().reply().unwrap();
+        // 100% must read as exactly 0xFFFFFFFF if it is ever written; here it is left out.
+        for (opacity, expected) in [(75, Some(0xBFFF_FFFF)), (100, None)] {
+            with_sources_at(&ctx, opacity, |events, _| {
+                let src = window(&ctx, "YouTube", "browser");
+                handle_event(events, create_event(&ctx, src)).unwrap();
+                let preview = events.eve_clients[&src].window();
+                let geometry = conn.get_geometry(preview).unwrap().reply().unwrap();
+                assert_eq!(geometry.depth, screen.root_depth);
+                assert_eq!(opacity_property(&ctx, preview), expected);
+                assert_no_x_errors(&ctx);
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_static_and_minimized_frames_carry_the_preview_alpha() {
+        with_damage_source_at(false, 75, |events, _drawer, src, _gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            let mut display = events.display_config.clone();
+            display
+                .custom_source_settings
+                .get_mut("YouTube")
+                .unwrap()
+                .preview_mode = crate::common::types::PreviewMode::Static {
+                color: "#0000FF".into(),
+            };
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .update(&display, events.font_renderer)
+                .unwrap();
+            assert_argb_near(damage_preview_raw(events, src), 0xBF0000BF, "static colour");
+            assert_uniform_alpha(events, src, 0xBF);
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .minimized(&display, events.font_renderer)
+                .unwrap();
+            assert_argb_near(damage_preview_raw(events, src), 0xBF000000, "minimized");
+            assert_uniform_alpha(events, src, 0xBF);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_resize_with_an_unavailable_source_shows_black_not_garbage() {
+        with_damage_source_at(false, 75, |events, drawer, src, gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            paint_green(events, drawer, src, gc);
+            assert_argb_near(damage_preview_raw(events, src), 0xBF00BF00, "before resize");
+
+            // The capture is skipped while the source is unmapped, yet the frame is shown.
+            ctx.conn.unmap_window(src).unwrap().check().unwrap();
+            let display = events.display_config.clone();
+            let (width, height) = (120, 80);
+            assert_ne!(
+                events.eve_clients[&src].dimensions,
+                crate::common::types::Dimensions::new(width, height)
+            );
+            // Xvfb happens to hand out zeroed pixmap memory, so this checks the frame is shown
+            // at the new size with the preview alpha; it cannot catch a canvas left uncleared.
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+            thumbnail.resize(width, height).unwrap();
+            thumbnail.update(&display, events.font_renderer).unwrap();
+            assert_eq!(
+                events.eve_clients[&src].dimensions,
+                crate::common::types::Dimensions::new(width, height)
+            );
+            assert_argb_near(damage_preview_raw(events, src), 0xBF000000, "new canvas");
+            assert_uniform_alpha(events, src, 0xBF);
+
+            // Once the source is back, the next capture fills the new size.
+            ctx.conn.map_window(src).unwrap().check().unwrap();
+            paint_green(events, drawer, src, gc);
+            assert_argb_near(damage_preview_raw(events, src), 0xBF00BF00, "after resize");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn junk_alpha_in_a_32_bit_source_does_not_reach_the_preview() {
+        with_x11(|ctx| {
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            with_sources_at(ctx, 75, |events, _| {
+                let argb = ctx.formats.argb_window.unwrap();
+                let src = ctx.conn.generate_id().unwrap();
+                ctx.conn
+                    .create_window(
+                        32,
+                        src,
+                        ctx.screen.root,
+                        0,
+                        0,
+                        500,
+                        400,
+                        0,
+                        WindowClass::INPUT_OUTPUT,
+                        argb.visual,
+                        &CreateWindowAux::new()
+                            .colormap(argb.colormap)
+                            .border_pixel(0),
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                set_title(ctx, src, "YouTube");
+                ctx.conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        src,
+                        ctx.atoms.wm_class,
+                        AtomEnum::STRING,
+                        b"instance\0browser\0",
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn.map_window(src).unwrap().check().unwrap();
+                handle_event(events, create_event(ctx, src)).unwrap();
+                // Green with an alpha of zero, as a client that ignores its alpha leaves it.
+                let gc = ctx.conn.generate_id().unwrap();
+                ctx.conn
+                    .create_gc(gc, src, &CreateGCAux::new())
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                draw_damage(ctx.conn, src, gc, &[0x0000FF00]);
+                let _compositor = FakeCompositor::start(ctx);
+                follow_compositor(events, true);
+                let display = events.display_config.clone();
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
+                    .update(&display, events.font_renderer)
+                    .unwrap();
+                assert_argb_near(damage_preview_raw(events, src), 0xBF00BF00, "junk alpha");
+                assert_uniform_alpha(events, src, 0xBF);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn hidden_translucent_preview_takes_the_compositor_state_when_shown() {
+        with_damage_source_at(false, 75, |events, drawer, src, gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            paint_green(events, drawer, src, gc);
+            let display = events.display_config.clone();
+            let font = events.font_renderer;
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .set_visibility_blocked(true, &display, font)
+                .unwrap();
+            assert!(!events.eve_clients[&src].is_visible());
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .set_visibility_blocked(false, &display, font)
+                .unwrap();
+            assert_argb_near(
+                damage_preview_raw(events, src),
+                0xBF00BF00,
+                "shown after the change",
+            );
+            assert_uniform_alpha(events, src, 0xBF);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_border_and_label_share_the_preview_alpha() {
+        with_damage_source_at(false, 75, |events, drawer, src, gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            draw_damage(drawer, src, gc, &[0x00FF00]);
+            let display = events.display_config.clone();
+            events.eve_clients[&src]
+                .border(&display, true, false, events.font_renderer)
+                .unwrap();
+            // The overlay is drawn before the alpha is applied, so border and label fade with
+            // the image instead of standing out more opaque.
+            assert_uniform_alpha(events, src, 0xBF);
+            let image = preview_image(ctx, &events.eve_clients[&src]);
+            let pixels: Vec<u32> = image
+                .chunks_exact(4)
+                .map(|bytes| pixel_from(ctx, bytes.try_into().unwrap()))
+                .collect();
+            let green = pixels
+                .iter()
+                .filter(|&&pixel| pixel & 0xFFFFFF == 0x00BF00)
+                .count();
+            assert!(green > 0, "the captured image must be shown");
+            assert!(green < pixels.len(), "the active border must be drawn");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn expose_ignores_intermediate_and_untracked_windows() {
         with_damage_source(false, |events, drawer, src, gc| {
             draw_damage(drawer, src, gc, &[0x00FF00]);
             let preview = events.eve_clients[&src].window();
-            draw_damage(drawer, preview, gc, &[0x0000FF]);
+            // A GC works only on drawables of its own depth, and a translucent preview is 32 bits.
+            let preview_gc = drawer.generate_id().unwrap();
+            drawer
+                .create_gc(preview_gc, preview, &CreateGCAux::new())
+                .unwrap()
+                .check()
+                .unwrap();
+            draw_damage(drawer, preview, preview_gc, &[0x0000FF]);
+            drawer.free_gc(preview_gc).unwrap().check().unwrap();
             let mut expose = ExposeEvent {
                 response_type: EXPOSE_EVENT,
                 window: preview,
@@ -4716,6 +5426,11 @@ mod tests {
     }
 
     fn with_frame_fixture(test: impl FnOnce(&mut EventContext<'_, '_>)) {
+        with_frame_fixture_at(Profile::default().thumbnail_opacity, test);
+    }
+
+    /// Like [`with_frame_fixture`], with previews at `opacity` percent.
+    fn with_frame_fixture_at(opacity: u8, test: impl FnOnce(&mut EventContext<'_, '_>)) {
         with_x11(|ctx| {
             // Negotiated DAMAGE keeps its requests valid, so every async error is the test's.
             ctx.conn
@@ -4723,7 +5438,7 @@ mod tests {
                 .unwrap()
                 .reply()
                 .unwrap();
-            with_sources(ctx, |events, _| test(events));
+            with_sources_at(ctx, opacity, |events, _| test(events));
         });
     }
 
@@ -5028,7 +5743,13 @@ mod tests {
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn preview_follows_source_reparents() {
-        with_frame_fixture(|events| {
+        for opacity in [75, 100] {
+            preview_follows_source_reparents_at(opacity);
+        }
+    }
+
+    fn preview_follows_source_reparents_at(opacity: u8) {
+        with_frame_fixture_at(opacity, |events| {
             let ctx = events.app_ctx;
             let halves = halves_source(ctx);
             let src = halves.src;

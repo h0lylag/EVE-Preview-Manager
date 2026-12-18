@@ -117,6 +117,35 @@ pub fn handle_damage_notify(
     Ok(())
 }
 
+/// Follows the compositing manager selection: translucent previews show their alpha only while
+/// a compositor runs. Existing frames are shown again; nothing is recaptured.
+pub fn handle_compositor_selection(
+    ctx: &mut EventContext,
+    event: x11rb::protocol::xfixes::SelectionNotifyEvent,
+) -> Result<()> {
+    // Only an ownership change names the new owner; a destroyed owner or closed client leaves
+    // the selection unowned.
+    let owner = if event.subtype == x11rb::protocol::xfixes::SelectionEvent::SET_SELECTION_OWNER {
+        event.owner
+    } else {
+        x11rb::NONE
+    };
+    if !ctx.app_ctx.compositor.update_owner(owner) {
+        return Ok(());
+    }
+    let active = ctx.app_ctx.compositor.is_active();
+    for (&source_window, thumbnail) in ctx.eve_clients.iter_mut() {
+        if let Err(error) = thumbnail.set_compositing(active) {
+            warn!(source_window, error = ?error, "Failed to update preview after a compositor change");
+        }
+    }
+    ctx.app_ctx
+        .conn
+        .flush()
+        .context("Failed to flush preview updates after a compositor change")?;
+    Ok(())
+}
+
 /// Repaint once at the end of an exposure sequence, and only for our preview windows.
 pub fn handle_expose(ctx: &mut EventContext, event: ExposeEvent) -> Result<()> {
     if event.count != 0 {
@@ -911,11 +940,13 @@ mod tests {
             let screen = &conn.setup().roots[screen_number];
             let atoms = CachedAtoms::new(&conn).unwrap();
             let formats = CachedFormats::new(&conn, screen).unwrap();
+            let compositor = crate::x11::CompositorState::new(&conn, screen_number).unwrap();
             let app_ctx = AppContext {
                 conn: &conn,
                 screen,
                 atoms: &atoms,
                 formats: &formats,
+                compositor: &compositor,
             };
             let font = FontRenderer::resolve_from_config(&conn, "sans-serif", 12.0).unwrap();
             let mut config = DaemonConfig {

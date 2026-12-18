@@ -805,11 +805,13 @@ mod display_tests {
         let screen = &conn.setup().roots[screen_number];
         let atoms = CachedAtoms::new(&conn).unwrap();
         let formats = CachedFormats::new(&conn, screen).unwrap();
+        let compositor = crate::x11::CompositorState::new(&conn, screen_number).unwrap();
         let app = AppContext {
             conn: &conn,
             screen,
             atoms: &atoms,
             formats: &formats,
+            compositor: &compositor,
         };
         let mut profile = Profile {
             thumbnail_enabled: true,

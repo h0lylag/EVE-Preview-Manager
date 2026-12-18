@@ -201,6 +201,7 @@ fn initialize_x11() -> Result<(
     usize,
     CachedAtoms,
     crate::x11::CachedFormats,
+    crate::x11::CompositorState,
 )> {
     // Initial screen metrics are required for auto-scaling thumbnails.
     let (conn, screen_num) = x11rb::connect(None)
@@ -238,10 +239,18 @@ fn initialize_x11() -> Result<(
         .context("Failed to cache picture formats at startup")?;
     debug!("Picture formats cached");
 
+    // Translucent previews show their alpha only while a compositor runs; follow it so starting
+    // or stopping one (picom, a KWin X11 suspend) takes effect without a restart.
+    let compositor = crate::x11::CompositorState::new(&conn, screen_num)
+        .context("Failed to read the compositing manager selection")?;
+    if let Err(error) = compositor.watch(&conn, screen.root) {
+        warn!(error = ?error, "Cannot follow the compositing manager; using the state at startup");
+    }
+
     // Note: Font renderer initialization is deferred until after config load
     // as it depends on user-configured font settings.
 
-    Ok((conn, screen_num, atoms, formats))
+    Ok((conn, screen_num, atoms, formats, compositor))
 }
 
 fn initialize_state(
@@ -467,6 +476,7 @@ async fn run_event_loop(
     display_config: crate::config::DisplayConfig,
     atoms: &CachedAtoms,
     formats: &crate::x11::CachedFormats,
+    compositor: &crate::x11::CompositorState,
     font_renderer: crate::daemon::font::FontRenderer,
     mut resources: DaemonResources<'_>,
     mut hotkey_rx: mpsc::Receiver<TimestampedCommand>,
@@ -528,6 +538,7 @@ async fn run_event_loop(
                 screen,
                 atoms,
                 formats,
+                compositor,
             };
 
             // Service due focus work before draining: its synchronous focus queries can move
@@ -718,6 +729,7 @@ async fn run_event_loop(
 
                     atoms,
                     formats,
+                    compositor,
                 };
 
                 // NOTE: Logic gates hotkeys to only function when a tracked window has focus.
@@ -829,7 +841,7 @@ async fn run_event_loop(
 
 pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     // 1. Initialize X11 connection and resources
-    let (conn, _screen_num, atoms, formats) =
+    let (conn, _screen_num, atoms, formats, compositor) =
         initialize_x11().context("Failed to initialize X11")?;
 
     // Re-acquire screen reference from connection (x11rb::connect returns screen index)
@@ -907,6 +919,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
             screen,
             atoms: &atoms,
             formats: &formats,
+            compositor: &compositor,
         };
 
         // Initial scan for existing tracked source windows
@@ -941,6 +954,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
         config.clone(),
         &atoms,
         &formats,
+        &compositor,
         font_renderer,
         resources,
         hotkeys.rx,
@@ -1293,12 +1307,14 @@ mod tests {
         let screen = &conn.setup().roots[screen_number];
         let atoms = CachedAtoms::new(&conn).unwrap();
         let formats = CachedFormats::new(&conn, screen).unwrap();
+        let compositor = crate::x11::CompositorState::new(&conn, screen_number).unwrap();
         // Fixture windows belong to this connection and disappear when it closes.
         test(&AppContext {
             conn: &conn,
             screen,
             atoms: &atoms,
             formats: &formats,
+            compositor: &compositor,
         });
     }
 
@@ -2322,6 +2338,7 @@ mod tests {
                         display,
                         ctx.atoms,
                         ctx.formats,
+                        ctx.compositor,
                         font,
                         resources,
                         hotkey_rx,
@@ -2455,6 +2472,7 @@ mod tests {
                         display,
                         ctx.atoms,
                         ctx.formats,
+                        ctx.compositor,
                         font,
                         resources,
                         hotkey_rx,

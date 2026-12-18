@@ -66,7 +66,7 @@ impl HexColor {
     }
 }
 
-/// Opacity as percentage (0-100)
+/// Preview opacity as a percentage (0-100).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opacity(u8);
 
@@ -76,24 +76,26 @@ impl Opacity {
         Self(percent.min(100))
     }
 
-    /// Create from ARGB32 value (extracts alpha channel)
-    #[cfg(test)]
-    pub fn from_argb32(argb: u32) -> Self {
-        let alpha = (argb >> 24) & 0xFF;
-        let percent = (alpha as f32 / 255.0 * 100.0).round() as u8;
-        Self(percent.min(100))
-    }
-
     /// Get opacity as percentage (0-100)
     #[cfg(test)]
     pub fn percent(self) -> u8 {
         self.0
     }
 
-    /// Convert to ARGB32 opacity value (alpha in upper 8 bits)
-    pub fn to_argb32(self) -> u32 {
-        let alpha = (self.0 as f32 / 100.0 * 255.0) as u32;
-        alpha << 24
+    /// Whether the preview is fully opaque, which needs no translucency support at all.
+    pub fn is_opaque(self) -> bool {
+        self.0 == 100
+    }
+
+    /// The alpha of a Render color, where `0xFFFF` is opaque.
+    pub fn to_render_alpha(self) -> u16 {
+        (u32::from(self.0) * u32::from(u16::MAX) / 100) as u16
+    }
+
+    /// The `_NET_WM_WINDOW_OPACITY` value. EWMH and compositors (KWin's `opacityF()`) treat
+    /// `0xFFFFFFFF` as opaque, so the whole 32-bit range is scaled, not only the top byte.
+    pub fn to_net_wm_opacity(self) -> u32 {
+        (u64::from(self.0) * u64::from(u32::MAX) / 100) as u32
     }
 }
 
@@ -233,23 +235,21 @@ mod tests {
     }
 
     #[test]
-    fn test_opacity_to_argb32() {
-        let opacity = Opacity::from_percent(100);
-        assert_eq!(opacity.to_argb32(), 0xFF000000);
-
-        let opacity = Opacity::from_percent(50);
-        let argb = opacity.to_argb32();
-        let alpha = (argb >> 24) & 0xFF;
-        assert!((127..=128).contains(&alpha)); // ~50% of 255
+    fn opacity_render_alpha_covers_both_endpoints() {
+        assert_eq!(Opacity::from_percent(0).to_render_alpha(), 0);
+        assert_eq!(Opacity::from_percent(100).to_render_alpha(), 0xFFFF);
+        // 75% of 0xFFFF; an 8-bit channel rounds it to 0xBF.
+        assert_eq!(Opacity::from_percent(75).to_render_alpha(), 0xBFFF);
+        assert!(Opacity::from_percent(100).is_opaque());
+        assert!(!Opacity::from_percent(99).is_opaque());
     }
 
     #[test]
-    fn test_opacity_round_trip() {
-        let original = Opacity::from_percent(75);
-        let argb = original.to_argb32();
-        let recovered = Opacity::from_argb32(argb);
-
-        // Allow 1% difference due to rounding
-        assert!((original.percent() as i16 - recovered.percent() as i16).abs() <= 1);
+    fn opacity_net_wm_value_is_opaque_only_at_full_range() {
+        // KWin reads exactly 0xFFFFFFFF as 1.0; the old 0xFF000000 was 0.996.
+        assert_eq!(Opacity::from_percent(100).to_net_wm_opacity(), 0xFFFF_FFFF);
+        assert_eq!(Opacity::from_percent(0).to_net_wm_opacity(), 0);
+        assert_eq!(Opacity::from_percent(75).to_net_wm_opacity(), 0xBFFF_FFFF);
+        assert_eq!(Opacity::from_percent(50).to_net_wm_opacity(), 0x7FFF_FFFF);
     }
 }

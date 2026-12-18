@@ -64,6 +64,11 @@ pub(super) fn handle_event(ctx: &mut EventContext, event: Event) -> Result<()> {
                 Ok(())
             }
         }
+        Event::XfixesSelectionNotify(event)
+            if event.selection == ctx.app_ctx.compositor.selection() =>
+        {
+            handlers::window::handle_compositor_selection(ctx, event)
+        }
         Event::ReparentNotify(event) => {
             if let Some(thumbnail) = ctx.eve_clients.get_mut(&event.window) {
                 thumbnail.set_parent(

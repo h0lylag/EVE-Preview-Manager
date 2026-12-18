@@ -16,7 +16,8 @@ use crate::common::types::{CharacterSettings, Position, SourceKind, TextOffset};
 #[derive(Debug, Clone)]
 pub struct DisplayConfig {
     pub enabled: bool,
-    pub opacity: u32, // 0-255 mapped to 0-0xFFFFFFFF
+    /// Preview opacity. Translucent previews carry it in their pixels; see `ThumbnailRenderer`.
+    pub opacity: Opacity,
     pub active_border_size: u16,
     pub active_border_color: Color,
     pub text_offset: TextOffset,
@@ -130,7 +131,7 @@ impl DaemonConfig {
                 HexColor::from_argb32(0x00000000).to_x11_color()
             });
 
-        let opacity = Opacity::from_percent(self.profile.thumbnail_opacity).to_argb32();
+        let opacity = Opacity::from_percent(self.profile.thumbnail_opacity);
 
         let character_settings = self.profile.character_thumbnails.clone();
 
@@ -434,7 +435,7 @@ mod tests {
         assert_eq!(config.text_offset.x, 15);
         assert_eq!(config.text_offset.y, 25);
         assert!(config.hide_when_no_focus);
-        assert_eq!(config.opacity, 0xBF000000);
+        assert_eq!(config.opacity, Opacity::from_percent(75));
         assert_eq!(config.active_border_color.red, 0);
         assert_eq!(config.active_border_color.green, 65535);
         assert_eq!(config.active_border_color.blue, 0);
@@ -454,7 +455,7 @@ mod tests {
         assert_eq!(config.active_border_size, 0);
 
         // Other defaults should still apply
-        assert_eq!(config.opacity, 0xFF000000);
+        assert_eq!(config.opacity, Opacity::from_percent(100));
     }
 
     #[test]
@@ -462,7 +463,7 @@ mod tests {
         let state = test_config(100, 5, "invalid", 10, 20, "also_invalid", false, 15);
 
         let config = state.build_display_config();
-        assert_eq!(config.opacity, 0xFF000000);
+        assert_eq!(config.opacity, Opacity::from_percent(100));
         assert_eq!(config.active_border_size, 5); // Enabled in test helper
         assert_eq!(config.active_border_color.red, 65535);
         assert_eq!(config.active_border_color.blue, 0);

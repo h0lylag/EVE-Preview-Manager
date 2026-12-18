@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use tracing::error;
 use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::render::{ConnectionExt as RenderExt, CreatePictureAux, PictOp, Picture};
 use x11rb::protocol::xproto::{
     Char2b, ConnectionExt as XprotoExt, CreateGCAux, Gcontext, ImageFormat, Pixmap,
@@ -12,6 +13,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::common::constants::x11;
 use crate::common::types::{Dimensions, SourceKind, TextOffset};
 use crate::config::DisplayConfig;
+use crate::x11::{PendingResources, free_picture, free_pixmap};
 
 use super::font::FontRenderer;
 
@@ -179,29 +181,43 @@ impl<'a> OverlayRenderer<'a> {
         Ok(renderer)
     }
 
-    /// Resizes the overlay resources.
+    /// Makes cleared overlay resources at a new size and leaves the current ones in place.
     ///
-    /// This destroys the old pixmap/picture and creates new ones with the given dimensions.
-    pub fn resize(&mut self, root: u32, width: u16, height: u16) -> Result<()> {
-        // Free old resources
-        self.cleanup_overlay_resources();
-
-        // Recreate resources with new dimensions
-        let overlay_pixmap = self.conn.generate_id()?;
+    /// Returns the pixmap and picture for [`Self::commit_resize`]. If a step fails, whatever
+    /// it made is freed and the overlay is unchanged.
+    pub fn prepare_resize(&self, root: u32, width: u16, height: u16) -> Result<(Pixmap, Picture)> {
+        let mut pending = PendingResources::new(self.conn);
+        let pixmap = self
+            .conn
+            .generate_id()
+            .context("Failed to generate ID for overlay pixmap")?;
         self.conn
-            .create_pixmap(x11::ARGB_DEPTH, overlay_pixmap, root, width, height)?;
-        self.overlay_pixmap = overlay_pixmap;
+            .create_pixmap(x11::ARGB_DEPTH, pixmap, root, width, height)
+            .map_err(ReplyError::from)
+            .and_then(|cookie| cookie.check())
+            .context("Failed to create resized overlay pixmap")?;
+        pending.pixmaps.push(pixmap);
+        let picture = self
+            .conn
+            .generate_id()
+            .context("Failed to generate ID for overlay picture")?;
+        self.conn
+            .render_create_picture(picture, pixmap, self.formats.argb, &CreatePictureAux::new())
+            .map_err(ReplyError::from)
+            .and_then(|cookie| cookie.check())
+            .context("Failed to create resized overlay picture")?;
+        pending.pictures.push(picture);
+        self.clear_picture(picture, Dimensions::new(width, height))?;
+        pending.keep();
+        Ok((pixmap, picture))
+    }
 
-        let overlay_picture = self.conn.generate_id()?;
-        self.conn.render_create_picture(
-            overlay_picture,
-            overlay_pixmap,
-            self.formats.argb,
-            &CreatePictureAux::new(),
-        )?;
-        self.overlay_picture = overlay_picture;
-
-        self.clear(Dimensions::new(width, height))
+    /// Installs resources from [`Self::prepare_resize`] and frees the old ones.
+    pub fn commit_resize(&mut self, (pixmap, picture): (Pixmap, Picture)) {
+        let old_picture = std::mem::replace(&mut self.overlay_picture, picture);
+        let old_pixmap = std::mem::replace(&mut self.overlay_pixmap, pixmap);
+        free_picture(self.conn, old_picture);
+        free_pixmap(self.conn, old_pixmap);
     }
 
     /// Draws the skipped indicator (diagonal red lines)
@@ -257,12 +273,16 @@ impl<'a> OverlayRenderer<'a> {
 
     /// Initializes every pixel, including the border strip, to transparent.
     fn clear(&self, dimensions: Dimensions) -> Result<()> {
+        self.clear_picture(self.overlay_picture, dimensions)
+    }
+
+    fn clear_picture(&self, picture: Picture, dimensions: Dimensions) -> Result<()> {
         self.conn
             .render_composite(
                 PictOp::CLEAR,
-                self.overlay_picture,
+                picture,
                 0u32,
-                self.overlay_picture,
+                picture,
                 0,
                 0,
                 0,

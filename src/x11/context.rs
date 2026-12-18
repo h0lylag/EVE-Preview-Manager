@@ -1,9 +1,16 @@
 //! Application context and cached X11 state
 
 use anyhow::{Context, Result};
-use x11rb::protocol::render::{ConnectionExt as RenderExt, Fixed, Pictformat};
+use tracing::{info, warn};
+use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
+use x11rb::protocol::render::{
+    ConnectionExt as RenderExt, Fixed, PictType, Pictformat, Pictforminfo,
+};
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
+
+use super::CompositorState;
 
 use crate::common::constants::{fixed_point, x11};
 
@@ -13,6 +20,8 @@ pub struct AppContext<'a> {
     pub screen: &'a Screen,
     pub atoms: &'a CachedAtoms,
     pub formats: &'a CachedFormats,
+    /// Whether a compositor runs, which decides if translucent previews show their alpha.
+    pub compositor: &'a CompositorState,
 }
 
 /// Pre-cached X11 atoms to avoid repeated roundtrips
@@ -220,7 +229,35 @@ impl CachedAtoms {
 #[derive(Debug)]
 pub struct CachedFormats {
     pub rgb: Pictformat,
+    /// A depth-32 picture format with alpha, for the overlay's offscreen pixmaps.
     pub argb: Pictformat,
+    /// The ARGB8888 window visual for translucent previews, if the screen has one.
+    /// `None` makes translucent previews fall back to `_NET_WM_WINDOW_OPACITY`.
+    pub argb_window: Option<ArgbWindowVisual>,
+}
+
+/// A depth-32 TrueColor visual laid out as ARGB8888, with a colormap for creating windows.
+///
+/// A window whose visual differs from its parent's needs its own colormap and border pixel,
+/// or the server answers BadMatch. The colormap is shared by all previews and is freed by the
+/// server when the connection closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArgbWindowVisual {
+    pub visual: Visualid,
+    /// The picture format Render uses for windows with this visual.
+    pub format: Pictformat,
+    pub colormap: Colormap,
+}
+
+/// Whether `format` stores 8-bit alpha, red, green and blue at shifts 24, 16, 8 and 0.
+fn is_argb8888(format: &Pictforminfo) -> bool {
+    let d = &format.direct;
+    format.type_ == PictType::DIRECT
+        && format.depth == x11::ARGB_DEPTH
+        && (d.alpha_shift, d.alpha_mask) == (24, 0xff)
+        && (d.red_shift, d.red_mask) == (16, 0xff)
+        && (d.green_shift, d.green_mask) == (8, 0xff)
+        && (d.blue_shift, d.blue_mask) == (0, 0xff)
 }
 
 impl CachedFormats {
@@ -245,7 +282,80 @@ impl CachedFormats {
             .ok_or_else(|| anyhow::anyhow!("No ARGB format found for depth {}", x11::ARGB_DEPTH))?
             .id;
 
-        Ok(Self { rgb, argb })
+        let argb_window = find_argb_window_visual(conn, screen, &formats_reply);
+        match argb_window {
+            Some(found) => info!(
+                visual = found.visual,
+                "Translucent previews use an ARGB8888 window visual"
+            ),
+            None => warn!(
+                "No ARGB8888 window visual; translucent previews fall back to _NET_WM_WINDOW_OPACITY"
+            ),
+        }
+
+        Ok(Self {
+            rgb,
+            argb,
+            argb_window,
+        })
+    }
+}
+
+/// Finds a TrueColor visual on `screen` whose Render format is ARGB8888, and makes its colormap.
+fn find_argb_window_visual(
+    conn: &RustConnection,
+    screen: &Screen,
+    formats: &x11rb::protocol::render::QueryPictFormatsReply,
+) -> Option<ArgbWindowVisual> {
+    let screen_index = conn
+        .setup()
+        .roots
+        .iter()
+        .position(|candidate| candidate.root == screen.root)?;
+    let true_color = |visual: Visualid| {
+        screen
+            .allowed_depths
+            .iter()
+            .filter(|depth| depth.depth == x11::ARGB_DEPTH)
+            .flat_map(|depth| &depth.visuals)
+            .any(|info| {
+                info.visual_id == visual
+                    && info.class == VisualClass::TRUE_COLOR
+                    && (info.red_mask, info.green_mask, info.blue_mask) == (0xff_0000, 0xff00, 0xff)
+            })
+    };
+    let (visual, format) = formats
+        .screens
+        .get(screen_index)?
+        .depths
+        .iter()
+        .filter(|depth| depth.depth == x11::ARGB_DEPTH)
+        .flat_map(|depth| &depth.visuals)
+        .filter(|pict_visual| true_color(pict_visual.visual))
+        .find_map(|pict_visual| {
+            formats
+                .formats
+                .iter()
+                .find(|format| format.id == pict_visual.format && is_argb8888(format))
+                .map(|format| (pict_visual.visual, format.id))
+        })?;
+    let created = (|| -> Result<Colormap> {
+        let colormap = conn.generate_id()?;
+        conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual)
+            .map_err(ReplyError::from)
+            .and_then(|cookie| cookie.check())?;
+        Ok(colormap)
+    })();
+    match created {
+        Ok(colormap) => Some(ArgbWindowVisual {
+            visual,
+            format,
+            colormap,
+        }),
+        Err(error) => {
+            warn!(visual, error = ?error, "Failed to create a colormap for the ARGB visual");
+            None
+        }
     }
 }
 
