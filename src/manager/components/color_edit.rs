@@ -1,11 +1,27 @@
 use crate::common::color::HexColor;
 
-/// Edit an RGB/ARGB string without replacing unfinished input until a color is picked.
+/// Keep unfinished input editable until a color is picked or middle-click pasted.
 pub(super) fn ui(ui: &mut egui::Ui, value: &mut String) -> bool {
-    let mut changed = ui
+    let field = ui
         .add(egui::TextEdit::singleline(value).desired_width(100.0))
-        .on_hover_text("#RRGGBB or #AARRGGBB (alpha first)")
-        .changed();
+        .on_hover_text("#RRGGBB or #AARRGGBB (alpha first)");
+    let mut changed = field.changed();
+
+    // egui inserts the PRIMARY selection at the click even if the field was selected.
+    // Treat a complete color as a replacement before syncing the picker. Selections often
+    // carry surrounding whitespace, such as the newline a triple-click picks up.
+    if changed && field.contains_pointer() {
+        ui.input(|input| {
+            for event in &input.events {
+                if let egui::Event::MiddleClickPaste { text, .. } = event
+                    && HexColor::parse(text.trim()).is_some()
+                {
+                    text.trim().clone_into(value);
+                    break;
+                }
+            }
+        });
+    }
 
     let id = ui.next_auto_id().with("color_state");
     // Keep hue for gray colors between frames; resync when the backing text changes.
@@ -113,6 +129,56 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn middle_click_replaces_the_whole_color_with_valid_rgb_or_argb() {
+        let ctx = egui::Context::default();
+        let mut value = String::from("#0072FF");
+        let (_, rect, _) = frame(&ctx, &mut value, vec![]);
+        let pos = rect.left_center() + egui::vec2(20.0, 0.0);
+
+        for (pasted, expected) in [
+            ("#0072FF", "#0072FF"),
+            ("#00aBcDeF", "#00aBcDeF"),
+            ("ff8000", "ff8000"),
+            ("801234AB", "801234AB"),
+            (" #123456\n", "#123456"),
+        ] {
+            let events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MiddleClickPaste {
+                    pos,
+                    text: pasted.into(),
+                },
+            ];
+            let (_, _, changed) = frame(&ctx, &mut value, events);
+            assert_eq!(value, expected);
+            assert!(changed);
+            assert!(!frame(&ctx, &mut value, vec![]).2);
+        }
+    }
+
+    #[test]
+    fn partial_middle_click_and_keyboard_pastes_still_insert_at_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut value = String::from("#0072FF");
+        let (_, rect, _) = frame(&ctx, &mut value, vec![]);
+        let pos = rect.left_center() + egui::vec2(85.0, 0.0);
+        frame(
+            &ctx,
+            &mut value,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MiddleClickPaste {
+                    pos,
+                    text: "ab".into(),
+                },
+            ],
+        );
+        assert_eq!(value, "#0072FFab");
+        frame(&ctx, &mut value, vec![egui::Event::Paste("#123456".into())]);
+        assert_eq!(value, "#0072FFab#123456");
     }
 
     #[test]
