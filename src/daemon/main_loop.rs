@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -515,7 +515,11 @@ async fn run_event_loop(
 
     // Wrap X11 connection in AsyncFd for async polling
     // This allows us to wake up exactly when X11 has data, without busy polling
-    let x11_fd = AsyncFd::new(conn.stream().as_raw_fd())
+    #[allow(unsafe_code)] // Required by AsyncFd::register.
+    // SAFETY: x11rb keeps the socket open for the connection's lifetime, and the BorrowedFd ties
+    // x11_fd to that borrow, so the fd stays open and unchanged for as long as x11_fd exists.
+    let x11_fd = unsafe { AsyncFd::register(conn.stream().as_fd()) }
+        .map_err(std::io::Error::from)
         .context("Failed to create AsyncFd for X11 connection")?;
 
     // Heartbeat timer (3s interval) - skip missed ticks to prevent backlog

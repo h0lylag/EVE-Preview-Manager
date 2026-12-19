@@ -27,7 +27,7 @@ eframe = { version = "0.36.1", default-features = false, features = ["glow", "x1
 egui = "0.36.1"
 ipc-channel = "0.23.0"
 ksni = "0.3.6"
-tokio = { version = "1.53.1", features = ["rt", "macros", "sync", "signal", "time"] }
+tokio = { version = "1.54.2", features = ["rt", "macros", "net", "sync", "signal", "time"] }
 png = "0.18.1"
 chrono = "0.4.45"
 flate2 = "1.1.10"
