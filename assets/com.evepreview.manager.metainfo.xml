@@ -58,6 +58,7 @@
         <ul>
           <li>Added an option to hide the preview when only one EVE client is running.</li>
           <li>Added an option to hide the preview of the active window.</li>
+          <li>Added middle-click paste in Manager text fields.</li>
         </ul>
         <p>Fixed:</p>
         <ul>
@@ -73,6 +74,8 @@
             restored.</li>
           <li>Fixed EVE clients and custom sources being reclassified when their window title
             changed, which could mix up their settings.</li>
+          <li>The color picker now keeps the selected color when you set the alpha value to zero.</li>
+          <li>Fixed missing icons on the Save, Delete, and Bind buttons.</li>
           <li>Fixed a backup test that caused builds to fail on Arch Linux when the temporary
             directory used tmpfs.</li>
         </ul>
@@ -81,7 +84,7 @@
           <li>Reduced CPU use when repainting previews.</li>
           <li>Reworked client and custom-source tracking for more reliable cycling across logins
             and character changes.</li>
-          <li>Updated Nix inputs and CI build artifact names.</li>
+          <li>Updated Rust crates, Nix inputs, and CI workflows.</li>
         </ul>
       </description>
     </release>
