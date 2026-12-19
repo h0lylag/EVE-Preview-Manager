@@ -23,8 +23,8 @@ fontconfig = "0.11.0"
 clap = { version = "4.6.6", features = ["derive"] }
 libc = "0.2.189"
 
-eframe = { version = "0.36.1", default-features = false, features = ["glow", "x11"] }
-egui = "0.36.1"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "default_fonts", "clipboard"] }
+egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 ipc-channel = "0.23.0"
 ksni = "0.3.6"
 tokio = { version = "1.54.2", features = ["rt", "macros", "net", "sync", "signal", "time"] }

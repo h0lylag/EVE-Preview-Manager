@@ -250,7 +250,7 @@ pub fn render_cycle_group_column(
                     ui.set_min_height(100.0);
 
                     for (row_idx, slot) in current_group.cycle_list.iter().enumerate() {
-                        let item_id = egui::Id::new("cycle_group_item").with(row_idx);
+                        let item_id = egui::Id::unique("cycle_group_item").with(row_idx);
 
                         let response = ui
                             .horizontal(|ui| {
