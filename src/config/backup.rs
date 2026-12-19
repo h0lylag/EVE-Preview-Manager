@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
+use jiff::ZonedDateTime;
 use tracing::{error, info};
 
 use crate::config::profile::Config;
@@ -59,16 +60,15 @@ impl BackupManager {
         fs::create_dir_all(&backup_dir).context("Failed to create backup directory")?;
 
         // Generate filename: [auto|manual]_backup_YYYYMMDD_HHMMSS.tar.gz
-        let now = SystemTime::now();
-        let datetime: chrono::DateTime<chrono::Local> = now.into();
-        let timestamp_str = datetime.format("%Y%m%d_%H%M%S").to_string();
+        let now = ZonedDateTime::try_from(SystemTime::now())
+            .context("Failed to determine backup timestamp")?;
 
         let prefix = if is_manual {
             "manual_backup"
         } else {
             "auto_backup"
         };
-        let filename = format!("{}_{}.tar.gz", prefix, timestamp_str);
+        let filename = format!("{prefix}_{}.tar.gz", now.strftime("%Y%m%d_%H%M%S"));
         let backup_path = backup_dir.join(&filename);
 
         let mut config_file = fs::File::open(&config_file_path).with_context(|| {
@@ -652,15 +652,22 @@ mod tests {
         // 1. Test Creation
         let backup_path = BackupManager::create_backup(false, Some(&config_path)).unwrap();
         assert!(backup_path.exists());
-        assert!(backup_path.to_string_lossy().contains("auto_backup_"));
-        assert!(!backup_path.to_string_lossy().contains("manual"));
+        jiff::civil::DateTime::strptime(
+            "auto_backup_%Y%m%d_%H%M%S.tar.gz",
+            backup_path.file_name().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
 
         // Sleep to ensure unique timestamp
         std::thread::sleep(std::time::Duration::from_millis(1100));
 
         // Manual backup
         let manual_backup = BackupManager::create_backup(true, Some(&config_path)).unwrap();
-        assert!(manual_backup.to_string_lossy().contains("manual_backup_"));
+        jiff::civil::DateTime::strptime(
+            "manual_backup_%Y%m%d_%H%M%S.tar.gz",
+            manual_backup.file_name().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
 
         // 2. Test Listing
         let list = BackupManager::list_backups(Some(&config_path)).unwrap();

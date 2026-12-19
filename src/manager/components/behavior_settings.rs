@@ -4,8 +4,8 @@ use crate::common::constants::manager_ui::*;
 use crate::config::backup::BackupManager;
 use crate::config::profile::{GlobalSettings, LoggedOutUnidentifiedCycleMode, Profile};
 
-use chrono::{DateTime, Local};
 use eframe::egui;
+use jiff::ZonedDateTime;
 
 #[derive(PartialEq)]
 pub enum BehaviorSettingsAction {
@@ -42,12 +42,11 @@ impl BehaviorSettingsState {
                 self.backup_list = backups
                     .into_iter()
                     .map(|b| {
-                        let datetime: DateTime<Local> = b.timestamp.into();
-                        let display = format!(
-                            "{} ({})",
-                            datetime.format("%Y-%m-%d %H:%M:%S"),
-                            if b.is_manual { "Manual" } else { "Auto" }
-                        );
+                        let kind = if b.is_manual { "Manual" } else { "Auto" };
+                        let display = match ZonedDateTime::try_from(b.timestamp) {
+                            Ok(time) => format!("{} ({kind})", time.strftime("%Y-%m-%d %H:%M:%S")),
+                            Err(_) => format!("{} ({kind})", b.filename),
+                        };
                         (b.filename, display)
                     })
                     .collect();
