@@ -66,12 +66,9 @@ fn main() -> Result<()> {
                 .build()
                 .expect("Failed to build Tokio runtime");
 
-            rt.block_on(async {
-                if let Err(e) = daemon::run_daemon(ipc_server).await {
-                    eprintln!("Daemon error: {e}");
-                }
-            });
-            Ok(())
+            // A fatal error exits nonzero with its whole cause chain, so the Manager reports
+            // a crash instead of a clean stop. Requested shutdowns return Ok.
+            rt.block_on(daemon::run_daemon(ipc_server))
         }
         None => {
             // Default mode: launch the configuration Manager which manages the daemon lifecycle

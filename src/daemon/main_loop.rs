@@ -874,12 +874,19 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
                 "Expected InitialConfig on startup, got ThumbnailMoves"
             ));
         }
+        // The Manager stops a child it could not configure, or goes away while it starts.
+        // Neither is a daemon failure; a message that cannot be decoded is.
         Ok(ConfigMessage::Shutdown) => {
-            return Err(anyhow::anyhow!(
-                "Expected InitialConfig on startup, got Shutdown"
-            ));
+            info!("Manager stopped the daemon before sending its configuration");
+            return Ok(());
         }
-        Err(e) => return Err(anyhow::anyhow!("Failed to receive initial config: {}", e)),
+        Err(ipc_channel::IpcError::Disconnected) => {
+            info!("Manager disconnected before sending the initial configuration");
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).context("Failed to receive initial configuration");
+        }
     };
     debug!("Received initial configuration");
 
@@ -1181,6 +1188,62 @@ mod tests {
             assert_eq!(cycle_hotkeys(&profile).len(), 1);
             profile.cycle_groups[0].hotkey_forward = None;
             assert!(cycle_hotkeys(&profile).is_empty());
+        }
+    }
+
+    /// Run the real daemon entry point on its own thread and accept its bootstrap channels.
+    fn launch_daemon() -> (std::thread::JoinHandle<Result<()>>, BootstrapMessage) {
+        assert_eq!(
+            std::env::var("EPM_X11_TESTS").as_deref(),
+            Ok("1"),
+            "run display tests with EPM_X11_TESTS=1 under an isolated Xvfb server"
+        );
+        let (server, name) = ipc::IpcOneShotServer::<BootstrapMessage>::new().unwrap();
+        let daemon = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_daemon(name))
+        });
+        let (_, bootstrap) = server.accept().unwrap();
+        (daemon, bootstrap)
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn undecodable_initial_config_fails_the_daemon() {
+        let (daemon, (config_tx, status_rx)) = launch_daemon();
+        // Any value that is not a ConfigMessage, sent down the same channel.
+        let raw: IpcSender<u32> = config_tx.to_opaque().to();
+        raw.send(u32::MAX).unwrap();
+        let error = daemon
+            .join()
+            .unwrap()
+            .expect_err("an undecodable configuration must fail the daemon");
+        assert!(
+            format!("{error:#}").contains("Failed to receive initial configuration"),
+            "{error:#}"
+        );
+        drop(status_rx);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn stop_before_initial_config_is_a_clean_exit() {
+        // The Manager stops a child it could not configure, or exits while it starts.
+        for send_shutdown in [true, false] {
+            let (daemon, (config_tx, status_rx)) = launch_daemon();
+            if send_shutdown {
+                config_tx.send(ConfigMessage::Shutdown).unwrap();
+            }
+            drop(config_tx);
+            let result = daemon.join().unwrap();
+            assert!(
+                result.is_ok(),
+                "send_shutdown: {send_shutdown}, result: {result:?}"
+            );
+            drop(status_rx);
         }
     }
 
