@@ -592,6 +592,32 @@ pub fn check_and_create_window<'a>(
     creation.map(Some)
 }
 
+/// True when neither the profile nor this daemon run has settings for `source` yet.
+fn is_new_source(daemon_config: &DaemonConfig, source: &SourceIdentity) -> bool {
+    let (runtime, saved) = if source.kind.is_custom() {
+        (
+            &daemon_config.custom_source_thumbnails,
+            &daemon_config.profile.custom_source_thumbnails,
+        )
+    } else {
+        (
+            &daemon_config.character_thumbnails,
+            &daemon_config.profile.character_thumbnails,
+        )
+    };
+    !runtime.contains_key(&source.name) && !saved.contains_key(&source.name)
+}
+
+/// Tell the Manager about a source it has no settings for, so it can be configured.
+fn publish_new_source(status_tx: &IpcSender<DaemonMessage>, update: ThumbnailSpatialUpdate) {
+    let name = update.source.name.clone();
+    let is_custom = update.source.kind.is_custom();
+    let _ = status_tx.send(DaemonMessage::PositionsChanged {
+        updates: vec![update],
+    });
+    let _ = status_tx.send(DaemonMessage::CharacterDetected { name, is_custom });
+}
+
 // Initial scan for existing EVE clients and custom sources to populate thumbnails.
 
 pub fn scan_eve_windows<'a>(
@@ -663,6 +689,12 @@ pub fn scan_eve_windows<'a>(
                         // Update the typed runtime settings map (skip logged-out clients with empty name).
                         let effective_character_name = eve.effective_character_name().to_string();
                         if !effective_character_name.is_empty() {
+                            let source = SourceIdentity::new(
+                                eve.source_kind(),
+                                effective_character_name.clone(),
+                            );
+                            // Decide before recording this run's geometry below.
+                            let is_new = is_new_source(daemon_config, &source);
                             let settings = crate::common::types::CharacterSettings::new(
                                 geom.x,
                                 geom.y,
@@ -697,6 +729,19 @@ pub fn scan_eve_windows<'a>(
                                     .character_thumbnails
                                     .insert(effective_character_name, settings);
                             }
+
+                            // Live admission publishes new sources too; without this, a
+                            // source already open at startup has no Manager entry.
+                            if is_new {
+                                publish_new_source(
+                                    status_tx,
+                                    ThumbnailSpatialUpdate::new(
+                                        source,
+                                        Position::new(geom.x, geom.y),
+                                        eve.dimensions,
+                                    ),
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -714,62 +759,41 @@ pub fn scan_eve_windows<'a>(
             Ok(None) => {
                 // NOTE: Even with rendering disabled, new EVE characters and custom sources
                 // must reach the Manager via PositionsChanged so they appear for configuration.
-                if !display_config.enabled && !identity.name.is_empty() {
-                    let is_new = if identity.is_eve() {
-                        !daemon_config
+                if !display_config.enabled
+                    && !identity.name.is_empty()
+                    && is_new_source(daemon_config, &identity.source_identity())
+                {
+                    let (ww, hh) = (
+                        daemon_config.profile.thumbnail_default_width,
+                        daemon_config.profile.thumbnail_default_height,
+                    );
+                    let spawn_position = daemon_config
+                        .fallback_new_thumbnail_position(source_window_position(ctx, w))
+                        .unwrap_or_default();
+
+                    let settings = crate::common::types::CharacterSettings::new(
+                        spawn_position.x,
+                        spawn_position.y,
+                        ww,
+                        hh,
+                    );
+                    if identity.is_eve() {
+                        daemon_config
                             .character_thumbnails
-                            .contains_key(&identity.name)
-                            && !daemon_config
-                                .profile
-                                .character_thumbnails
-                                .contains_key(&identity.name)
+                            .insert(identity.name.clone(), settings);
                     } else {
-                        !daemon_config
+                        daemon_config
                             .custom_source_thumbnails
-                            .contains_key(&identity.name)
-                            && !daemon_config
-                                .profile
-                                .custom_source_thumbnails
-                                .contains_key(&identity.name)
-                    };
-
-                    if is_new {
-                        let (ww, hh) = (
-                            daemon_config.profile.thumbnail_default_width,
-                            daemon_config.profile.thumbnail_default_height,
-                        );
-                        let spawn_position = daemon_config
-                            .fallback_new_thumbnail_position(source_window_position(ctx, w))
-                            .unwrap_or_default();
-
-                        let settings = crate::common::types::CharacterSettings::new(
-                            spawn_position.x,
-                            spawn_position.y,
-                            ww,
-                            hh,
-                        );
-                        if identity.is_eve() {
-                            daemon_config
-                                .character_thumbnails
-                                .insert(identity.name.clone(), settings);
-                        } else {
-                            daemon_config
-                                .custom_source_thumbnails
-                                .insert(identity.name.clone(), settings);
-                        }
-                        let update = ThumbnailSpatialUpdate::new(
+                            .insert(identity.name.clone(), settings);
+                    }
+                    publish_new_source(
+                        status_tx,
+                        ThumbnailSpatialUpdate::new(
                             identity.source_identity(),
                             spawn_position,
                             Dimensions::new(ww, hh),
-                        );
-                        let _ = status_tx.send(DaemonMessage::PositionsChanged {
-                            updates: vec![update],
-                        });
-                        let _ = status_tx.send(DaemonMessage::CharacterDetected {
-                            name: identity.name.clone(),
-                            is_custom: identity.is_custom(),
-                        });
-                    }
+                        ),
+                    );
                 }
             }
             Err(e) => {
@@ -5065,6 +5089,124 @@ mod tests {
                     crate::daemon::thumbnail::DamageUpdate::Minimized
                 );
             });
+        });
+    }
+
+    /// Publish `windows` as the root client list, then run the daemon's startup scan.
+    fn startup_scan<'a>(
+        ctx: &AppContext<'a>,
+        events: &mut EventContext<'a, '_>,
+        windows: &[Window],
+    ) {
+        ctx.conn
+            .change_property32(
+                PropMode::REPLACE,
+                ctx.screen.root,
+                ctx.atoms.net_client_list,
+                AtomEnum::WINDOW,
+                windows,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        *events.eve_clients = super::scan_eve_windows(
+            ctx,
+            events.display_config,
+            events.font_renderer,
+            events.daemon_config,
+            events.session_state,
+            events.sources,
+            events.status_tx,
+        )
+        .unwrap();
+    }
+
+    /// Collect every spatial update sent to the Manager, then drain the rest.
+    fn published_updates(
+        rx: &IpcReceiver<DaemonMessage>,
+    ) -> Vec<crate::common::ipc::ThumbnailSpatialUpdate> {
+        let mut updates = Vec::new();
+        for _ in 0..32 {
+            match rx.try_recv() {
+                Ok(DaemonMessage::PositionsChanged { updates: batch }) => updates.extend(batch),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return updates,
+                Err(error) => panic!("unexpected IPC error: {error}"),
+            }
+        }
+        panic!("too many source registration messages");
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn startup_scan_publishes_only_new_named_sources() {
+        use crate::common::types::CharacterSettings;
+
+        with_x11(|ctx| {
+            for enabled in [true, false] {
+                let mut config = hiding_config(false, false);
+                config.profile.thumbnail_enabled = enabled;
+                let known = CharacterSettings::new(40, 50, 160, 100);
+                config
+                    .profile
+                    .character_thumbnails
+                    .insert("Known".into(), known.clone());
+                config.character_thumbnails.insert("Known".into(), known);
+                with_config(ctx, config, |events, rx| {
+                    let alice = window(ctx, "EVE - Alice", "eve");
+                    let known = window(ctx, "EVE - Known", "eve");
+                    let login = window(ctx, "EVE", "eve");
+                    // Two windows of one unlimited alias share a single saved slot.
+                    let browser = window(ctx, "Custom Browser one", "browser");
+                    let second_browser = window(ctx, "Custom Browser two", "browser");
+                    startup_scan(ctx, events, &[alice, known, login, browser, second_browser]);
+
+                    let updates = published_updates(rx);
+                    let mut published: Vec<_> =
+                        updates.iter().map(|update| update.source.clone()).collect();
+                    published.sort_by(|a, b| a.name.cmp(&b.name));
+                    assert_eq!(
+                        published,
+                        [
+                            SourceIdentity::eve("Alice"),
+                            SourceIdentity::custom("Browser")
+                        ],
+                        "rendering enabled: {enabled}"
+                    );
+
+                    if enabled {
+                        for update in &updates {
+                            let previews: Vec<_> = events
+                                .eve_clients
+                                .values()
+                                .filter(|preview| {
+                                    preview.effective_source_identity().as_ref()
+                                        == Some(&update.source)
+                                })
+                                .collect();
+                            // Both browser windows keep their own preview of the shared slot.
+                            let expected = if update.source.kind.is_custom() { 2 } else { 1 };
+                            assert_eq!(previews.len(), expected, "{:?} previews", update.source);
+                            for preview in previews {
+                                let geometry = ctx
+                                    .conn
+                                    .get_geometry(preview.window())
+                                    .unwrap()
+                                    .reply()
+                                    .unwrap();
+                                assert_eq!(
+                                    (geometry.x, geometry.y),
+                                    (update.position.x, update.position.y)
+                                );
+                                assert_eq!(
+                                    (geometry.width, geometry.height),
+                                    (update.dimensions.width, update.dimensions.height)
+                                );
+                            }
+                        }
+                    }
+                });
+            }
         });
     }
 

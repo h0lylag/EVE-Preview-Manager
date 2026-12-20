@@ -227,6 +227,7 @@ impl SharedState {
         if matches!(mode, SaveMode::AutoPositions | SaveMode::Positions) {
             let mut config_to_save = disk_config;
             let mut saved_profiles = Vec::new();
+            let mut geometry_changed = false;
             for profile in &self.config.profiles {
                 if mode == SaveMode::AutoPositions
                     && (!profile.thumbnail_auto_save_position
@@ -256,6 +257,11 @@ impl SharedState {
                                 .iter()
                                 .any(|rule| rule.alias == *name)
                         {
+                            // An unsaved rule's geometry waits in memory for the explicit save
+                            // that persists the rule; it must not block every other source.
+                            if mode == SaveMode::AutoPositions {
+                                continue;
+                            }
                             anyhow::bail!(
                                 "Cannot save positions: custom source '{name}' in profile '{}' is not saved",
                                 profile.profile_name
@@ -266,7 +272,7 @@ impl SharedState {
                         } else {
                             SourceIdentity::eve(name)
                         };
-                        disk_profile.update_thumbnail_spatial(
+                        geometry_changed |= disk_profile.update_thumbnail_spatial(
                             &source,
                             Position::new(settings.x, settings.y),
                             settings.dimensions,
@@ -275,7 +281,9 @@ impl SharedState {
                 }
                 saved_profiles.push(profile.profile_name.clone());
             }
-            if !saved_profiles.is_empty() {
+            // An automatic save with nothing new to store leaves the file alone; the tray
+            // action keeps its unconditional write.
+            if !saved_profiles.is_empty() && (geometry_changed || mode == SaveMode::Positions) {
                 config_to_save.save_to(&self.config_path)?;
             }
             for name in saved_profiles {
@@ -908,43 +916,47 @@ mod tests {
     #[test]
     fn missing_position_targets_abort_the_entire_save() {
         use crate::common::types::CharacterSettings;
-        for mode in [SaveMode::AutoPositions, SaveMode::Positions] {
-            for missing_profile in [true, false] {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("config.json");
-                let mut config = Config::default();
-                config.profiles[0].thumbnail_auto_save_position = true;
-                config.save_to(&path).unwrap();
-                let original = std::fs::read(&path).unwrap();
-                let mut state = SharedState::at_path(config, &path);
-                if missing_profile {
-                    let mut profile = Profile::default_with_name("Unsaved".into(), String::new());
-                    profile.thumbnail_auto_save_position = true;
-                    state.config.profiles.push(profile);
-                } else {
-                    state.config.profiles[0].custom_windows.push(
-                        serde_json::from_value(serde_json::json!({"alias": "Unsaved"})).unwrap(),
-                    );
-                    state.config.profiles[0]
-                        .custom_source_thumbnails
-                        .insert("Unsaved".into(), CharacterSettings::new(1, 2, 3, 4));
-                }
-                for profile in &mut state.config.profiles {
-                    profile
-                        .character_thumbnails
-                        .insert("Valid".into(), CharacterSettings::new(10, 20, 30, 40));
-                    state
-                        .spatial_dirty_profiles
-                        .insert(profile.profile_name.clone());
-                }
-                state.settings_changed = true;
-                state.pending_position_save = true;
-                let dirty = state.spatial_dirty_profiles.clone();
-                assert!(state.persist_config(mode).is_err());
-                assert_eq!(std::fs::read(&path).unwrap(), original);
-                assert_eq!(state.spatial_dirty_profiles, dirty);
-                assert!(state.settings_changed && state.pending_position_save);
+        // Automatic saves skip an unsaved custom source instead; see
+        // `unsaved_custom_source_does_not_block_automatic_position_saves`.
+        for (mode, missing_profile) in [
+            (SaveMode::AutoPositions, true),
+            (SaveMode::Positions, true),
+            (SaveMode::Positions, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let mut config = Config::default();
+            config.profiles[0].thumbnail_auto_save_position = true;
+            config.save_to(&path).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            let mut state = SharedState::at_path(config, &path);
+            if missing_profile {
+                let mut profile = Profile::default_with_name("Unsaved".into(), String::new());
+                profile.thumbnail_auto_save_position = true;
+                state.config.profiles.push(profile);
+            } else {
+                state.config.profiles[0]
+                    .custom_windows
+                    .push(serde_json::from_value(serde_json::json!({"alias": "Unsaved"})).unwrap());
+                state.config.profiles[0]
+                    .custom_source_thumbnails
+                    .insert("Unsaved".into(), CharacterSettings::new(1, 2, 3, 4));
             }
+            for profile in &mut state.config.profiles {
+                profile
+                    .character_thumbnails
+                    .insert("Valid".into(), CharacterSettings::new(10, 20, 30, 40));
+                state
+                    .spatial_dirty_profiles
+                    .insert(profile.profile_name.clone());
+            }
+            state.settings_changed = true;
+            state.pending_position_save = true;
+            let dirty = state.spatial_dirty_profiles.clone();
+            assert!(state.persist_config(mode).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(state.spatial_dirty_profiles, dirty);
+            assert!(state.settings_changed && state.pending_position_save);
         }
     }
 

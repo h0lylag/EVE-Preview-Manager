@@ -806,6 +806,104 @@ mod tests {
         assert!(state.ipc_config_tx.is_some());
     }
 
+    fn rule(alias: &str) -> crate::config::profile::CustomWindowRule {
+        serde_json::from_value(serde_json::json!({ "alias": alias })).unwrap()
+    }
+
+    fn spatial(source: SourceIdentity, x: i16) -> ThumbnailSpatialUpdate {
+        ThumbnailSpatialUpdate::new(source, Position::new(x, 20), Dimensions::new(300, 200))
+    }
+
+    #[test]
+    fn unsaved_custom_source_alone_leaves_the_file_untouched() {
+        let (dir, mut state) = position_test_state(true);
+        // A field this version doesn't know makes any typed rewrite visible in the bytes.
+        let path = dir.path().join("config.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["field_from_a_newer_version"] = true.into();
+        std::fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        // Refresh applied this rule without saving it, and its window was already open.
+        state.config.profiles[0]
+            .custom_windows
+            .push(rule("Browser"));
+        state.settings_changed = true;
+
+        deliver_positions(
+            &mut state,
+            vec![spatial(SourceIdentity::custom("Browser"), 5)],
+        );
+        flush_positions(&mut state);
+
+        assert!(
+            std::fs::read(&path).unwrap() == original,
+            "an automatic save with nothing to save rewrote the file"
+        );
+        assert_eq!(
+            state.config.profiles[0].custom_source_thumbnails["Browser"].x,
+            5
+        );
+        assert!(state.config_status_message.is_none());
+        assert!(!state.pending_position_save);
+        assert!(state.spatial_dirty_profiles.is_empty());
+        assert!(state.has_unsaved_changes());
+    }
+
+    #[test]
+    fn unsaved_custom_source_does_not_block_automatic_position_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = Config::default();
+        config.profiles[0].thumbnail_auto_save_position = true;
+        config.profiles[0].custom_windows.push(rule("Saved"));
+        config.save_to(&path).unwrap();
+        let mut state = SharedState::at_path(config, &path);
+        // Refresh applied this rule without saving it, and its window was already open.
+        state.config.profiles[0]
+            .custom_windows
+            .push(rule("Browser"));
+        state.settings_changed = true;
+
+        deliver_positions(
+            &mut state,
+            vec![
+                spatial(SourceIdentity::custom("Browser"), 5),
+                spatial(SourceIdentity::custom("Saved"), 6),
+            ],
+        );
+        flush_positions(&mut state);
+        // A pilot that opens later must still save automatically.
+        deliver_positions(&mut state, vec![spatial(SourceIdentity::eve("Bob"), 70)]);
+        flush_positions(&mut state);
+
+        let disk = Config::read_from(&path).unwrap();
+        assert_eq!(disk.profiles[0].character_thumbnails["Bob"].x, 70);
+        assert_eq!(disk.profiles[0].custom_source_thumbnails["Saved"].x, 6);
+        // The draft rule and its geometry stay out of the file until an explicit save.
+        assert!(
+            !disk.profiles[0]
+                .custom_source_thumbnails
+                .contains_key("Browser")
+        );
+        assert_eq!(disk.profiles[0].custom_windows.len(), 1);
+        assert_eq!(
+            state.config.profiles[0].custom_source_thumbnails["Browser"].x,
+            5
+        );
+        assert!(state.config_status_message.is_none());
+        assert!(!state.pending_position_save);
+        assert!(state.spatial_dirty_profiles.is_empty());
+        assert!(state.has_unsaved_changes());
+
+        // The explicit tray action still refuses to save geometry for an unsaved rule.
+        assert!(state.save_thumbnail_positions().is_err());
+        // Save & Apply persists the rule together with its geometry.
+        state.save_config(SaveMode::Explicit).unwrap();
+        let disk = Config::read_from(&path).unwrap();
+        assert_eq!(disk.profiles[0].custom_source_thumbnails["Browser"].x, 5);
+    }
+
     #[test]
     fn disabling_auto_save_keeps_geometry_for_manual_save() {
         let (_dir, mut state) = position_test_state(true);
