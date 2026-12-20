@@ -331,7 +331,11 @@ fn cycle_hotkeys(
     cycle_hotkeys
 }
 
-fn setup_hotkeys(daemon_config: &DaemonConfig, allowed_windows: AllowedWindows) -> HotkeyResources {
+fn setup_hotkeys(
+    daemon_config: &DaemonConfig,
+    allowed_windows: AllowedWindows,
+    status_tx: &IpcSender<DaemonMessage>,
+) -> HotkeyResources {
     // Create channel for hotkey thread → main loop
     let (hotkey_tx, hotkey_rx) = mpsc::channel(32);
 
@@ -424,6 +428,7 @@ fn setup_hotkeys(daemon_config: &DaemonConfig, allowed_windows: AllowedWindows) 
                     daemon_config.profile.hotkey_input_device.clone(),
                     daemon_config.profile.hotkey_require_eve_focus,
                     allowed_windows.clone(),
+                    status_tx.clone(),
                 ) {
                     Ok(handle) => {
                         debug!(
@@ -456,6 +461,7 @@ fn setup_hotkeys(daemon_config: &DaemonConfig, allowed_windows: AllowedWindows) 
                         daemon_config.profile.hotkey_input_device.clone(),
                         daemon_config.profile.hotkey_require_eve_focus,
                         allowed_windows.clone(),
+                        status_tx.clone(),
                     ) {
                         Ok(handle) => {
                             debug!(
@@ -925,7 +931,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
 
     // 4. Setup Hotkeys
     let allowed_windows = Arc::new(RwLock::new(HashSet::new()));
-    let hotkeys = setup_hotkeys(&daemon_config, allowed_windows.clone());
+    let hotkeys = setup_hotkeys(&daemon_config, allowed_windows.clone(), &status_tx);
 
     // 5. Initialize Font Renderer
     // This depends on config so it runs after config load

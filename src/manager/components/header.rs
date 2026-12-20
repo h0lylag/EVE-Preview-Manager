@@ -28,10 +28,6 @@ pub fn render(
         if let Some(child) = &state.daemon {
             ui.label(format!("(PID: {})", child.id()));
         }
-        if let Some(message) = &state.status_message {
-            ui.add_space(10.0);
-            ui.colored_label(message.color, &message.text);
-        }
 
         // Right side: Navigation Tabs
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -88,6 +84,11 @@ pub fn render(
             }
         });
     });
+
+    // Status messages get their own wrapping row so long ones never push the tabs aside.
+    if let Some(message) = &state.status_message {
+        ui.add(egui::Label::new(egui::RichText::new(&message.text).color(message.color)).wrap());
+    }
     ui.separator();
 
     // Row 1: Control Bar - Profile Selector (Left) | Save Actions (Right)

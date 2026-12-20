@@ -309,6 +309,10 @@ impl SharedState {
                 }
                 DaemonMessage::Error(e) => {
                     error!("Daemon Error: {}", e);
+                    self.status_message = Some(crate::manager::state::StatusMessage {
+                        text: e,
+                        color: STATUS_STOPPED,
+                    });
                 }
                 DaemonMessage::Status(msg) => {
                     info!("Daemon Status: {}", msg);
@@ -491,6 +495,18 @@ mod tests {
             Position::new(10, 20),
             Dimensions::new(300, 200),
         )
+    }
+
+    #[test]
+    fn daemon_errors_reach_the_status_line() {
+        let mut state = SharedState::new(Config::default(), false);
+        let (sender, receiver) = mpsc::channel();
+        state.daemon_status_rx = Some(receiver);
+        let text = "Shortcuts in use by another application: F1".to_string();
+        sender.send(DaemonMessage::Error(text.clone())).unwrap();
+        state.poll_daemon();
+        let status = state.status_message.expect("the error should be shown");
+        assert_eq!((status.text, status.color), (text, STATUS_STOPPED));
     }
 
     fn deliver_positions(state: &mut SharedState, updates: Vec<ThumbnailSpatialUpdate>) {

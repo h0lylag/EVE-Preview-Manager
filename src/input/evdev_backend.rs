@@ -14,6 +14,7 @@
 
 use anyhow::{Context, Result};
 use evdev::{Device, EventType, KeyCode};
+use ipc_channel::ipc::IpcSender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc::Sender;
@@ -24,6 +25,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::common::constants::{input, paths, permissions};
+use crate::common::ipc::DaemonMessage;
 use crate::input::backend::{
     AllowedWindows, BackendCapabilities, HotkeyBackend, HotkeyConfiguration,
 };
@@ -113,6 +115,7 @@ impl HotkeyBackend for EvdevBackend {
         selected_device_id: Option<String>,
         require_eve_focus: bool,
         _allowed_windows: AllowedWindows,
+        _status_tx: IpcSender<DaemonMessage>, // Device errors already stop the listener
     ) -> Result<Vec<JoinHandle<()>>> {
         spawn_listener_impl(sender, config, selected_device_id, require_eve_focus)
     }

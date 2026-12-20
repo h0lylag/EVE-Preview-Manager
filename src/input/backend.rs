@@ -6,9 +6,11 @@
 //! - evdev raw input (optional, requires input group)
 
 use anyhow::Result;
+use ipc_channel::ipc::IpcSender;
 use std::thread::JoinHandle;
 use tokio::sync::mpsc::Sender;
 
+use crate::common::ipc::DaemonMessage;
 use crate::config::HotkeyBinding;
 use crate::input::listener::TimestampedCommand;
 
@@ -55,6 +57,7 @@ pub trait HotkeyBackend: Sized {
     /// * `device_id` - Optional specific input device to listen on (backend specific)
     /// * `require_eve_focus` - If true, backend should only trigger when EVE is focused (optimization)
     /// * `allowed_windows` - Shared set of allowed active window IDs (tracked clients)
+    /// * `status_tx` - Channel for problems the Manager should show, such as refused shortcuts
     ///
     /// Returns handles to spawned threads for cleanup on shutdown
     fn spawn(
@@ -63,6 +66,7 @@ pub trait HotkeyBackend: Sized {
         device_id: Option<String>,
         require_eve_focus: bool,
         allowed_windows: AllowedWindows,
+        status_tx: IpcSender<DaemonMessage>,
     ) -> Result<Vec<JoinHandle<()>>>;
 
     /// Check if this backend is available on the current system
