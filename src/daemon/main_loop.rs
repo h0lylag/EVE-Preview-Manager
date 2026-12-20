@@ -196,6 +196,37 @@ fn initialize_thumbnail_borders(
     }
 }
 
+/// Subscribe to window discovery on the root, then add the pointer events.
+///
+/// X lets only one client select ButtonPress on a window, and a refused request changes
+/// nothing. Asking for it together with SUBSTRUCTURE_NOTIFY would let another client's root
+/// ButtonPress (a window manager's, or a second EPM) silently cost every later window.
+fn select_root_events(conn: &RustConnection, root: Window) -> Result<()> {
+    use x11rb::errors::ReplyError;
+    use x11rb::protocol::ErrorKind;
+
+    let select = |mask: EventMask| -> Result<(), ReplyError> {
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask))?
+            .check()
+    };
+    let discovery = EventMask::SUBSTRUCTURE_NOTIFY;
+    select(discovery).context("Failed to subscribe to window creation on the root window")?;
+
+    let shared_pointer = EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+    match select(discovery | shared_pointer | EventMask::BUTTON_PRESS) {
+        Ok(()) => Ok(()),
+        Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Access => {
+            warn!(
+                "Another X client holds root button presses; clicks that reach the root \
+                 instead of a preview are ignored"
+            );
+            select(discovery | shared_pointer)
+                .context("Failed to select root pointer release and motion events")
+        }
+        Err(error) => Err(error).context("Failed to select root pointer events"),
+    }
+}
+
 fn initialize_x11() -> Result<(
     RustConnection,
     usize,
@@ -221,16 +252,7 @@ fn initialize_x11() -> Result<(
     conn.damage_query_version(1, 1)
         .context("Failed to query DAMAGE extension version. Is DAMAGE extension available?")?;
 
-    conn.change_window_attributes(
-        screen.root,
-        &ChangeWindowAttributesAux::new().event_mask(
-            EventMask::SUBSTRUCTURE_NOTIFY
-                | EventMask::BUTTON_PRESS
-                | EventMask::BUTTON_RELEASE
-                | EventMask::POINTER_MOTION,
-        ),
-    )
-    .context("Failed to set event mask on root window")?;
+    select_root_events(&conn, screen.root)?;
     // Root focus events replace idle polling at root/None, so this subscription is required.
     super::focus::select_root_focus_changes(&conn)?;
 
@@ -1208,6 +1230,81 @@ mod tests {
         });
         let (_, bootstrap) = server.accept().unwrap();
         (daemon, bootstrap)
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn root_button_press_held_elsewhere_keeps_window_discovery() {
+        assert_eq!(
+            std::env::var("EPM_X11_TESTS").as_deref(),
+            Ok("1"),
+            "run display tests with EPM_X11_TESTS=1 under an isolated Xvfb server"
+        );
+        for contended in [false, true] {
+            // Only one client may select ButtonPress on a window, as some window managers do.
+            let (other, screen_num) = x11rb::connect(None).unwrap();
+            let root = other.setup().roots[screen_num].root;
+            if contended {
+                other
+                    .change_window_attributes(
+                        root,
+                        &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            }
+
+            let (conn, ..) = initialize_x11().unwrap();
+            let mask = conn
+                .get_window_attributes(root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .your_event_mask;
+            let required = EventMask::SUBSTRUCTURE_NOTIFY
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::FOCUS_CHANGE;
+            assert!(mask.contains(required), "contended: {contended}, {mask:?}");
+            assert_eq!(
+                mask.contains(EventMask::BUTTON_PRESS),
+                !contended,
+                "contended: {contended}, {mask:?}"
+            );
+
+            // A window created after startup must still be discovered.
+            let window = other.generate_id().unwrap();
+            other
+                .create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    window,
+                    root,
+                    0,
+                    0,
+                    10,
+                    10,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.get_input_focus().unwrap().reply().unwrap();
+            let mut created = false;
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                created |= matches!(
+                    event,
+                    x11rb::protocol::Event::CreateNotify(event) if event.window == window
+                );
+            }
+            assert!(
+                created,
+                "contended: {contended}: no CreateNotify after startup"
+            );
+        }
     }
 
     #[test]
