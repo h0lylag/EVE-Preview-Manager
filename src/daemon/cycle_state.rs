@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use tracing::{debug, warn};
 use x11rb::protocol::xproto::Window;
 
-use super::source_registry::SourceRegistry;
+use super::source_registry::{SourceKey, SourceRegistry};
 use crate::common::types::SourceIdentity;
 
 /// State for a single cycle group
@@ -25,12 +25,12 @@ enum CycleDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CycleCandidate {
+enum CycleCandidate<K> {
     Named(SourceIdentity),
-    Unidentified(Window),
+    Unidentified(K),
 }
 
-pub type CycleActivation = (Window, Option<SourceIdentity>);
+pub type CycleActivation<K = Window> = (K, Option<SourceIdentity>);
 
 /// Whether logged-out EVE clients take part in cycling under their last character.
 /// Never-identified clients are handled separately by the unidentified cycle modes.
@@ -43,7 +43,11 @@ pub enum LoggedOutCycling {
 impl LoggedOutCycling {
     /// The identity `window` cycles as: its live identity, or under `IncludeRemembered`
     /// also a logged-out client's last character.
-    fn identity_of(self, sources: &SourceRegistry, window: Window) -> Option<SourceIdentity> {
+    fn identity_of<K: SourceKey>(
+        self,
+        sources: &SourceRegistry<K>,
+        window: K,
+    ) -> Option<SourceIdentity> {
         match self {
             Self::LiveOnly => sources.live_identity(window),
             Self::IncludeRemembered => sources.effective_identity(window),
@@ -51,11 +55,11 @@ impl LoggedOutCycling {
     }
 
     /// A logged-out client last logged in as `identity`, when the policy includes them.
-    fn logged_out_window(
+    fn logged_out_window<K: SourceKey>(
         self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         identity: &SourceIdentity,
-    ) -> Option<Window> {
+    ) -> Option<K> {
         match self {
             Self::LiveOnly => None,
             Self::IncludeRemembered => sources.logged_out_window_for(identity),
@@ -64,13 +68,13 @@ impl LoggedOutCycling {
 }
 
 /// Cycle positions, cursor, and skip state over the registered sources.
-pub struct CycleState {
+pub struct CycleState<K = Window> {
     /// Active cycle groups: group_name -> GroupState
     groups: HashMap<String, GroupState>,
 
     /// Latest requested source while activation is pending, otherwise observed focus.
     /// Used to resolve starting position for cycling, especially for detached sources.
-    current_window: Option<Window>,
+    current_window: Option<K>,
 
     /// Sources temporarily skipped from cycling.
     skipped_sources: HashSet<SourceIdentity>,
@@ -79,7 +83,7 @@ pub struct CycleState {
     last_active_group: Option<String>,
 }
 
-impl CycleState {
+impl<K: SourceKey> CycleState<K> {
     pub fn new(cycle_groups: Vec<crate::config::profile::CycleGroup>) -> Self {
         let mut groups = HashMap::new();
         for group in cycle_groups {
@@ -113,7 +117,7 @@ impl CycleState {
 
     /// Keep cycle positions valid after `window` left the registry.
     /// Call only when the registry actually removed it.
-    pub(super) fn source_removed(&mut self, window: Window) {
+    pub(super) fn source_removed(&mut self, window: K) {
         // If a tracked window disappeared, keep group indices in range.
         self.clamp_indices();
 
@@ -125,10 +129,10 @@ impl CycleState {
 
     fn cycle_candidates(
         order: &[SourceIdentity],
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         append_unidentified: bool,
-    ) -> Vec<CycleCandidate> {
-        let mut candidates: Vec<CycleCandidate> =
+    ) -> Vec<CycleCandidate<K>> {
+        let mut candidates: Vec<CycleCandidate<K>> =
             order.iter().cloned().map(CycleCandidate::Named).collect();
 
         if append_unidentified {
@@ -170,11 +174,11 @@ impl CycleState {
     /// - `logged_out`: Whether logged-out clients take part under their last character
     pub fn cycle_forward(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         group_name: &str,
         logged_out: LoggedOutCycling,
         reset_on_switch: bool,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         self.cycle_group(
             sources,
             group_name,
@@ -189,11 +193,11 @@ impl CycleState {
     /// clients appended in discovery order.
     pub fn cycle_forward_with_unidentified(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         group_name: &str,
         logged_out: LoggedOutCycling,
         reset_on_switch: bool,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         self.cycle_group(
             sources,
             group_name,
@@ -207,11 +211,11 @@ impl CycleState {
     /// Move to the previous source in the specified group (backward cycle hotkey).
     pub fn cycle_backward(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         group_name: &str,
         logged_out: LoggedOutCycling,
         reset_on_switch: bool,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         self.cycle_group(
             sources,
             group_name,
@@ -226,11 +230,11 @@ impl CycleState {
     /// logged-out clients appended after the configured entries.
     pub fn cycle_backward_with_unidentified(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         group_name: &str,
         logged_out: LoggedOutCycling,
         reset_on_switch: bool,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         self.cycle_group(
             sources,
             group_name,
@@ -243,13 +247,13 @@ impl CycleState {
 
     fn cycle_group(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         group_name: &str,
         logged_out: LoggedOutCycling,
         append_unidentified: bool,
         reset_on_switch: bool,
         direction: CycleDirection,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         let group_order = match self.groups.get(group_name) {
             Some(group) => group.order.clone(),
             None => {
@@ -351,12 +355,12 @@ impl CycleState {
                     }
 
                     if let Some(window) = logged_out.logged_out_window(sources, identity) {
-                        debug!(group = group_name, identity = ?identity, index = group_state.current_index, window = window, direction = ?direction, "Cycling to logged-out EVE character");
+                        debug!(group = group_name, identity = ?identity, index = group_state.current_index, window = ?window, direction = ?direction, "Cycling to logged-out EVE character");
                         return Some((window, Some(identity.clone())));
                     }
                 }
                 CycleCandidate::Unidentified(window) => {
-                    debug!(group = group_name, window = window, index = group_state.current_index, direction = ?direction, "Cycling to unidentified logged-out client");
+                    debug!(group = group_name, window = ?window, index = group_state.current_index, direction = ?direction, "Cycling to unidentified logged-out client");
                     return Some((*window, None));
                 }
             }
@@ -372,15 +376,15 @@ impl CycleState {
     /// Updates current_index to maintain consistency with cycle state
     pub fn activate_identity(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         identity: &SourceIdentity,
         logged_out: LoggedOutCycling,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         let window = if let Some(window) = sources.window_for_identity(identity) {
-            debug!(identity = ?identity, window = window, "Activating source via direct hotkey");
+            debug!(identity = ?identity, window = ?window, "Activating source via direct hotkey");
             window
         } else if let Some(window) = logged_out.logged_out_window(sources, identity) {
-            debug!(identity = ?identity, window = window, "Activating logged-out EVE character via direct hotkey");
+            debug!(identity = ?identity, window = ?window, "Activating logged-out EVE character via direct hotkey");
             window
         } else {
             debug!(identity = ?identity, "Source not active, cannot activate");
@@ -428,23 +432,23 @@ impl CycleState {
 
     pub fn cycle_unidentified_logged_out_forward(
         &mut self,
-        sources: &SourceRegistry,
-    ) -> Option<CycleActivation> {
+        sources: &SourceRegistry<K>,
+    ) -> Option<CycleActivation<K>> {
         self.cycle_unidentified_logged_out(sources, CycleDirection::Forward)
     }
 
     pub fn cycle_unidentified_logged_out_backward(
         &mut self,
-        sources: &SourceRegistry,
-    ) -> Option<CycleActivation> {
+        sources: &SourceRegistry<K>,
+    ) -> Option<CycleActivation<K>> {
         self.cycle_unidentified_logged_out(sources, CycleDirection::Backward)
     }
 
     fn cycle_unidentified_logged_out(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         direction: CycleDirection,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         let candidates = sources.unidentified_logged_out();
 
         if candidates.is_empty() {
@@ -479,7 +483,7 @@ impl CycleState {
         };
 
         let window = candidates[next_pos];
-        debug!(window = window, direction = ?direction, "Cycling to unidentified logged-out client");
+        debug!(window = ?window, direction = ?direction, "Cycling to unidentified logged-out client");
         Some((window, None))
     }
 
@@ -487,8 +491,8 @@ impl CycleState {
     /// logged-out EVE windows whose live thumbnail name is empty.
     pub fn set_current_by_window_with_identity(
         &mut self,
-        sources: &SourceRegistry,
-        window: Window,
+        sources: &SourceRegistry<K>,
+        window: K,
         identity: Option<&SourceIdentity>,
     ) -> bool {
         self.current_window = Some(window);
@@ -524,10 +528,10 @@ impl CycleState {
     /// 2. Sources outside the Default group are appended in stable name/kind order.
     pub fn activate_next_in_group(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         group: &[SourceIdentity],
         logged_out: LoggedOutCycling,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         // Prefer Default-group order when available, then append remaining shared-hotkey
         // candidates alphabetically for stable cycling.
         let mut in_group_indices: Vec<(usize, &SourceIdentity)> = Vec::new();
@@ -615,7 +619,7 @@ impl CycleState {
     }
 
     /// Get the requested or observed source cursor (if known)
-    pub fn get_current_window(&self) -> Option<Window> {
+    pub fn get_current_window(&self) -> Option<K> {
         self.current_window
     }
 }

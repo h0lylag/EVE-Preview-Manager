@@ -8,6 +8,8 @@
 //! read it; none of them own it.
 
 use std::collections::HashMap;
+use std::fmt::Debug;
+use std::hash::Hash;
 use tracing::{debug, info, warn};
 use x11rb::protocol::xproto::Window;
 
@@ -135,25 +137,46 @@ impl From<SourceIdentity> for TrackedSource {
     }
 }
 
-#[derive(Debug, Default)]
-#[cfg_attr(test, derive(Clone, PartialEq))]
-pub struct SourceRegistry {
-    sources: HashMap<Window, TrackedSource>,
+/// How a preview backend names a source window: an X11 window id, or a KWin window id.
+pub trait SourceKey: Copy + Eq + Hash + Debug {}
+
+impl<T: Copy + Eq + Hash + Debug> SourceKey for T {}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
+pub struct SourceRegistry<K = Window> {
+    sources: HashMap<K, TrackedSource>,
     /// Registered windows in first-detected order, for unidentified logged-out cycling.
-    order: Vec<Window>,
+    order: Vec<K>,
 }
 
-impl SourceRegistry {
+#[cfg(test)]
+impl<K: SourceKey> PartialEq for SourceRegistry<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.sources == other.sources && self.order == other.order
+    }
+}
+
+impl<K> Default for SourceRegistry<K> {
+    fn default() -> Self {
+        Self {
+            sources: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+}
+
+impl<K: SourceKey> SourceRegistry<K> {
     /// Admit a source window, or apply a title observation to an admitted EVE client.
     ///
     /// Admission is final: a registered window keeps its kind, and a custom source its
     /// alias, until it is removed. Any other change is rejected without mutation and
     /// returns false, so the caller must not act on it. For an admitted EVE client only
     /// the observed live character matters; its history is kept.
-    pub fn register(&mut self, window: Window, source: TrackedSource) -> bool {
+    pub fn register(&mut self, window: K, source: TrackedSource) -> bool {
         match (self.sources.get_mut(&window), source) {
             (None, source) => {
-                info!(source = ?source, window, "Registering source window");
+                info!(source = ?source, window = ?window, "Registering source window");
                 self.order.push(window);
                 self.sources.insert(window, source);
             }
@@ -167,7 +190,7 @@ impl SourceRegistry {
             (Some(TrackedSource::Custom { alias }), TrackedSource::Custom { alias: new })
                 if *alias == new => {}
             (Some(existing), rejected) => {
-                warn!(existing = ?existing, rejected = ?rejected, window, "Ignoring identity change for admitted source");
+                warn!(existing = ?existing, rejected = ?rejected, window = ?window, "Ignoring identity change for admitted source");
                 return false;
             }
         }
@@ -176,35 +199,35 @@ impl SourceRegistry {
 
     /// Apply an accepted title observation to an admitted EVE client (login, swap, or
     /// logout). Never admits a window and never applies to custom sources.
-    pub fn update_character(&mut self, window: Window, new_name: String) {
+    pub fn update_character(&mut self, window: K, new_name: String) {
         match self.sources.get_mut(&window) {
             Some(TrackedSource::Eve(session)) => observe_session(window, session, new_name),
             _ => debug!(
-                window,
+                window = ?window,
                 "Ignoring character update for a window not admitted as EVE"
             ),
         }
     }
 
     /// Forget a destroyed source and its history, returning what it was admitted as.
-    pub fn remove(&mut self, window: Window) -> Option<TrackedSource> {
+    pub fn remove(&mut self, window: K) -> Option<TrackedSource> {
         let removed = self.sources.remove(&window)?;
-        debug!(source = ?removed, window, "Removing source window");
+        debug!(source = ?removed, window = ?window, "Removing source window");
         self.order.retain(|tracked| *tracked != window);
         Some(removed)
     }
 
-    pub fn contains(&self, window: Window) -> bool {
+    pub fn contains(&self, window: K) -> bool {
         self.sources.contains_key(&window)
     }
 
-    pub fn get(&self, window: Window) -> Option<&TrackedSource> {
+    pub fn get(&self, window: K) -> Option<&TrackedSource> {
         self.sources.get(&window)
     }
 
     /// Kind fixed at admission, or None for an unregistered window.
     #[cfg(test)]
-    pub fn kind(&self, window: Window) -> Option<SourceKind> {
+    pub fn kind(&self, window: K) -> Option<SourceKind> {
         self.get(window).map(TrackedSource::kind)
     }
 
@@ -216,11 +239,11 @@ impl SourceRegistry {
         self.sources.len()
     }
 
-    pub fn windows(&self) -> impl Iterator<Item = Window> + '_ {
+    pub fn windows(&self) -> impl Iterator<Item = K> + '_ {
         self.sources.keys().copied()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (Window, &TrackedSource)> {
+    pub fn iter(&self) -> impl Iterator<Item = (K, &TrackedSource)> {
         self.sources
             .iter()
             .map(|(&window, source)| (window, source))
@@ -235,12 +258,12 @@ impl SourceRegistry {
     }
 
     /// The identity the window shows right now; None for a logged-out EVE client.
-    pub fn live_identity(&self, window: Window) -> Option<SourceIdentity> {
+    pub fn live_identity(&self, window: K) -> Option<SourceIdentity> {
         self.get(window)?.live_identity()
     }
 
     /// Live identity first; a logged-out EVE client falls back to its last character.
-    pub fn effective_identity(&self, window: Window) -> Option<SourceIdentity> {
+    pub fn effective_identity(&self, window: K) -> Option<SourceIdentity> {
         match self.get(window)? {
             TrackedSource::Eve(session) => session.remembered().map(SourceIdentity::eve),
             source => source.live_identity(),
@@ -248,7 +271,7 @@ impl SourceRegistry {
     }
 
     /// An EVE client's live character, or its last one while logged out.
-    pub fn remembered_character(&self, window: Window) -> Option<&str> {
+    pub fn remembered_character(&self, window: K) -> Option<&str> {
         match self.get(window)? {
             TrackedSource::Eve(session) => session.remembered(),
             TrackedSource::Custom { .. } => None,
@@ -256,13 +279,13 @@ impl SourceRegistry {
     }
 
     /// A window currently showing `identity`. Duplicate identities resolve arbitrarily.
-    pub fn window_for_identity(&self, identity: &SourceIdentity) -> Option<Window> {
+    pub fn window_for_identity(&self, identity: &SourceIdentity) -> Option<K> {
         self.iter()
             .find_map(|(window, source)| source.shows(identity).then_some(window))
     }
 
     /// A logged-out EVE client last logged in as `identity`.
-    pub fn logged_out_window_for(&self, identity: &SourceIdentity) -> Option<Window> {
+    pub fn logged_out_window_for(&self, identity: &SourceIdentity) -> Option<K> {
         if !identity.kind.is_eve() || identity.name.is_empty() {
             return None;
         }
@@ -275,7 +298,7 @@ impl SourceRegistry {
     }
 
     /// Logged-out EVE clients that were never identified, in discovery order.
-    pub fn unidentified_logged_out(&self) -> Vec<Window> {
+    pub fn unidentified_logged_out(&self) -> Vec<K> {
         self.order
             .iter()
             .copied()
@@ -291,9 +314,9 @@ impl SourceRegistry {
 
 /// Apply a title observation to an admitted EVE client. Changes are logged at info level,
 /// so default logs show which character each window was last tied to.
-fn observe_session(window: Window, session: &mut EveSession, character: String) {
+fn observe_session<K: SourceKey>(window: K, session: &mut EveSession, character: String) {
     if session.observe(character) {
-        info!(window, session = ?session, "EVE client session changed");
+        info!(window = ?window, session = ?session, "EVE client session changed");
     }
 }
 

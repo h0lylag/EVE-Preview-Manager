@@ -35,21 +35,14 @@ pub fn is_window_eve(
             return Err(err).context(format!("Failed to get WM_NAME reply for window {}", window));
         }
     };
-    let title = String::from_utf8_lossy(&name_prop.value).into_owned();
-    Ok(
-        if let Some(name) = title.strip_prefix(eve::WINDOW_TITLE_PREFIX) {
-            if name.to_lowercase().contains("steam_app_") {
-                debug!(window=window, name=%name, "Ignored steam_app container title");
-                None
-            } else {
-                Some(EveWindowType::LoggedIn(name.to_string()))
-            }
-        } else if title == eve::LOGGED_OUT_TITLE {
-            Some(EveWindowType::LoggedOut)
-        } else {
-            None
-        },
-    )
+    let title = String::from_utf8_lossy(&name_prop.value);
+    let window_type = EveWindowType::from_title(&title);
+    if window_type.is_none()
+        && let Some(name) = title.strip_prefix(eve::WINDOW_TITLE_PREFIX)
+    {
+        debug!(window=window, name=%name, "Ignored steam_app container title");
+    }
+    Ok(window_type)
 }
 
 /// Get the WM_CLASS property of a window (returns the second string, which is the class name)

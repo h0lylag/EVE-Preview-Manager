@@ -56,6 +56,22 @@ pub enum EveWindowType {
 }
 
 impl EveWindowType {
+    /// Classify a window title: `EVE - <name>` is logged in and `EVE` is logged out.
+    ///
+    /// Steam's `EVE - steam_app_*` container titles are not clients. Both preview
+    /// backends use this, so X11 and KWin windows are classified the same way.
+    pub fn from_title(title: &str) -> Option<Self> {
+        use crate::common::constants::eve;
+
+        if let Some(name) = title.strip_prefix(eve::WINDOW_TITLE_PREFIX) {
+            (!name.to_lowercase().contains("steam_app_")).then(|| Self::LoggedIn(name.to_string()))
+        } else if title == eve::LOGGED_OUT_TITLE {
+            Some(Self::LoggedOut)
+        } else {
+            None
+        }
+    }
+
     /// Get the character name, or empty string if logged out
     pub fn character_name(&self) -> &str {
         match self {
@@ -231,6 +247,23 @@ impl CharacterSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eve_titles_classify_clients_and_skip_steam_containers() {
+        assert_eq!(
+            EveWindowType::from_title("EVE - Alice Pilot"),
+            Some(EveWindowType::LoggedIn("Alice Pilot".into()))
+        );
+        assert_eq!(
+            EveWindowType::from_title("EVE"),
+            Some(EveWindowType::LoggedOut)
+        );
+        assert_eq!(EveWindowType::from_title("EVE - steam_app_8500"), None);
+        assert_eq!(EveWindowType::from_title("EVE - Steam_App_8500"), None);
+        assert_eq!(EveWindowType::from_title("EVE Launcher"), None);
+        assert_eq!(EveWindowType::from_title("eve - Alice"), None);
+        assert_eq!(EveWindowType::from_title(""), None);
+    }
 
     #[test]
     fn test_thumbnail_state_normal_unfocused() {

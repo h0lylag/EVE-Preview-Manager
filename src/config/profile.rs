@@ -146,6 +146,27 @@ pub struct CustomWindowRule {
     pub hotkey: Option<crate::config::HotkeyBinding>,
 }
 
+impl CustomWindowRule {
+    /// Whether a window with this title and class matches the rule.
+    ///
+    /// Every pattern the rule defines must occur in its field, ignoring case, and a rule
+    /// with no pattern matches nothing. Both preview backends use this.
+    pub fn matches(&self, title: &str, class: &str) -> bool {
+        let contains =
+            |field: &str, pattern: &str| field.to_lowercase().contains(&pattern.to_lowercase());
+        if self.title_pattern.is_none() && self.class_pattern.is_none() {
+            return false;
+        }
+        self.title_pattern
+            .as_deref()
+            .is_none_or(|pattern| contains(title, pattern))
+            && self
+                .class_pattern
+                .as_deref()
+                .is_none_or(|pattern| contains(class, pattern))
+    }
+}
+
 /// Hotkey backend type selection
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -902,6 +923,32 @@ impl Default for Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn custom_rules_require_every_defined_pattern() {
+        use super::CustomWindowRule;
+        let rule = |title: Option<&str>, class: Option<&str>| CustomWindowRule {
+            title_pattern: title.map(str::to_string),
+            class_pattern: class.map(str::to_string),
+            ..serde_json::from_str(r#"{"title_pattern":null,"class_pattern":null,"alias":"a"}"#)
+                .unwrap()
+        };
+
+        let title_only = rule(Some("discord"), None);
+        assert!(title_only.matches("#fleet - Discord", "anything"));
+        assert!(!title_only.matches("Firefox", "discord"));
+
+        let class_only = rule(None, Some("FIREFOX"));
+        assert!(class_only.matches("any title", "firefox"));
+        assert!(!class_only.matches("firefox", "chromium"));
+
+        let both = rule(Some("map"), Some("firefox"));
+        assert!(both.matches("Dotlan Map", "firefox"));
+        assert!(!both.matches("Dotlan Map", "chromium"));
+        assert!(!both.matches("Inbox", "firefox"));
+
+        assert!(!rule(None, None).matches("anything", "anything"));
+    }
+
     #[test]
     fn cycle_group_names_validate_and_rename_without_losing_contents() {
         use super::{CycleGroup, CycleSlot, Profile};

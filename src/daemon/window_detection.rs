@@ -258,39 +258,7 @@ pub(super) fn match_custom_rule(
     };
 
     for rule in custom_rules {
-        // Validation: If a pattern (title/class) is defined in the rule,
-        // it acts as a strict filter that MUST match the window.
-        let matches_title = rule
-            .title_pattern
-            .as_ref()
-            .map(|p| wm_name.to_lowercase().contains(&p.to_lowercase()))
-            .unwrap_or(false);
-
-        let matches_class = rule
-            .class_pattern
-            .as_ref()
-            .map(|p| wm_class.to_lowercase().contains(&p.to_lowercase()))
-            .unwrap_or(false); // If rule has class pattern, it MUST match
-
-        // Logic: Rule matches if...
-        // - Title defined AND matches (AND Class is None OR matches)
-        // - Class defined AND matches (AND Title is None OR matches)
-        // Essentially, whatever criteria are defined must be satisfied.
-
-        let mut matched = true;
-
-        if rule.title_pattern.is_some() && !matches_title {
-            matched = false;
-        }
-        if rule.class_pattern.is_some() && !matches_class {
-            matched = false;
-        }
-        // If neither is defined, it's a catch-all? No, Manager enforces at least one.
-        if rule.title_pattern.is_none() && rule.class_pattern.is_none() {
-            matched = false;
-        }
-
-        if matched {
+        if rule.matches(&wm_name, &wm_class) {
             // EPM publishes PID/class before its title. Another instance may have
             // completed that setup since the initial exclusion check.
             if should_ignore_source_window(ctx, window)? {
