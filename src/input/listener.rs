@@ -1,6 +1,7 @@
 //! What the shortcut listeners share: the shortcuts to watch for and the commands they send.
 
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 use ipc_channel::ipc::IpcSender;
@@ -51,6 +52,16 @@ pub struct TimestampedCommand {
 
 /// The windows on which the focus counts as being on a tracked source
 pub type AllowedWindows = Arc<RwLock<HashSet<u32>>>;
+
+/// How the X11 listener tells whether a tracked source has the focus.
+#[derive(Debug, Clone)]
+pub enum FocusGate {
+    /// Compare the X11 input focus with these windows and their descendants.
+    TrackedWindows(AllowedWindows),
+    /// The daemon follows the focus itself and keeps this flag current (KWin previews, where
+    /// clients have no X11 window ids).
+    Flag(Arc<AtomicBool>),
+}
 
 /// Show a shortcut problem in the Manager. The daemon keeps running and sending heartbeats
 /// without its input listeners, so nothing else would reveal it.

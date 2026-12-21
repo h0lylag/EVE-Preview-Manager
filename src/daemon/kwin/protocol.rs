@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the script and the daemon stop understanding each other.
-pub(super) const PROTOCOL_VERSION: u32 = 3;
+pub(super) const PROTOCOL_VERSION: u32 = 4;
 
 /// First call from a freshly started script.
 #[derive(Debug, Deserialize)]
@@ -75,6 +75,11 @@ pub(super) enum ScriptEvent {
         x: f64,
         y: f64,
     },
+    /// The script ran the `activate` command for `id`, whether or not KWin switched to
+    /// it. An `activated` event for the switch itself comes first.
+    ActivateDone {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -142,6 +147,8 @@ pub(super) struct PreviewScene {
     pub label_size: u16,
     pub label_x: i32,
     pub label_y: i32,
+    /// The source is skipped while cycling; the preview is crossed out.
+    pub skipped: bool,
     /// The source is minimized; the preview shows the minimized overlay.
     pub minimized: bool,
     pub minimized_overlay: bool,
@@ -158,10 +165,10 @@ mod tests {
     #[test]
     fn hello_parses_window_list() {
         let hello: Hello = serde_json::from_str(&format!(
-            r#"{{"protocol":3,"windows":[{WINDOW}],"active":"{{a}}"}}"#
+            r#"{{"protocol":4,"windows":[{WINDOW}],"active":"{{a}}"}}"#
         ))
         .unwrap();
-        assert_eq!(hello.protocol, 3);
+        assert_eq!(hello.protocol, 4);
         assert_eq!(hello.windows.len(), 1);
         assert_eq!(hello.windows[0].caption, "EVE - Pilot");
         assert_eq!(hello.windows[0].kind, WindowKind::X11);
@@ -214,6 +221,9 @@ mod tests {
         let drag: ScriptEvent =
             serde_json::from_str(r#"{"type":"dragEnd","id":"{a}","x":12,"y":-4}"#).unwrap();
         assert!(matches!(drag, ScriptEvent::DragEnd { x, y, .. } if x == 12.0 && y == -4.0));
+        let done: ScriptEvent =
+            serde_json::from_str(r#"{"type":"activateDone","id":"{a}"}"#).unwrap();
+        assert!(matches!(done, ScriptEvent::ActivateDone { id } if id == "{a}"));
     }
 
     #[test]

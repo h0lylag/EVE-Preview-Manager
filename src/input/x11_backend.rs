@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use ipc_channel::ipc::IpcSender;
 use std::collections::HashMap;
 use std::os::unix::io::AsRawFd;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
@@ -27,29 +28,25 @@ use crate::common::constants::MANAGER_WINDOW_CLASS;
 use crate::common::ipc::DaemonMessage;
 use crate::config::HotkeyBinding;
 use crate::input::listener::{
-    AllowedWindows, HotkeyCommand, Shortcut, TimestampedCommand, report_input_problem,
+    FocusGate, HotkeyCommand, Shortcut, TimestampedCommand, report_input_problem,
 };
 
 /// Listen for the shortcuts on a thread that ends when the receiver of `sender` is gone.
 ///
-/// With `require_eve_focus`, a shortcut goes to the focused application unless that is one of
-/// `allowed_windows`.
+/// With `require_eve_focus`, a shortcut goes to the focused application unless `focus_gate` says
+/// that is a tracked source.
 pub fn spawn(
     sender: Sender<TimestampedCommand>,
     shortcuts: Vec<Shortcut>,
     require_eve_focus: bool,
-    allowed_windows: AllowedWindows,
+    focus_gate: FocusGate,
     status_tx: IpcSender<DaemonMessage>,
 ) {
     debug!(shortcuts = shortcuts.len(), "Starting X11 hotkey listener");
     thread::spawn(move || {
-        if let Err(e) = run_x11_listener(
-            sender,
-            shortcuts,
-            require_eve_focus,
-            allowed_windows,
-            &status_tx,
-        ) {
+        if let Err(e) =
+            run_x11_listener(sender, shortcuts, require_eve_focus, focus_gate, &status_tx)
+        {
             report_input_problem(&status_tx, format!("Shortcuts stopped working: {e:#}"));
         }
     });
@@ -60,7 +57,7 @@ fn run_x11_listener(
     sender: Sender<TimestampedCommand>,
     shortcuts: Vec<Shortcut>,
     require_eve_focus: bool,
-    allowed_windows: AllowedWindows,
+    focus_gate: FocusGate,
     status_tx: &IpcSender<DaemonMessage>,
 ) -> Result<()> {
     // Connect to X11
@@ -105,7 +102,7 @@ fn run_x11_listener(
         sender,
         hotkey_map,
         require_eve_focus,
-        allowed_windows,
+        focus_gate,
         report,
     )
 }
@@ -116,7 +113,7 @@ fn listen_for_hotkeys(
     sender: Sender<TimestampedCommand>,
     hotkey_map: HashMap<(Keycode, ModMask), HotkeyCommand>,
     require_eve_focus: bool,
-    allowed_windows: AllowedWindows,
+    focus_gate: FocusGate,
     mut report: GrabReport,
 ) -> Result<()> {
     // Track whether hotkeys are currently grabbed
@@ -142,7 +139,20 @@ fn listen_for_hotkeys(
 
                     // Hotkeys are grabbed, process normally
                     // Check if we need EVE focus OR Custom Source focus
-                    if require_eve_focus {
+                    let tracked_windows = match &focus_gate {
+                        _ if !require_eve_focus => None,
+                        FocusGate::TrackedWindows(windows) => Some(windows),
+                        FocusGate::Flag(focused) => {
+                            if !focused.load(Ordering::Relaxed) {
+                                debug!("Focus required but no tracked client is active, replaying");
+                                conn.allow_events(Allow::REPLAY_KEYBOARD, key_event.time)?;
+                                conn.flush()?;
+                                continue;
+                            }
+                            None
+                        }
+                    };
+                    if let Some(allowed_windows) = tracked_windows {
                         let focus_cookie = conn.get_input_focus()?;
                         match focus_cookie.reply() {
                             Ok(focus_reply) => {
@@ -530,6 +540,9 @@ mod tests {
     //! ```
 
     use super::*;
+    use crate::input::listener::AllowedWindows;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     use x11rb::protocol::xtest::ConnectionExt as _;
 
@@ -691,7 +704,7 @@ mod tests {
     #[test]
     #[ignore = "requires isolated Xvfb; see test module for command"]
     fn listener_processes_buffered_hotkeys_and_exits_when_receiver_closes() {
-        for allowed in [false, true] {
+        for (allowed, use_flag) in [(false, false), (true, false), (false, true), (true, true)] {
             let test = GrabTest::new();
             while test.grabber.poll_for_event().unwrap().is_some() {}
             test.input(KEY_PRESS_EVENT, HOTKEY, 0, 0);
@@ -709,6 +722,11 @@ mod tests {
             if allowed {
                 allowed_windows.write().unwrap().insert(focus);
             }
+            let focus_gate = if use_flag {
+                FocusGate::Flag(Arc::new(AtomicBool::new(allowed)))
+            } else {
+                FocusGate::TrackedWindows(allowed_windows)
+            };
             thread::scope(|scope| {
                 // Drop the receiver before joining, including if an input assertion panics.
                 let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -719,7 +737,7 @@ mod tests {
                         tx,
                         HashMap::from([((HOTKEY, ModMask::from(0u16)), HotkeyCommand::ToggleSkip)]),
                         true,
-                        allowed_windows,
+                        focus_gate,
                         GrabReport::default(),
                     )
                 });
@@ -778,7 +796,7 @@ mod tests {
                     tx,
                     HashMap::from([((HOTKEY, ModMask::from(0u16)), HotkeyCommand::ToggleSkip)]),
                     false,
-                    AllowedWindows::default(),
+                    FocusGate::TrackedWindows(AllowedWindows::default()),
                     GrabReport::default(),
                 )
             });

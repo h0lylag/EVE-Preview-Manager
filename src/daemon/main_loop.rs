@@ -11,13 +11,7 @@ use x11rb::protocol::damage::ConnectionExt as DamageExt;
 use x11rb::protocol::xproto::*;
 
 use crate::common::ipc::{ConfigMessage, DaemonMessage, SessionMemory};
-use crate::common::types::SourceIdentity;
-use crate::config::{DaemonConfig, HotkeyBackendType, HotkeyBinding};
-use crate::input::listener::{
-    AllowedWindows, CycleDirection, HotkeyCommand, Shortcut, TimestampedCommand,
-    report_input_problem,
-};
-use crate::input::{evdev_backend, x11_backend};
+use crate::input::listener::{AllowedWindows, FocusGate, HotkeyCommand, TimestampedCommand};
 use crate::x11::{AppContext, CachedAtoms};
 use ipc_channel::ipc::{IpcReceiver, IpcSender};
 
@@ -26,6 +20,7 @@ use super::cycle_state::{CycleActivation, CycleState};
 use super::dispatcher::{EventContext, handle_event};
 use super::font;
 use super::group_drag::GroupDragState;
+use super::hotkeys;
 use super::kwin::RequestedBackend;
 use super::manager_link::{self, DaemonControlMessage, ManagerLink};
 use super::session_state::SessionState;
@@ -157,107 +152,6 @@ fn initialize_x11() -> Result<X11Init> {
     // as it depends on user-configured font settings.
 
     Ok((conn, screen_num, atoms, formats, compositor))
-}
-
-/// The shortcuts of the profile. Of two with the same keys, evdev uses the first and X11 the last.
-fn shortcuts(daemon_config: &DaemonConfig) -> Vec<Shortcut> {
-    let profile = &daemon_config.profile;
-    let mut shortcuts = Vec::new();
-    let mut add = |binding: Option<&HotkeyBinding>, command: HotkeyCommand| {
-        shortcuts.extend(binding.map(|binding| Shortcut {
-            binding: binding.clone(),
-            command,
-        }));
-    };
-
-    use CycleDirection::{Backward, Forward};
-    for group in &profile.cycle_groups {
-        for (binding, direction) in [
-            (&group.hotkey_forward, Forward),
-            (&group.hotkey_backward, Backward),
-        ] {
-            let name = group.name.clone();
-            add(
-                binding.as_ref(),
-                HotkeyCommand::CycleGroup { name, direction },
-            );
-        }
-    }
-    let unidentified_forward = &profile.hotkey_logged_out_unidentified_cycle_forward;
-    let unidentified_backward = &profile.hotkey_logged_out_unidentified_cycle_backward;
-    add(
-        unidentified_forward.as_ref(),
-        HotkeyCommand::CycleUnidentified(Forward),
-    );
-    add(
-        unidentified_backward.as_ref(),
-        HotkeyCommand::CycleUnidentified(Backward),
-    );
-    add(
-        profile.hotkey_toggle_skip.as_ref(),
-        HotkeyCommand::ToggleSkip,
-    );
-    add(
-        profile.hotkey_toggle_previews.as_ref(),
-        HotkeyCommand::TogglePreviews,
-    );
-
-    // Characters have their shortcut in or outside a cycle group. Sources with the same shortcut
-    // take turns.
-    let characters = profile
-        .character_hotkeys
-        .iter()
-        .map(|(name, binding)| (binding, SourceIdentity::eve(name.clone())));
-    let custom_sources = profile.custom_windows.iter().filter_map(|rule| {
-        let binding = rule.hotkey.as_ref()?;
-        Some((binding, SourceIdentity::custom(rule.alias.clone())))
-    });
-    let sources: Vec<_> = characters.chain(custom_sources).collect();
-    for (binding, _) in &sources {
-        let sharing = sources.iter().filter(|(other, _)| other == binding);
-        add(
-            Some(binding),
-            HotkeyCommand::ActivateSources(sharing.map(|(_, source)| source.clone()).collect()),
-        );
-    }
-
-    for (binding, name) in &daemon_config.profile_hotkeys {
-        add(Some(binding), HotkeyCommand::SwitchProfile(name.clone()));
-    }
-    shortcuts
-}
-
-/// Start listening for the profile's shortcuts. A problem costs the shortcuts, not the previews.
-fn listen_for_shortcuts(
-    daemon_config: &DaemonConfig,
-    allowed_windows: AllowedWindows,
-    status_tx: &IpcSender<DaemonMessage>,
-) -> mpsc::Receiver<TimestampedCommand> {
-    let (sender, receiver) = mpsc::channel(32);
-    let profile = &daemon_config.profile;
-    let shortcuts = shortcuts(daemon_config);
-    if shortcuts.is_empty() {
-        debug!("No hotkeys configured - hotkey support disabled");
-        return receiver;
-    }
-    match profile.hotkey_backend {
-        HotkeyBackendType::X11 => x11_backend::spawn(
-            sender,
-            shortcuts,
-            profile.hotkey_require_eve_focus,
-            allowed_windows,
-            status_tx.clone(),
-        ),
-        HotkeyBackendType::Evdev => {
-            debug!("Using evdev hotkey backend (requires input group membership)");
-            let device = profile.hotkey_input_device.as_deref();
-            if let Err(e) = evdev_backend::spawn(sender, shortcuts, device, status_tx) {
-                evdev_backend::print_permission_error();
-                report_input_problem(status_tx, format!("Shortcuts are not working: {e:#}"));
-            }
-        }
-    }
-    receiver
 }
 
 /// Tell the shortcut listener on which windows the focus counts as being on a tracked source: the
@@ -510,7 +404,11 @@ async fn run_x11_daemon(x11: X11Init, link: ManagerLink) -> Result<()> {
         .context("Failed to register SIGUSR1 handler")?;
 
     let allowed_windows = AllowedWindows::default();
-    let hotkeys = listen_for_shortcuts(&daemon_config, allowed_windows.clone(), &status_tx);
+    let hotkeys = hotkeys::listen_for_shortcuts(
+        &daemon_config,
+        FocusGate::TrackedWindows(allowed_windows.clone()),
+        &status_tx,
+    );
 
     let font_renderer = font::FontRenderer::resolve_from_config(
         app_ctx.conn,
@@ -574,23 +472,13 @@ fn handle_command(
     focused: Option<Window>,
 ) -> Option<CycleActivation> {
     match command {
-        HotkeyCommand::CycleGroup { name, direction } => {
-            ctx.cycle_state.cycle_group(ctx.sources, name, *direction)
-        }
-        HotkeyCommand::CycleUnidentified(direction) => {
-            ctx.cycle_state.cycle_unidentified(ctx.sources, *direction)
-        }
-        HotkeyCommand::ActivateSources(sharing) => {
-            ctx.cycle_state.activate_next_of(ctx.sources, sharing)
+        HotkeyCommand::CycleGroup { .. }
+        | HotkeyCommand::CycleUnidentified(_)
+        | HotkeyCommand::ActivateSources(_) => {
+            hotkeys::cycle_target(command, ctx.cycle_state, ctx.sources)
         }
         HotkeyCommand::SwitchProfile(name) => {
-            debug!(target_profile = %name, "Requesting profile switch via IPC");
-            if let Err(e) = ctx
-                .status_tx
-                .send(DaemonMessage::RequestProfileSwitch(name.clone()))
-            {
-                error!(error = %e, "Failed to send profile switch request to Manager");
-            }
+            hotkeys::request_profile_switch(name, ctx.status_tx);
             None
         }
         HotkeyCommand::ToggleSkip => {
