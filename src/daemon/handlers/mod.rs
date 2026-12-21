@@ -2,20 +2,19 @@ pub(super) mod input;
 pub(super) mod state;
 pub(super) mod window;
 
-use super::source_registry::SourceRegistry;
+use super::source_registry::{SourceKey, SourceRegistry};
 use crate::common::types::CharacterSettings;
 use crate::config::DisplayConfig;
 use std::collections::HashMap;
-use x11rb::protocol::xproto::Window;
 
 /// Select every tracked source window that should be minimized after activation.
 /// Preview rendering is intentionally irrelevant; thumbnails are only used later
 /// for optional border cleanup.
-pub(super) fn source_windows_to_minimize(
-    sources: &SourceRegistry,
+pub(in crate::daemon) fn source_windows_to_minimize<K: SourceKey>(
+    sources: &SourceRegistry<K>,
     display_config: &DisplayConfig,
-    activated_window: Window,
-) -> Vec<Window> {
+    activated_window: K,
+) -> Vec<K> {
     sources
         .windows()
         .filter(|&source_window| {
@@ -33,7 +32,7 @@ pub(super) fn source_windows_to_minimize(
         .collect()
 }
 
-pub(super) fn upsert_spatial_settings(
+pub(in crate::daemon) fn upsert_spatial_settings(
     map: &mut HashMap<String, CharacterSettings>,
     name: &str,
     settings: CharacterSettings,

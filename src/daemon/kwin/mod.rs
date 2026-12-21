@@ -14,19 +14,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_lite::StreamExt;
+use ipc_channel::ipc::IpcSender;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 use zbus::Connection;
 use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
 use zbus::names::{BusName, OwnedUniqueName};
 
-use crate::common::ipc::{ConfigMessage, DaemonMessage};
+use crate::common::ipc::{ConfigMessage, DaemonMessage, ThumbnailSpatialUpdate};
 use crate::config::DaemonConfig;
 
 use super::manager_link::{self, DaemonControlMessage, ManagerLink};
 use bridge::{Bridge, BridgeEvent};
 use model::Model;
-use protocol::ScriptEvent;
+use protocol::{Command, ScriptEvent};
 use script::ScriptLoader;
 
 /// Selects the preview backend for this prototype; there is no profile setting yet.
@@ -212,7 +213,10 @@ impl KwinSession {
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         info!("KWin preview backend running");
+        // Sources first seen while the script started.
+        send_positions(&status_tx, self.model.take_updates());
         loop {
+            let focus_deadline = self.model.next_deadline();
             tokio::select! {
                 biased;
 
@@ -229,7 +233,10 @@ impl KwinSession {
                         bail!("Received InitialConfig after daemon initialization");
                     }
                     Some(DaemonControlMessage::Config(ConfigMessage::ThumbnailMoves { updates })) => {
-                        debug!(update_count = updates.len(), "Ignoring thumbnail moves (not implemented for KWin yet)");
+                        debug!(update_count = updates.len(), "Received thumbnail move batch");
+                        if self.model.apply_moves(&updates) {
+                            self.publish_scene().await;
+                        }
                     }
                 },
 
@@ -243,8 +250,14 @@ impl KwinSession {
                     self.handle_owner_change(&change).await;
                 }
 
+                () = sleep_until(focus_deadline) => {
+                    if self.model.expire_focus_loss(Instant::now()) {
+                        self.publish_scene().await;
+                    }
+                }
+
                 Some(event) = self.events.recv() => {
-                    self.handle_bridge_event(event).await;
+                    self.handle_bridge_event(event, &status_tx).await;
                 }
             }
         }
@@ -278,7 +291,20 @@ impl KwinSession {
         }
     }
 
-    async fn handle_bridge_event(&mut self, event: BridgeEvent) {
+    async fn handle_bridge_event(
+        &mut self,
+        event: BridgeEvent,
+        status_tx: &IpcSender<DaemonMessage>,
+    ) {
+        self.dispatch_bridge_event(event, status_tx).await;
+        send_positions(status_tx, self.model.take_updates());
+    }
+
+    async fn dispatch_bridge_event(
+        &mut self,
+        event: BridgeEvent,
+        status_tx: &IpcSender<DaemonMessage>,
+    ) {
         match event {
             BridgeEvent::Hello(hello) => {
                 info!(windows = hello.windows.len(), "KWin script (re)started");
@@ -295,7 +321,18 @@ impl KwinSession {
                 self.model.remove(&id);
             }
             BridgeEvent::Event(ScriptEvent::Activated { id }) => {
-                self.model.set_active(id.as_deref());
+                self.model.set_active(id.as_deref(), Instant::now());
+            }
+            BridgeEvent::Event(ScriptEvent::Click { id, button }) => {
+                if let Some(command) = self.model.click(&id, button) {
+                    self.send_commands(&[command]).await;
+                }
+                return; // The scene follows the activation KWin reports back.
+            }
+            BridgeEvent::Event(ScriptEvent::DragEnd { id, x, y }) => {
+                if let Some(update) = self.model.drag_end(&id, x, y) {
+                    send_positions(status_tx, vec![update]);
+                }
             }
             BridgeEvent::Event(ScriptEvent::SceneApplied { seq }) => {
                 if let Some(index) = self.pending.iter().position(|(s, _)| *s == seq) {
@@ -336,6 +373,36 @@ impl KwinSession {
             self.pending.pop_front();
         }
         self.pending.push_back((self.seq, Instant::now()));
+    }
+
+    async fn send_commands(&self, commands: &[Command]) {
+        let Some(kwin) = &self.kwin else {
+            debug!("KWin is away; dropping script commands");
+            return;
+        };
+        let json = protocol::commands_json(commands);
+        if let Err(error) = bridge::emit_commands(&self.conn, kwin, &json).await {
+            warn!(error = %error, "Failed to send commands to the KWin script");
+        }
+    }
+}
+
+/// Report changed positions to the Manager, which saves them or offers to.
+fn send_positions(status_tx: &IpcSender<DaemonMessage>, updates: Vec<ThumbnailSpatialUpdate>) {
+    if updates.is_empty() {
+        return;
+    }
+    let update_count = updates.len();
+    if let Err(error) = status_tx.send(DaemonMessage::PositionsChanged { updates }) {
+        warn!(error = %error, update_count, "Failed to send thumbnail positions");
+    }
+}
+
+/// Sleep until `deadline`, or forever when there is none.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
     }
 }
 

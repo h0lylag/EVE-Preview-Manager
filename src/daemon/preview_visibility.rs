@@ -81,19 +81,36 @@ impl PreviewVisibility {
         kind: SourceKind,
         context: &VisibilityContext<'_>,
     ) -> bool {
-        context.runtime_hidden
-            || (context.display.hide_when_no_focus && context.focus_hidden)
-            || (context.display.hide_when_single_client
-                && kind.is_eve()
-                && context.eve_client_count == 1)
-            || (context.display.hide_active
-                && (self.active_source == Some(source) || self.awaiting_focus.contains(&source)))
+        policy_blocks(
+            context.display,
+            context.runtime_hidden,
+            context.focus_hidden,
+            context.eve_client_count,
+            kind,
+            self.active_source == Some(source) || self.awaiting_focus.contains(&source),
+        )
     }
 
     #[cfg(test)]
     pub(super) fn active_source(&self) -> Option<Window> {
         self.active_source
     }
+}
+
+/// The preview hiding policy, shared by the X11 and KWin backends: hidden by the toggle
+/// hotkey, by focus loss, as the only EVE client, or as the active source.
+pub(super) fn policy_blocks(
+    display: &DisplayConfig,
+    runtime_hidden: bool,
+    focus_hidden: bool,
+    eve_client_count: usize,
+    kind: SourceKind,
+    active: bool,
+) -> bool {
+    runtime_hidden
+        || (display.hide_when_no_focus && focus_hidden)
+        || (display.hide_when_single_client && kind.is_eve() && eve_client_count == 1)
+        || (display.hide_active && active)
 }
 
 #[cfg(test)]

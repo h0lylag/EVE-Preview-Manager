@@ -6,21 +6,31 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, info};
 
 use crate::common::color::HexColor;
+use crate::common::ipc::ThumbnailSpatialUpdate;
 use crate::common::types::{
-    Dimensions, EveWindowType, Position, PreviewMode, SourceIdentity, SourceKind,
+    CharacterSettings, Dimensions, EveWindowType, Position, PreviewMode, SourceIdentity, SourceKind,
 };
 use crate::config::profile::CustomWindowRule;
 use crate::config::{DaemonConfig, DisplayConfig};
+use crate::daemon::handlers::{source_windows_to_minimize, upsert_spatial_settings};
+use crate::daemon::preview_visibility::policy_blocks;
+use crate::daemon::snapping::{Rect, find_snap_position};
 use crate::daemon::source_registry::{SourceRegistry, TrackedSource};
 
-use super::protocol::{PreviewScene, Scene, WindowInfo, WindowKind};
+use super::protocol::{Command, MouseButton, PreviewScene, Scene, WindowInfo, WindowKind};
 
 /// Title of every preview window the script creates, so they are never taken as sources.
 pub(super) const PREVIEW_TITLE: &str = "eve-preview-manager preview";
+
+/// How long focus may rest outside every source before "hide when EVE loses focus"
+/// applies; the X11 path uses the same delay (`activation::HIDE_DELAY`). It bridges the
+/// gap while focus passes from one client to another.
+const HIDE_DELAY: Duration = Duration::from_millis(100);
 
 /// A KWin window id: the `internalId` UUID, kept as a number so it can key the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -80,6 +90,15 @@ pub(super) struct Model {
     sources: SourceRegistry<KwinId>,
     layouts: HashMap<KwinId, Layout>,
     active: Option<KwinId>,
+    /// Focus has rested outside every source past the hide delay.
+    focus_hidden: bool,
+    focus_loss_deadline: Option<Instant>,
+    /// The source "hide active" applies to: the active source, kept while a focus-loss
+    /// hide is pending so its preview does not flash up first (as on X11).
+    active_source: Option<KwinId>,
+    /// Positions to report to the Manager that no drag produced: sources seen for the
+    /// first time, which the Manager then lists, as on X11.
+    pending_updates: Vec<ThumbnailSpatialUpdate>,
 }
 
 impl Model {
@@ -94,6 +113,10 @@ impl Model {
             sources: SourceRegistry::default(),
             layouts: HashMap::new(),
             active: None,
+            focus_hidden: false,
+            focus_loss_deadline: None,
+            active_source: None,
+            pending_updates: Vec::new(),
         }
     }
 
@@ -110,6 +133,10 @@ impl Model {
             self.upsert(window);
         }
         self.active = active.and_then(KwinId::parse);
+        // At startup there is no transition to bridge: apply focus loss at once.
+        self.active_source = self.active.filter(|id| self.sources.contains(*id));
+        self.focus_loss_deadline = None;
+        self.focus_hidden = self.display.hide_when_no_focus && self.active_source.is_none();
     }
 
     /// A window appeared or changed (caption or minimized state).
@@ -120,6 +147,8 @@ impl Model {
         };
         self.windows.insert(id, window);
         self.observe(id);
+        // A window that becomes a source while active (its title came later) counts as focus.
+        self.update_focus(Instant::now());
     }
 
     pub fn remove(&mut self, id: &str) {
@@ -134,10 +163,137 @@ impl Model {
         if let Some(source) = self.sources.remove(id) {
             info!(window = %id, source = ?source, "KWin source window removed");
         }
+        self.update_focus(Instant::now());
     }
 
-    pub fn set_active(&mut self, id: Option<&str>) {
+    pub fn set_active(&mut self, id: Option<&str>, now: Instant) {
         self.active = id.and_then(KwinId::parse);
+        self.update_focus(now);
+    }
+
+    /// Follow focus for "hide when EVE loses focus": show at once when a source gains
+    /// focus, hide only after focus stays outside every source for `HIDE_DELAY`.
+    fn update_focus(&mut self, now: Instant) {
+        let active_source = self.active.filter(|id| self.sources.contains(*id));
+        if !self.display.hide_when_no_focus || active_source.is_some() {
+            self.focus_hidden = false;
+            self.focus_loss_deadline = None;
+        } else if !self.focus_hidden && self.focus_loss_deadline.is_none() {
+            self.focus_loss_deadline = Some(now + HIDE_DELAY);
+        }
+        let in_grace = self.focus_loss_deadline.is_some() && !self.focus_hidden;
+        self.active_source = active_source.or(self
+            .active_source
+            .filter(|id| in_grace && self.sources.contains(*id)));
+    }
+
+    /// When the pending focus-loss hide is due, if one is.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.focus_loss_deadline
+    }
+
+    /// Apply a due focus-loss hide. Returns whether the scene changed.
+    pub fn expire_focus_loss(&mut self, now: Instant) -> bool {
+        match self.focus_loss_deadline {
+            Some(deadline) if now >= deadline => {
+                self.focus_loss_deadline = None;
+                self.focus_hidden = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A click on a preview: a left click activates its source, minimizing the other
+    /// sources afterwards when "minimize on switch" is on (exempt sources excepted).
+    pub fn click(&self, id: &str, button: MouseButton) -> Option<Command> {
+        if button != MouseButton::Left {
+            return None;
+        }
+        let id = KwinId::parse(id).filter(|id| self.sources.contains(*id))?;
+        let mut minimize = if self.config.profile.client_minimize_on_switch {
+            source_windows_to_minimize(&self.sources, &self.display, id)
+        } else {
+            Vec::new()
+        };
+        minimize.sort();
+        Some(Command::Activate {
+            id: id.to_string(),
+            minimize: minimize.iter().map(KwinId::to_string).collect(),
+        })
+    }
+
+    /// A finished drag: snap to the other visible previews, keep the position, and return
+    /// the update to save. Unidentified logged-out clients keep their position unsaved.
+    pub fn drag_end(&mut self, id: &str, x: f64, y: f64) -> Option<ThumbnailSpatialUpdate> {
+        let id = KwinId::parse(id)?;
+        let layout = self.layouts.get(&id)?;
+        let dragged = Rect {
+            x: clamp_i16(x),
+            y: clamp_i16(y),
+            width: layout.dimensions.width,
+            height: layout.dimensions.height,
+        };
+        let others: Vec<Rect> = self
+            .layouts
+            .iter()
+            .filter(|(other, _)| **other != id && self.is_visible(**other))
+            .map(|(_, other)| Rect {
+                x: other.position.x,
+                y: other.position.y,
+                width: other.dimensions.width,
+                height: other.dimensions.height,
+            })
+            .collect();
+        let position = find_snap_position(
+            dragged,
+            &others,
+            self.config.profile.thumbnail_snap_threshold,
+        )
+        .unwrap_or(Position::new(dragged.x, dragged.y));
+
+        let layout = self.layouts.get_mut(&id)?;
+        layout.position = position;
+        let update =
+            ThumbnailSpatialUpdate::new(layout.identity.clone()?, position, layout.dimensions);
+        self.save_layout(&update);
+        Some(update)
+    }
+
+    /// Positions the Manager saved or changed. Returns whether any preview moved.
+    pub fn apply_moves(&mut self, updates: &[ThumbnailSpatialUpdate]) -> bool {
+        let mut changed = false;
+        for update in updates {
+            self.save_layout(update);
+            for layout in self.layouts.values_mut() {
+                if layout.identity.as_ref() == Some(&update.source)
+                    && (layout.position != update.position
+                        || layout.dimensions != update.dimensions)
+                {
+                    layout.position = update.position;
+                    layout.dimensions = update.dimensions;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Whether the preview of `id` is shown: enabled for its source and not hidden by the
+    /// shared hiding policy.
+    fn is_visible(&self, id: KwinId) -> bool {
+        let (Some(layout), Some(source)) = (self.layouts.get(&id), self.sources.get(id)) else {
+            return false;
+        };
+        layout.enabled
+            && !policy_blocks(
+                &self.display,
+                self.config.runtime_hidden,
+                self.focus_hidden,
+                self.sources.eve_client_count(),
+                source.kind(),
+                self.active_source == Some(id),
+            )
     }
 
     /// Admit the window if it is a source, apply title changes, and keep its layout current.
@@ -172,12 +328,60 @@ impl Model {
         {
             let window = &self.windows[&id];
             let layout = self.resolve_layout(
-                identity,
+                identity.clone(),
                 Position::new(clamp_i16(window.x), clamp_i16(window.y)),
             );
             debug!(window = %id, layout = ?layout, "Resolved KWin preview layout");
+            if let Some(identity) = identity
+                && !self.has_saved_layout(&identity)
+            {
+                info!(source = ?identity, "First sight of this source; saving its layout");
+                let update =
+                    ThumbnailSpatialUpdate::new(identity, layout.position, layout.dimensions);
+                self.save_layout(&update);
+                self.pending_updates.push(update);
+            }
             self.layouts.insert(id, layout);
         }
+    }
+
+    /// Updates for the Manager produced since the last call.
+    pub fn take_updates(&mut self) -> Vec<ThumbnailSpatialUpdate> {
+        std::mem::take(&mut self.pending_updates)
+    }
+
+    fn has_saved_layout(&self, identity: &SourceIdentity) -> bool {
+        let (runtime, profile) = match identity.kind {
+            SourceKind::Eve => (
+                &self.config.character_thumbnails,
+                &self.config.profile.character_thumbnails,
+            ),
+            SourceKind::Custom => (
+                &self.config.custom_source_thumbnails,
+                &self.config.profile.custom_source_thumbnails,
+            ),
+        };
+        runtime.contains_key(&identity.name) || profile.contains_key(&identity.name)
+    }
+
+    /// Keep a position and size in the runtime config, as the X11 path does, keeping the
+    /// source's other saved settings.
+    fn save_layout(&mut self, update: &ThumbnailSpatialUpdate) {
+        let target = if update.source.kind.is_custom() {
+            &mut self.config.custom_source_thumbnails
+        } else {
+            &mut self.config.character_thumbnails
+        };
+        upsert_spatial_settings(
+            target,
+            &update.source.name,
+            CharacterSettings::new(
+                update.position.x,
+                update.position.y,
+                update.dimensions.width,
+                update.dimensions.height,
+            ),
+        );
     }
 
     /// The same classification as the X11 path: EVE titles first, then custom rules.
@@ -363,7 +567,7 @@ impl Model {
                 argb_hex(HexColor::parse(color).map_or(0xFF00_0000, HexColor::argb32)),
             ),
         };
-        let visible = layout.enabled && !self.config.runtime_hidden;
+        let visible = self.is_visible(id);
 
         PreviewScene {
             id: id.to_string(),
@@ -592,7 +796,7 @@ mod tests {
         model.upsert(window(A, "EVE - Alice"));
         assert_eq!(only_preview(&model).border_width, 0);
 
-        model.set_active(Some(A));
+        model.set_active(Some(A), Instant::now());
         let preview = only_preview(&model);
         assert_eq!(preview.border_width, 3);
         assert_eq!(preview.border_color, "#ff00ff00");
@@ -639,5 +843,226 @@ mod tests {
         let mut model = Model::new(config, 30, HashSet::new());
         model.upsert(window(A, "EVE - Alice"));
         assert!(!only_preview(&model).visible);
+    }
+
+    #[test]
+    fn focus_loss_hides_after_the_delay_and_focus_shows_at_once() {
+        let mut profile = profile();
+        profile.thumbnail_hide_not_focused = true;
+        let mut model = model(profile);
+        model.replace_windows(
+            vec![window(A, "EVE - Alice"), window(B, "Firefox")],
+            Some(B),
+        );
+        assert!(
+            !only_preview(&model).visible,
+            "startup applies focus loss at once"
+        );
+        assert_eq!(model.next_deadline(), None);
+
+        let now = Instant::now();
+        model.set_active(Some(A), now);
+        assert!(only_preview(&model).visible);
+        assert_eq!(model.next_deadline(), None);
+
+        model.set_active(Some(B), now);
+        assert_eq!(model.next_deadline(), Some(now + HIDE_DELAY));
+        assert!(
+            only_preview(&model).visible,
+            "focus may be passing between clients"
+        );
+        assert!(!model.expire_focus_loss(now));
+
+        // Leaving focus again does not push the deadline back.
+        model.set_active(None, now + Duration::from_millis(50));
+        assert_eq!(model.next_deadline(), Some(now + HIDE_DELAY));
+        assert!(model.expire_focus_loss(now + HIDE_DELAY));
+        assert!(!only_preview(&model).visible);
+        assert_eq!(model.next_deadline(), None);
+    }
+
+    #[test]
+    fn focus_loss_is_ignored_unless_configured() {
+        let mut model = model(profile());
+        model.replace_windows(vec![window(A, "EVE - Alice")], None);
+        model.set_active(None, Instant::now());
+        assert_eq!(model.next_deadline(), None);
+        assert!(only_preview(&model).visible);
+    }
+
+    #[test]
+    fn hide_active_keeps_blocking_the_last_client_while_focus_loss_is_pending() {
+        let mut profile = profile();
+        profile.thumbnail_hide_not_focused = true;
+        profile.thumbnail_hide_active = true;
+        let mut model = model(profile);
+        model.replace_windows(
+            vec![window(A, "EVE - Alice"), window(B, "EVE - Bob")],
+            Some(A),
+        );
+        let visible = |model: &Model| -> Vec<bool> {
+            model.scene(1).previews.iter().map(|p| p.visible).collect()
+        };
+        assert_eq!(visible(&model), [false, true]);
+
+        let now = Instant::now();
+        model.set_active(None, now);
+        assert_eq!(
+            visible(&model),
+            [false, true],
+            "no flash of Alice's preview"
+        );
+        model.expire_focus_loss(now + HIDE_DELAY);
+        assert_eq!(visible(&model), [false, false]);
+
+        model.set_active(Some(B), now + HIDE_DELAY);
+        assert_eq!(visible(&model), [true, false]);
+    }
+
+    #[test]
+    fn single_client_and_active_rules_share_the_x11_policy() {
+        let mut profile = profile();
+        profile.thumbnail_hide_when_single_client = true;
+        profile.thumbnail_hide_active = true;
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        assert!(
+            !only_preview(&model).visible,
+            "a lone client has no preview"
+        );
+
+        model.upsert(window(B, "EVE - Bob"));
+        model.set_active(Some(A), Instant::now());
+        let scene = model.scene(1);
+        assert!(
+            !scene.previews[0].visible,
+            "the active client has no preview"
+        );
+        assert!(scene.previews[1].visible);
+    }
+
+    #[test]
+    fn left_click_activates_and_minimizes_the_other_clients_when_configured() {
+        let mut profile = profile();
+        profile.client_minimize_on_switch = true;
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        model.upsert(window(B, "EVE - Bob"));
+        model.upsert(window("{00000000-0000-0000-0000-00000000000c}", "Firefox"));
+
+        assert_eq!(
+            model.click(A, MouseButton::Left),
+            Some(Command::Activate {
+                id: A.into(),
+                minimize: vec![B.into()],
+            })
+        );
+        assert_eq!(model.click(A, MouseButton::Right), None);
+        assert_eq!(
+            model.click("{00000000-0000-0000-0000-00000000000c}", MouseButton::Left),
+            None,
+            "only sources have previews"
+        );
+
+        let mut plain = self::model(self::profile());
+        plain.upsert(window(A, "EVE - Alice"));
+        plain.upsert(window(B, "EVE - Bob"));
+        assert_eq!(
+            plain.click(B, MouseButton::Left),
+            Some(Command::Activate {
+                id: B.into(),
+                minimize: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn minimize_on_switch_spares_exempt_clients() {
+        let mut profile = profile();
+        profile.client_minimize_on_switch = true;
+        let mut bob = CharacterSettings::new(0, 0, 320, 180);
+        bob.exempt_from_minimize = true;
+        profile.character_thumbnails.insert("Bob".into(), bob);
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        model.upsert(window(B, "EVE - Bob"));
+        assert_eq!(
+            model.click(A, MouseButton::Left),
+            Some(Command::Activate {
+                id: A.into(),
+                minimize: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn drag_end_snaps_saves_and_reports_the_position() {
+        let mut profile = profile();
+        profile.thumbnail_snap_threshold = 15;
+        profile
+            .character_thumbnails
+            .insert("Alice".into(), CharacterSettings::new(0, 0, 100, 50));
+        profile
+            .character_thumbnails
+            .insert("Bob".into(), CharacterSettings::new(300, 300, 100, 50));
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        model.upsert(window(B, "EVE - Bob"));
+        assert!(model.take_updates().is_empty(), "both sources were known");
+
+        // Dropped 8 px right of Alice's right edge: snaps flush against it.
+        let update = model.drag_end(B, 108.0, 3.0).expect("Bob is identified");
+        assert_eq!(update.source.name, "Bob");
+        assert_eq!(update.position, Position::new(100, 0));
+        assert_eq!(update.dimensions, Dimensions::new(100, 50));
+        let bob = &model.scene(1).previews[1];
+        assert_eq!((bob.x, bob.y), (100, 0));
+        let saved = &model.config.character_thumbnails["Bob"];
+        assert_eq!((saved.x, saved.y), (100, 0));
+
+        // Far from everything: kept where dropped.
+        let update = model.drag_end(B, 600.0, 400.0).unwrap();
+        assert_eq!(update.position, Position::new(600, 400));
+    }
+
+    #[test]
+    fn unidentified_previews_move_without_saving() {
+        let mut model = model(profile());
+        model.upsert(window(A, "EVE"));
+        assert_eq!(model.drag_end(A, 10.0, 20.0), None);
+        let preview = only_preview(&model);
+        assert_eq!((preview.x, preview.y), (10, 20));
+    }
+
+    #[test]
+    fn manager_moves_reposition_matching_previews() {
+        let mut model = model(profile());
+        model.upsert(window(A, "EVE - Alice"));
+        let update = ThumbnailSpatialUpdate::new(
+            SourceIdentity::eve("Alice"),
+            Position::new(7, 9),
+            Dimensions::new(200, 100),
+        );
+        assert!(model.apply_moves(std::slice::from_ref(&update)));
+        let preview = only_preview(&model);
+        assert_eq!(
+            (preview.x, preview.y, preview.width, preview.height),
+            (7, 9, 200, 100)
+        );
+        assert!(!model.apply_moves(&[update]), "an ack of the same position");
+    }
+
+    #[test]
+    fn first_sight_of_a_source_is_reported_once() {
+        let mut model = model(profile());
+        model.upsert(window(A, "EVE - Alice"));
+        let updates = model.take_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].source.name, "Alice");
+        assert!(model.config.character_thumbnails.contains_key("Alice"));
+
+        model.upsert(window(A, "EVE"));
+        model.upsert(window(A, "EVE - Alice"));
+        assert!(model.take_updates().is_empty());
     }
 }
