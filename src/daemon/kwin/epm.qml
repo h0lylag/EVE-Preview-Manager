@@ -25,6 +25,19 @@ Item {
     // Preview update cap from the scene; 0 means every source frame.
     property int fps: 0
 
+    // The highest output scale, which KWin also uses for Xwayland.
+    readonly property real outputScale: {
+        const screens = KWinComponents.Workspace.screens;
+        let scale = 0;
+        for (let i = 0; i < screens.length; i++)
+            scale = Math.max(scale, screens[i].devicePixelRatio);
+        return scale || 1;
+    }
+    onOutputScaleChanged: {
+        if (seq >= 0) // Before the first scene, Hello reports it.
+            sendEvent({ type: "scaleChanged", scale: outputScale });
+    }
+
     // KWin windows by id, for damage tracking and commands. Not reactive by itself, so
     // windowsRevision changes whenever the map does.
     property var windowsById: ({})
@@ -94,7 +107,8 @@ Item {
         helloCall.arguments = [JSON.stringify({
             protocol: root.protocol,
             windows: windows,
-            active: active ? String(active.internalId) : null
+            active: active ? String(active.internalId) : null,
+            scale: outputScale
         })];
         helloCall.call();
     }
@@ -113,6 +127,7 @@ Item {
             py: p.y,
             pw: p.width,
             ph: p.height,
+            contentScale: p.contentScale,
             shown: p.visible,
             alpha: p.opacity,
             live: p.live,
@@ -364,8 +379,12 @@ Item {
                 }
             }
 
+            // Laid out in Xwayland pixels, like the profile's border and label sizes.
             Item {
-                anchors.fill: parent
+                width: win.width / model.contentScale
+                height: win.height / model.contentScale
+                scale: model.contentScale
+                transformOrigin: Item.TopLeft
                 opacity: model.alpha
 
                 Rectangle {
