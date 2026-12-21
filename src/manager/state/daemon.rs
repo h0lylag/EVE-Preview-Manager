@@ -197,6 +197,19 @@ impl SharedState {
 
         let mut changed = false;
         for update in updates {
+            let known = if update.source.kind.is_custom() {
+                profile
+                    .custom_source_thumbnails
+                    .contains_key(&update.source.name)
+            } else {
+                profile
+                    .character_thumbnails
+                    .contains_key(&update.source.name)
+            };
+            if !known {
+                self.discovered_sources
+                    .insert((profile.profile_name.clone(), update.source.clone()));
+            }
             changed |= profile.update_thumbnail_spatial(
                 &update.source,
                 update.position,

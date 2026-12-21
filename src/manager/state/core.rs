@@ -51,6 +51,9 @@ pub struct SharedState {
     pub last_save_attempt: Instant,
     pub(super) pending_position_save: bool,
     pub(super) spatial_dirty_profiles: HashSet<String>,
+    /// Sources first seen through `PositionsChanged` and not yet saved, by profile name.
+    /// An idle exit adds only these, so it never restores entries deleted from the file.
+    pub(super) discovered_sources: HashSet<(String, SourceIdentity)>,
 
     // IPC
     pub ipc_config_tx: Option<IpcSender<ConfigMessage>>,
@@ -121,6 +124,7 @@ impl SharedState {
             last_save_attempt: Instant::now(),
             pending_position_save: false,
             spatial_dirty_profiles: HashSet::new(),
+            discovered_sources: HashSet::new(),
 
             ipc_config_tx: None,
             ipc_status_rx: None,
@@ -201,6 +205,79 @@ impl SharedState {
             color: COLOR_SUCCESS,
         });
         info!("Configuration saved to disk");
+        Ok(())
+    }
+
+    /// Save on a clean exit. Pending setting edits keep the whole implicit save. Otherwise
+    /// only automatic positions, sources discovered since the last save and the window size
+    /// are patched into the file as it is now, so an idle Manager never writes back settings
+    /// it loaded earlier. Sources already saved keep their saved geometry.
+    pub fn save_on_exit(&mut self) -> Result<()> {
+        if self.settings_changed {
+            return self.save_config(SaveMode::Implicit);
+        }
+        if self.has_automatic_position_changes() {
+            self.persist_config(SaveMode::AutoPositions)?;
+        }
+        if let Some(error) = &self.config_load_error {
+            anyhow::bail!("{error}");
+        }
+        let mut disk_config = self.read_config_for_reload()?;
+        let size = (
+            self.config.global.window_width,
+            self.config.global.window_height,
+        );
+        let global = &mut disk_config.global;
+        let mut changed = (global.window_width, global.window_height) != size;
+        (global.window_width, global.window_height) = size;
+        for (profile_name, source) in &self.discovered_sources {
+            let custom = source.kind.is_custom();
+            let Some(settings) = self
+                .config
+                .profiles
+                .iter()
+                .find(|profile| profile.profile_name == *profile_name)
+                .and_then(|profile| {
+                    if custom {
+                        profile.custom_source_thumbnails.get(&source.name)
+                    } else {
+                        profile.character_thumbnails.get(&source.name)
+                    }
+                })
+            else {
+                continue;
+            };
+            let Some(disk_profile) = disk_config
+                .profiles
+                .iter_mut()
+                .find(|saved| saved.profile_name == *profile_name)
+            else {
+                continue;
+            };
+            let saved = if custom {
+                &disk_profile.custom_source_thumbnails
+            } else {
+                &disk_profile.character_thumbnails
+            };
+            // An unsaved custom rule's geometry waits for the save that adds the rule.
+            let unsaved_rule = custom
+                && !disk_profile
+                    .custom_windows
+                    .iter()
+                    .any(|rule| rule.alias == source.name);
+            if saved.contains_key(&source.name) || unsaved_rule {
+                continue;
+            }
+            changed |= disk_profile.update_thumbnail_spatial(
+                source,
+                Position::new(settings.x, settings.y),
+                settings.dimensions,
+            );
+        }
+        if changed {
+            disk_config.save_to(&self.config_path)?;
+        }
+        self.discovered_sources.clear();
         Ok(())
     }
 
@@ -286,6 +363,8 @@ impl SharedState {
             if !saved_profiles.is_empty() && (geometry_changed || mode == SaveMode::Positions) {
                 config_to_save.save_to(&self.config_path)?;
             }
+            self.discovered_sources
+                .retain(|(profile, _)| !saved_profiles.contains(profile));
             for name in saved_profiles {
                 self.spatial_dirty_profiles.remove(&name);
             }
@@ -328,6 +407,7 @@ impl SharedState {
         self.settings_changed = false;
         self.pending_position_save = false;
         self.spatial_dirty_profiles.clear();
+        self.discovered_sources.clear();
         debug!("Configuration persisted without daemon synchronization");
         Ok(())
     }
@@ -428,6 +508,7 @@ impl SharedState {
         self.settings_changed = false;
         self.pending_position_save = false;
         self.spatial_dirty_profiles.clear();
+        self.discovered_sources.clear();
         self.config_status_message = Some(StatusMessage {
             text: "Changes discarded".to_string(),
             color: COLOR_ERROR,
