@@ -1,10 +1,12 @@
 //! Run display tests serially on isolated Xvfb with EPM_X11_TESTS=1 and an outer timeout.
 use super::*;
+use crate::common::ipc::BootstrapMessage;
 use crate::common::types::{Dimensions, PreviewMode};
 use crate::config::profile::{CycleSlot, LoggedOutUnidentifiedCycleMode, Profile};
 use crate::daemon::font::FontRenderer;
 use crate::daemon::source_registry::TrackedSource;
 use crate::x11::CachedFormats;
+use ipc_channel::ipc;
 use x11rb::wrapper::ConnectionExt as _;
 
 fn cycle_command(group: &str, direction: CycleDirection) -> HotkeyCommand {

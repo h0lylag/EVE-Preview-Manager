@@ -10,7 +10,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::damage::ConnectionExt as DamageExt;
 use x11rb::protocol::xproto::*;
 
-use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage, SessionMemory};
+use crate::common::ipc::{ConfigMessage, DaemonMessage, SessionMemory};
 use crate::common::types::SourceIdentity;
 use crate::config::{DaemonConfig, HotkeyBackendType, HotkeyBinding};
 use crate::input::listener::{
@@ -19,13 +19,15 @@ use crate::input::listener::{
 };
 use crate::input::{evdev_backend, x11_backend};
 use crate::x11::{AppContext, CachedAtoms};
-use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
+use ipc_channel::ipc::{IpcReceiver, IpcSender};
 
 use super::activation::{self, ActivationOrigin};
 use super::cycle_state::{CycleActivation, CycleState};
 use super::dispatcher::{EventContext, handle_event};
 use super::font;
 use super::group_drag::GroupDragState;
+use super::kwin::RequestedBackend;
+use super::manager_link::{self, DaemonControlMessage, ManagerLink};
 use super::session_state::SessionState;
 use super::source_registry::SourceRegistry;
 use super::thumbnail::Thumbnail;
@@ -58,11 +60,6 @@ fn focused_source(
     super::focus::resolve_window(ctx, thumbnails, Some(sources), active_window)
         .ok()
         .and_then(FocusOwner::source)
-}
-
-enum DaemonControlMessage {
-    Config(ConfigMessage),
-    ManagerDisconnected,
 }
 
 fn initialize_thumbnail_borders(ctx: &mut EventContext<'_, '_>) {
@@ -112,13 +109,15 @@ fn select_root_events(conn: &RustConnection, root: Window) -> Result<()> {
     }
 }
 
-fn initialize_x11() -> Result<(
+type X11Init = (
     RustConnection,
     usize,
     CachedAtoms,
     crate::x11::CachedFormats,
     crate::x11::CompositorState,
-)> {
+);
+
+fn initialize_x11() -> Result<X11Init> {
     // Initial screen metrics are required for auto-scaling thumbnails.
     let (conn, screen_num) = x11rb::connect(None)
         .context("Failed to connect to X11 server. Is DISPLAY set correctly?")?;
@@ -281,25 +280,6 @@ fn sync_allowed_windows(ctx: &EventContext<'_, '_>, allowed_windows: &AllowedWin
     }
 }
 
-/// Pass the Manager's commands on to the event loop, because an IPC receiver can only block.
-fn forward_commands(config_rx: IpcReceiver<ConfigMessage>) -> mpsc::Receiver<DaemonControlMessage> {
-    let (sender, receiver) = mpsc::channel(1);
-    std::thread::spawn(move || {
-        while let Ok(message) = config_rx.recv() {
-            let is_shutdown = matches!(message, ConfigMessage::Shutdown);
-            let delivered = sender.blocking_send(DaemonControlMessage::Config(message));
-            if delivered.is_err() || is_shutdown {
-                return;
-            }
-        }
-        warn!(
-            "IPC Config channel closed - Manager process likely terminated. Shutting down daemon."
-        );
-        let _ = sender.blocking_send(DaemonControlMessage::ManagerDisconnected);
-    });
-    receiver
-}
-
 async fn run_event_loop(
     ctx: &mut EventContext<'_, '_>,
     mut hotkeys: mpsc::Receiver<TimestampedCommand>,
@@ -309,7 +289,7 @@ async fn run_event_loop(
 ) -> Result<()> {
     debug!("Daemon running (async)");
     let conn = ctx.app_ctx.conn;
-    let mut commands = forward_commands(config_rx);
+    let mut commands = manager_link::forward_commands(config_rx);
 
     // Wrap X11 connection in AsyncFd for async polling
     // This allows us to wake up exactly when X11 has data, without busy polling
@@ -320,8 +300,8 @@ async fn run_event_loop(
         .map_err(std::io::Error::from)
         .context("Failed to create AsyncFd for X11 connection")?;
 
-    // Heartbeat timer (3s interval) - skip missed ticks to prevent backlog
-    let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(3));
+    // Heartbeat timer - skip missed ticks to prevent backlog
+    let mut heartbeat_interval = tokio::time::interval(manager_link::HEARTBEAT_INTERVAL);
     heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // One timer services activation probes, timeout, and visibility hysteresis.
@@ -458,35 +438,16 @@ async fn run_event_loop(
 }
 
 pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
-    // 1. Initialize X11 connection and resources
-    let (conn, screen_num, atoms, formats, compositor) =
-        initialize_x11().context("Failed to initialize X11")?;
-    let app_ctx = AppContext {
-        conn: &conn,
-        screen: &conn.setup().roots[screen_num],
-        atoms: &atoms,
-        formats: &formats,
-        compositor: &compositor,
+    // The KWin backend needs no X11 connection, so there the Manager link comes first.
+    let x11 = match super::kwin::requested_backend() {
+        RequestedBackend::X11 => Some(initialize_x11().context("Failed to initialize X11")?),
+        RequestedBackend::KWin => None,
     };
-
-    // 2. Setup IPC and get initial config
-    debug!("Connecting to IPC server: {}", ipc_server_name);
-    let bootstrap_sender: IpcSender<BootstrapMessage> =
-        IpcSender::connect(ipc_server_name).context("Failed to connect to IPC server")?;
-
-    let (config_tx, config_rx) =
-        ipc::channel::<ConfigMessage>().context("Failed to create config IPC channel")?;
-    let (status_tx, status_rx) =
-        ipc::channel::<DaemonMessage>().context("Failed to create status IPC channel")?;
-
-    // Send the channels to the Manager
-    bootstrap_sender
-        .send((config_tx, status_rx))
-        .context("Failed to send bootstrap message")?;
+    let (config_rx, status_tx) = manager_link::connect(ipc_server_name)?;
 
     // The Manager can only say that the daemon failed; this tells it why.
     let failure_tx = status_tx.clone();
-    let result = run_connected(&app_ctx, config_rx, status_tx).await;
+    let result = run_connected(x11, config_rx, status_tx).await;
     if let Err(error) = &result {
         let _ = failure_tx.send(DaemonMessage::Error(format!(
             "The daemon failed: {error:#}"
@@ -495,30 +456,52 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     result
 }
 
-/// Everything after the Manager has the daemon's channels.
+/// Everything after the Manager has the daemon's channels. Without an X11 connection this runs
+/// the KWin previews, or connects to X11 if they are unavailable.
 async fn run_connected(
-    app_ctx: &AppContext<'_>,
+    x11: Option<X11Init>,
     config_rx: IpcReceiver<ConfigMessage>,
     status_tx: IpcSender<DaemonMessage>,
 ) -> Result<()> {
-    debug!("Waiting for initial configuration...");
-    let (mut daemon_config, memory) = match config_rx.recv() {
-        Ok(ConfigMessage::InitialConfig(config, memory)) => (*config, memory),
-        // The Manager stops a child it could not configure, or goes away while it starts.
-        // Neither is a daemon failure; a message that cannot be decoded is.
-        Ok(ConfigMessage::Shutdown) => {
-            debug!("Manager stopped the daemon before sending its configuration");
-            return Ok(());
-        }
-        Err(ipc_channel::IpcError::Disconnected) => {
-            info!("Manager disconnected before sending the initial configuration");
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(error).context("Failed to receive initial configuration");
+    let Some(link) = manager_link::receive_config(config_rx, status_tx)? else {
+        return Ok(());
+    };
+    let x11 = match x11 {
+        Some(x11) => x11,
+        None => {
+            match super::kwin::start().await {
+                Ok(session) => return super::kwin::run(session, link).await,
+                Err(error) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "KWin previews unavailable; using X11"
+                    );
+                    let _ = link.status_tx.send(DaemonMessage::Status(format!(
+                        "KWin previews unavailable, using X11: {error:#}"
+                    )));
+                }
+            }
+            initialize_x11().context("Failed to initialize X11")?
         }
     };
-    debug!("Received initial configuration");
+    run_x11_daemon(x11, link).await
+}
+
+async fn run_x11_daemon(x11: X11Init, link: ManagerLink) -> Result<()> {
+    let (conn, screen_num, atoms, formats, compositor) = x11;
+    let app_ctx = &AppContext {
+        conn: &conn,
+        screen: &conn.setup().roots[screen_num],
+        atoms: &atoms,
+        formats: &formats,
+        compositor: &compositor,
+    };
+    let ManagerLink {
+        config_rx,
+        status_tx,
+        initial_config: mut daemon_config,
+        memory,
+    } = link;
 
     let mut cycle_state = CycleState::new(&daemon_config.profile)?;
     cycle_state.restore_skipped(memory.skipped);
