@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the script and the daemon stop understanding each other.
-pub(super) const PROTOCOL_VERSION: u32 = 4;
+pub(super) const PROTOCOL_VERSION: u32 = 5;
 
 /// First call from a freshly started script.
 #[derive(Debug, Deserialize)]
@@ -15,6 +15,8 @@ pub(super) struct Hello {
     pub windows: Vec<WindowInfo>,
     /// KWin's active window, if any.
     pub active: Option<String>,
+    /// The highest output scale.
+    pub scale: f64,
 }
 
 /// What kind of client KWin manages the window for.
@@ -80,6 +82,10 @@ pub(super) enum ScriptEvent {
     ActivateDone {
         id: String,
     },
+    /// The highest output scale changed.
+    ScaleChanged {
+        scale: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -120,7 +126,9 @@ impl Scene {
     }
 }
 
-/// One preview, flattened so the script can store it as a `ListModel` row.
+/// One preview, flattened so the script can store it as a `ListModel` row. Position and
+/// size are KWin's logical pixels; borders and labels are Xwayland pixels, which the
+/// script scales by `content_scale`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PreviewScene {
@@ -130,6 +138,8 @@ pub(super) struct PreviewScene {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    /// Logical pixels per Xwayland pixel, applied to everything inside the preview.
+    pub content_scale: f64,
     pub visible: bool,
     /// 0.0–1.0, applied to the whole preview.
     pub opacity: f64,
@@ -165,10 +175,11 @@ mod tests {
     #[test]
     fn hello_parses_window_list() {
         let hello: Hello = serde_json::from_str(&format!(
-            r#"{{"protocol":4,"windows":[{WINDOW}],"active":"{{a}}"}}"#
+            r#"{{"protocol":5,"windows":[{WINDOW}],"active":"{{a}}","scale":1.5}}"#
         ))
         .unwrap();
-        assert_eq!(hello.protocol, 4);
+        assert_eq!(hello.protocol, 5);
+        assert_eq!(hello.scale, 1.5);
         assert_eq!(hello.windows.len(), 1);
         assert_eq!(hello.windows[0].caption, "EVE - Pilot");
         assert_eq!(hello.windows[0].kind, WindowKind::X11);

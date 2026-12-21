@@ -87,6 +87,10 @@ pub(super) struct Model {
     config: DaemonConfig,
     display: DisplayConfig,
     fps: u32,
+    /// Xwayland pixels per logical KWin pixel. Everything the model keeps is in Xwayland
+    /// pixels, so saved layouts mean the same on both backends; only values going to or
+    /// coming from the script are logical.
+    scale: f64,
     /// The daemon, the Manager and KWin itself: never sources.
     ignored_pids: HashSet<i64>,
     windows: HashMap<KwinId, WindowInfo>,
@@ -117,6 +121,7 @@ impl Model {
             config,
             display,
             fps,
+            scale: 1.0,
             ignored_pids,
             windows: HashMap::new(),
             sources: SourceRegistry::default(),
@@ -133,6 +138,18 @@ impl Model {
 
     pub fn set_ignored_pids(&mut self, pids: HashSet<i64>) {
         self.ignored_pids = pids;
+    }
+
+    pub fn set_scale(&mut self, scale: f64) {
+        if self.scale != scale {
+            info!(scale, "Xwayland scale");
+            self.scale = scale;
+        }
+    }
+
+    /// A logical KWin coordinate in Xwayland pixels.
+    fn to_native(&self, logical: f64) -> i16 {
+        clamp_i16(logical * self.scale)
     }
 
     /// Start over from a full window list (a script start or restart).
@@ -350,8 +367,8 @@ impl Model {
         let id = KwinId::parse(id)?;
         let layout = self.layouts.get(&id)?;
         let dragged = Rect {
-            x: clamp_i16(x),
-            y: clamp_i16(y),
+            x: self.to_native(x),
+            y: self.to_native(y),
             width: layout.dimensions.width,
             height: layout.dimensions.height,
         };
@@ -450,7 +467,7 @@ impl Model {
             let window = &self.windows[&id];
             let layout = self.resolve_layout(
                 identity.clone(),
-                Position::new(clamp_i16(window.x), clamp_i16(window.y)),
+                Position::new(self.to_native(window.x), self.to_native(window.y)),
             );
             debug!(window = %id, layout = ?layout, "Resolved KWin preview layout");
             if let Some(identity) = identity
@@ -689,13 +706,16 @@ impl Model {
             ),
         };
         let visible = self.is_visible(id);
+        let (x, width) = logical_span(layout.position.x, layout.dimensions.width, self.scale);
+        let (y, height) = logical_span(layout.position.y, layout.dimensions.height, self.scale);
 
         PreviewScene {
             id: id.to_string(),
-            x: i32::from(layout.position.x),
-            y: i32::from(layout.position.y),
-            width: u32::from(layout.dimensions.width),
-            height: u32::from(layout.dimensions.height),
+            x,
+            y,
+            width,
+            height,
+            content_scale: 1.0 / self.scale,
             visible,
             opacity: f64::from(profile.thumbnail_opacity.min(100)) / 100.0,
             live,
@@ -737,9 +757,18 @@ impl Model {
     }
 }
 
+/// An Xwayland-pixel span as a logical position and length. KWin places script windows on
+/// whole logical pixels, so both edges are rounded: previews that touch still touch.
+fn logical_span(start: i16, length: u16, scale: f64) -> (i32, u32) {
+    // Both casts are in range: i16 and u16 inputs with a scale of at least 1.
+    let edge = |native: f64| (native / scale).round() as i32;
+    let first = edge(f64::from(start));
+    let last = edge(f64::from(start) + f64::from(length));
+    (first, first.abs_diff(last).max(1))
+}
+
 fn clamp_i16(value: f64) -> i16 {
-    // Saturating float-to-int conversion is the intent: KWin coordinates are logical
-    // pixels and EPM stores positions as i16.
+    // Saturating float-to-int conversion is the intent: EPM stores positions as i16.
     value
         .round()
         .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
@@ -1339,5 +1368,38 @@ mod tests {
         assert!(!model.source_focused());
         model.set_active(None, Instant::now());
         assert!(!model.source_focused());
+    }
+
+    #[test]
+    fn saved_layouts_are_xwayland_pixels_on_a_scaled_session() {
+        let mut profile = profile();
+        profile.thumbnail_snap_threshold = 0;
+        profile
+            .character_thumbnails
+            .insert("Alice".into(), CharacterSettings::new(30, 60, 250, 140));
+        profile
+            .character_thumbnails
+            .insert("Bob".into(), CharacterSettings::new(280, 60, 250, 140));
+        let mut model = model(profile);
+        model.set_scale(1.5);
+        model.upsert(window(A, "EVE - Alice"));
+        model.upsert(window(B, "EVE - Bob"));
+        let scene = model.scene(1);
+        let (alice, bob) = (&scene.previews[0], &scene.previews[1]);
+        assert_eq!((alice.x, alice.y), (20, 40));
+        assert_eq!((alice.width, alice.height), (167, 93));
+        assert_eq!(
+            alice.x + i32::try_from(alice.width).unwrap(),
+            bob.x,
+            "previews that touch in Xwayland pixels still touch"
+        );
+        assert_eq!(alice.content_scale, 1.0 / 1.5);
+
+        // A drop is reported in logical pixels and saved in Xwayland pixels.
+        let update = model.drag_end(A, 200.0, 100.0).unwrap();
+        assert_eq!(update.position, Position::new(300, 150));
+        assert_eq!(update.dimensions, Dimensions::new(250, 140));
+        let alice = &model.scene(2).previews[0];
+        assert_eq!((alice.x, alice.y), (200, 100));
     }
 }

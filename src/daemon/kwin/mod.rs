@@ -8,6 +8,7 @@ mod bridge;
 mod model;
 mod protocol;
 mod script;
+mod xwayland;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -198,6 +199,7 @@ impl KwinSession {
                             windows = hello.windows.len(),
                             "KWin script started"
                         );
+                        self.model.set_scale(xwayland::scale(hello.scale));
                         self.model.replace_windows(hello.windows, hello.active.as_deref());
                         self.publish_scene().await;
                         return Ok(());
@@ -358,6 +360,7 @@ impl KwinSession {
         match event {
             BridgeEvent::Hello(hello) => {
                 info!(windows = hello.windows.len(), "KWin script (re)started");
+                self.model.set_scale(xwayland::scale(hello.scale));
                 self.model
                     .replace_windows(hello.windows, hello.active.as_deref());
                 // A restarted script has no scene yet, even if nothing changed here.
@@ -382,6 +385,9 @@ impl KwinSession {
             BridgeEvent::Event(ScriptEvent::ActivateDone { id }) => {
                 self.model.activation_done(&id);
                 return; // Only the cycle position changed.
+            }
+            BridgeEvent::Event(ScriptEvent::ScaleChanged { scale }) => {
+                self.model.set_scale(xwayland::scale(scale));
             }
             BridgeEvent::Event(ScriptEvent::DragEnd { id, x, y }) => {
                 if let Some(update) = self.model.drag_end(&id, x, y) {
