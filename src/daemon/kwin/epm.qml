@@ -1,9 +1,10 @@
 // EVE Preview Manager: KWin preview script.
 //
 // EPM generates this file, loads it into KWin over D-Bus at run time, and unloads it on
-// exit. EPM makes every decision; this script only reports windows, applies the scenes EPM
+// exit. EPM makes every decision; this script only reports windows, draws the scenes EPM
 // sends, and reports back. The @NAME@ placeholders are filled in by EPM.
 import QtQuick
+import QtQuick.Window
 import org.kde.kwin as KWinComponents
 import org.kde.plasma.workspace.dbus as DBus
 
@@ -14,28 +15,87 @@ Item {
     readonly property string epmPath: @EPM_PATH@
     readonly property string epmInterface: @EPM_INTERFACE@
     readonly property string scriptName: @SCRIPT_NAME@
+    readonly property string previewTitle: @PREVIEW_TITLE@
     readonly property int protocol: @PROTOCOL@
+    readonly property string nullId: "{00000000-0000-0000-0000-000000000000}"
 
     // Sequence number of the last applied scene; -1 before the first one.
     property real seq: -1
     property bool stopping: false
+    // Preview update cap from the scene; 0 means every source frame.
+    property int fps: 0
+
+    // KWin windows by id, for damage tracking and commands. Not reactive by itself, so
+    // windowsRevision changes whenever the map does.
+    property var windowsById: ({})
+    property int windowsRevision: 0
 
     function log(message) {
         console.info("eve-preview-manager:", message);
     }
 
+    // KWin exposes no X11 flag to scripts; the object's class name tells them apart.
+    function windowKind(w) {
+        const name = String(w);
+        if (name.indexOf("X11Window") >= 0)
+            return "x11";
+        if (name.indexOf("XdgToplevelWindow") >= 0 || name.indexOf("WaylandWindow") >= 0)
+            return "wayland";
+        return "other";
+    }
+
+    function isCandidate(w) {
+        return w.normalWindow && w.captionNormal !== root.previewTitle;
+    }
+
     function windowInfo(w) {
-        return { id: String(w.internalId), caption: w.caption };
+        return {
+            id: String(w.internalId),
+            // The title as the client set it, without KWin's suffixes.
+            caption: w.captionNormal,
+            class: w.resourceClass,
+            pid: w.pid,
+            minimized: w.minimized,
+            x: w.x,
+            y: w.y,
+            kind: windowKind(w)
+        };
+    }
+
+    function track(w) {
+        const id = String(w.internalId);
+        windowsById[id] = w;
+        windowsRevision++;
+        w.captionNormalChanged.connect(function () {
+            root.sendEvent({ type: "windowChanged", window: root.windowInfo(w) });
+        });
+        w.minimizedChanged.connect(function () {
+            root.sendEvent({ type: "windowChanged", window: root.windowInfo(w) });
+        });
+    }
+
+    function untrack(w) {
+        delete windowsById[String(w.internalId)];
+        windowsRevision++;
     }
 
     function hello() {
         const windows = [];
         const list = KWinComponents.Workspace.windows;
         for (let i = 0; i < list.length; i++) {
-            if (list[i].normalWindow)
-                windows.push(windowInfo(list[i]));
+            const w = list[i];
+            if (!isCandidate(w))
+                continue;
+            if (!(String(w.internalId) in windowsById))
+                track(w);
+            windows.push(windowInfo(w));
         }
-        helloCall.arguments = [JSON.stringify({ protocol: root.protocol, windows: windows })];
+        const active = KWinComponents.Workspace.activeWindow;
+        helloCall.arguments = [JSON.stringify({
+            protocol: root.protocol,
+            windows: windows,
+            active: active ? String(active.internalId) : null
+        })];
         helloCall.call();
     }
 
@@ -44,6 +104,52 @@ Item {
             return;
         eventCall.arguments = [JSON.stringify(event)];
         eventCall.call();
+    }
+
+    function previewRow(p) {
+        return {
+            wid: p.id,
+            px: p.x,
+            py: p.y,
+            pw: p.width,
+            ph: p.height,
+            shown: p.visible,
+            alpha: p.opacity,
+            live: p.live,
+            fill: p.fill || "#ff000000",
+            borderWidth: p.borderWidth,
+            borderColor: p.borderColor,
+            label: p.label,
+            labelColor: p.labelColor,
+            labelFont: p.labelFont,
+            labelSize: Math.max(1, p.labelSize),
+            labelX: p.labelX,
+            labelY: p.labelY,
+            minimized: p.minimized,
+            minimizedOverlay: p.minimizedOverlay,
+            keepAlive: p.keepAlive
+        };
+    }
+
+    // Update rows in place, so existing preview windows (and their thumbnails) persist.
+    function syncPreviews(previews) {
+        const wanted = {};
+        for (let i = 0; i < previews.length; i++)
+            wanted[previews[i].id] = previews[i];
+        for (let i = previewModel.count - 1; i >= 0; i--) {
+            if (!(previewModel.get(i).wid in wanted))
+                previewModel.remove(i);
+        }
+        const rows = {};
+        for (let i = 0; i < previewModel.count; i++)
+            rows[previewModel.get(i).wid] = i;
+        for (let i = 0; i < previews.length; i++) {
+            const row = previewRow(previews[i]);
+            if (row.wid in rows)
+                previewModel.set(rows[row.wid], row);
+            else
+                previewModel.append(row);
+        }
     }
 
     function applyScene(json) {
@@ -60,6 +166,8 @@ Item {
             return; // An older scene arriving late.
         const gap = seq >= 0 && scene.seq > seq + 1;
         seq = scene.seq;
+        fps = scene.fps;
+        syncPreviews(scene.previews);
         sendEvent({ type: "sceneApplied", seq: scene.seq });
         if (gap) {
             log("missed a scene; asking EPM for the current one");
@@ -72,8 +180,150 @@ Item {
             return;
         stopping = true;
         log("stopping: " + reason);
+        previewModel.clear();
         unloadCall.arguments = [root.scriptName];
         unloadCall.call();
+    }
+
+    ListModel {
+        id: previewModel
+    }
+
+    // One frameless, unmanaged KWin-internal window per preview. Opacity is applied to
+    // the content, not the window, so KWin sees an opaque-opacity ARGB window.
+    Instantiator {
+        model: previewModel
+
+        delegate: Window {
+            id: win
+
+            readonly property string wid: model.wid
+            readonly property var source: {
+                root.windowsRevision;
+                return root.windowsById[wid] || null;
+            }
+            readonly property bool capped: root.fps > 0
+            // Whether the thumbnail currently holds a KWin source (renders on damage).
+            property bool live: !capped
+            // Set by source damage; a capped tick only refreshes a changed window.
+            property bool dirty: true
+
+            flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.BypassWindowManagerHint
+            transientParent: null
+            title: root.previewTitle
+            color: "transparent"
+            x: model.px
+            y: model.py
+            width: model.pw
+            height: model.ph
+            visible: model.shown
+
+            onCappedChanged: live = !capped
+            // The refreshed frame is on screen: drop the source until the next tick.
+            onFrameSwapped: {
+                if (capped && live)
+                    live = false;
+            }
+
+            Connections {
+                target: win.capped ? win.source : null
+                function onDamaged() {
+                    win.dirty = true;
+                }
+                function onFrameGeometryChanged() {
+                    win.dirty = true;
+                }
+            }
+
+            Timer {
+                interval: Math.max(1, Math.round(1000 / Math.max(root.fps, 1)))
+                running: win.capped && win.visible && model.live
+                repeat: true
+                onTriggered: {
+                    if (!win.dirty)
+                        return;
+                    win.dirty = false;
+                    win.live = true;
+                    hold.restart();
+                }
+            }
+
+            // If no frame is swapped (nothing changed), drop the source anyway.
+            Timer {
+                id: hold
+                interval: 50
+                onTriggered: win.live = !win.capped
+            }
+
+            Item {
+                anchors.fill: parent
+                opacity: model.alpha
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: model.live ? "black" : model.fill
+                }
+
+                KWinComponents.WindowThumbnail {
+                    anchors.fill: parent
+                    visible: model.live
+                    wId: model.live && win.live ? win.wid : root.nullId
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    visible: model.minimizedOverlay
+                    color: "#80000000"
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "MINIMIZED"
+                        color: "white"
+                        font.pixelSize: 14
+                    }
+                }
+
+                Text {
+                    x: model.labelX
+                    y: model.labelY
+                    visible: text !== ""
+                    text: model.label
+                    color: model.labelColor
+                    font.family: model.labelFont
+                    font.pixelSize: model.labelSize
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    visible: model.borderWidth > 0
+                    color: "transparent"
+                    border.width: model.borderWidth
+                    border.color: model.borderColor
+                }
+            }
+        }
+    }
+
+    // Keep-alive: a never-shown window holding a second thumbnail of each native client.
+    // Its source keeps the client receiving frame callbacks between capped ticks while it
+    // is hidden or minimized; it renders once and then waits (KWin 6.8).
+    Window {
+        visible: false
+        width: 1
+        height: 1
+        flags: Qt.FramelessWindowHint | Qt.BypassWindowManagerHint
+        transientParent: null
+        title: root.previewTitle
+
+        Repeater {
+            model: previewModel
+
+            KWinComponents.WindowThumbnail {
+                width: 1
+                height: 1
+                wId: root.fps > 0 && model.keepAlive ? model.wid : root.nullId
+            }
+        }
     }
 
     KWinComponents.DBusCall {
@@ -129,13 +379,22 @@ Item {
         target: KWinComponents.Workspace
 
         function onWindowAdded(w) {
-            if (w.normalWindow)
-                root.sendEvent({ type: "windowAdded", window: root.windowInfo(w) });
+            if (!root.isCandidate(w))
+                return;
+            root.track(w);
+            root.sendEvent({ type: "windowAdded", window: root.windowInfo(w) });
         }
 
         function onWindowRemoved(w) {
-            if (w.normalWindow)
-                root.sendEvent({ type: "windowRemoved", id: String(w.internalId) });
+            const id = String(w.internalId);
+            if (!(id in root.windowsById))
+                return;
+            root.untrack(w);
+            root.sendEvent({ type: "windowRemoved", id: id });
+        }
+
+        function onWindowActivated(w) {
+            root.sendEvent({ type: "activated", id: w ? String(w.internalId) : null });
         }
     }
 

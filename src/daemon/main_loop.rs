@@ -469,7 +469,7 @@ async fn run_connected(
     let x11 = match x11 {
         Some(x11) => x11,
         None => {
-            match super::kwin::start().await {
+            match super::kwin::start(&link.initial_config).await {
                 Ok(session) => return super::kwin::run(session, link).await,
                 Err(error) => {
                     warn!(
