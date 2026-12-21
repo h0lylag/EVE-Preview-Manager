@@ -47,7 +47,7 @@ const KNOWN_STYLES: &[&str] = &[
 /// Helper to parse a font string into family and optional style.
 ///
 /// Example: "Open Sans Condensed Bold" -> ("Open Sans", Some("Condensed Bold"))
-fn parse_font_name(font_name: &str) -> (&str, Option<&str>) {
+pub(crate) fn parse_font_name(font_name: &str) -> (&str, Option<&str>) {
     for style in KNOWN_STYLES {
         if let Some(style_pos) = font_name.rfind(style) {
             // Check if style is at the end of the string

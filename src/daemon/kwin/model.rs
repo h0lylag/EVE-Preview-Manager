@@ -1,0 +1,643 @@
+//! KWin-mode source tracking and scene building.
+//!
+//! The script reports every normal KWin window. This model decides which are EVE clients
+//! or custom sources (with the same rules as the X11 path), where their previews go, and
+//! how they look, and turns that into the scene the script draws.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use tracing::{debug, info};
+
+use crate::common::color::HexColor;
+use crate::common::types::{
+    Dimensions, EveWindowType, Position, PreviewMode, SourceIdentity, SourceKind,
+};
+use crate::config::profile::CustomWindowRule;
+use crate::config::{DaemonConfig, DisplayConfig};
+use crate::daemon::source_registry::{SourceRegistry, TrackedSource};
+
+use super::protocol::{PreviewScene, Scene, WindowInfo, WindowKind};
+
+/// Title of every preview window the script creates, so they are never taken as sources.
+pub(super) const PREVIEW_TITLE: &str = "eve-preview-manager preview";
+
+/// A KWin window id: the `internalId` UUID, kept as a number so it can key the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct KwinId(u128);
+
+impl KwinId {
+    /// Parse KWin's `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` form.
+    pub fn parse(text: &str) -> Option<Self> {
+        let inner = text.strip_prefix('{')?.strip_suffix('}')?;
+        let groups: Vec<&str> = inner.split('-').collect();
+        let lengths: Vec<usize> = groups.iter().map(|group| group.len()).collect();
+        if lengths != [8, 4, 4, 4, 12] {
+            return None;
+        }
+        let hex: String = groups.concat();
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        u128::from_str_radix(&hex, 16).ok().map(Self)
+    }
+}
+
+impl fmt::Display for KwinId {
+    /// The same form KWin uses (`QUuid::toString`), lowercase.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex = format!("{:032x}", self.0);
+        write!(
+            f,
+            "{{{}-{}-{}-{}-{}}}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        )
+    }
+}
+
+/// Where a preview goes and what it shows, resolved once per identity.
+#[derive(Debug, Clone, PartialEq)]
+struct Layout {
+    /// The identity the layout was resolved for; a login or logout re-resolves it.
+    identity: Option<SourceIdentity>,
+    position: Position,
+    dimensions: Dimensions,
+    preview_mode: PreviewMode,
+    enabled: bool,
+}
+
+pub(super) struct Model {
+    config: DaemonConfig,
+    display: DisplayConfig,
+    fps: u32,
+    /// The daemon, the Manager and KWin itself: never sources.
+    ignored_pids: HashSet<i64>,
+    windows: HashMap<KwinId, WindowInfo>,
+    sources: SourceRegistry<KwinId>,
+    layouts: HashMap<KwinId, Layout>,
+    active: Option<KwinId>,
+}
+
+impl Model {
+    pub fn new(config: DaemonConfig, fps: u32, ignored_pids: HashSet<i64>) -> Self {
+        let display = config.build_display_config();
+        Self {
+            config,
+            display,
+            fps,
+            ignored_pids,
+            windows: HashMap::new(),
+            sources: SourceRegistry::default(),
+            layouts: HashMap::new(),
+            active: None,
+        }
+    }
+
+    pub fn set_ignored_pids(&mut self, pids: HashSet<i64>) {
+        self.ignored_pids = pids;
+    }
+
+    /// Start over from a full window list (a script start or restart).
+    pub fn replace_windows(&mut self, windows: Vec<WindowInfo>, active: Option<&str>) {
+        self.windows.clear();
+        self.sources = SourceRegistry::default();
+        self.layouts.clear();
+        for window in windows {
+            self.upsert(window);
+        }
+        self.active = active.and_then(KwinId::parse);
+    }
+
+    /// A window appeared or changed (caption or minimized state).
+    pub fn upsert(&mut self, window: WindowInfo) {
+        let Some(id) = KwinId::parse(&window.id) else {
+            debug!(id = %window.id, "Ignoring KWin window with an unreadable id");
+            return;
+        };
+        self.windows.insert(id, window);
+        self.observe(id);
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        let Some(id) = KwinId::parse(id) else {
+            return;
+        };
+        self.windows.remove(&id);
+        self.layouts.remove(&id);
+        if self.active == Some(id) {
+            self.active = None;
+        }
+        if let Some(source) = self.sources.remove(id) {
+            info!(window = %id, source = ?source, "KWin source window removed");
+        }
+    }
+
+    pub fn set_active(&mut self, id: Option<&str>) {
+        self.active = id.and_then(KwinId::parse);
+    }
+
+    /// Admit the window if it is a source, apply title changes, and keep its layout current.
+    fn observe(&mut self, id: KwinId) {
+        let Some(window) = self.windows.get(&id) else {
+            return;
+        };
+        match self.sources.get(id) {
+            Some(TrackedSource::Eve(_)) => {
+                // Login, logout or character swap. Other titles leave the session alone.
+                if let Some(title) = EveWindowType::from_title(&window.caption) {
+                    self.sources
+                        .update_character(id, title.character_name().to_string());
+                }
+            }
+            // Admission is final for custom sources, as on X11.
+            Some(TrackedSource::Custom { .. }) => {}
+            None => {
+                let Some(source) = self.identify(window) else {
+                    return;
+                };
+                info!(window = %id, caption = %window.caption, source = ?source, "KWin source window admitted");
+                self.sources.register(id, source);
+            }
+        }
+
+        let identity = self.sources.effective_identity(id);
+        if self
+            .layouts
+            .get(&id)
+            .is_none_or(|layout| layout.identity != identity)
+        {
+            let window = &self.windows[&id];
+            let layout = self.resolve_layout(
+                identity,
+                Position::new(clamp_i16(window.x), clamp_i16(window.y)),
+            );
+            debug!(window = %id, layout = ?layout, "Resolved KWin preview layout");
+            self.layouts.insert(id, layout);
+        }
+    }
+
+    /// The same classification as the X11 path: EVE titles first, then custom rules.
+    fn identify(&self, window: &WindowInfo) -> Option<TrackedSource> {
+        if self.ignored_pids.contains(&window.pid) || window.caption == PREVIEW_TITLE {
+            return None;
+        }
+        if let Some(title) = EveWindowType::from_title(&window.caption) {
+            return Some(TrackedSource::eve(title.character_name()));
+        }
+        self.config
+            .profile
+            .custom_windows
+            .iter()
+            .find(|rule| rule.matches(&window.caption, &window.class))
+            .map(|rule| TrackedSource::custom(rule.alias.clone()))
+    }
+
+    fn custom_rule(&self, alias: &str) -> Option<&CustomWindowRule> {
+        self.config
+            .profile
+            .custom_windows
+            .iter()
+            .find(|rule| rule.alias == alias)
+    }
+
+    /// Position, size, mode and visibility, resolved like the X11 path's
+    /// `check_and_create_window`: runtime settings, then profile settings, then defaults,
+    /// with a custom rule's size and mode taking precedence.
+    fn resolve_layout(&self, identity: Option<SourceIdentity>, source: Position) -> Layout {
+        let (kind, name) = identity.as_ref().map_or((SourceKind::Eve, ""), |identity| {
+            (identity.kind, identity.name.as_str())
+        });
+        let (runtime_map, profile_map) = match kind {
+            SourceKind::Eve => (
+                &self.config.character_thumbnails,
+                &self.config.profile.character_thumbnails,
+            ),
+            SourceKind::Custom => (
+                &self.config.custom_source_thumbnails,
+                &self.config.profile.custom_source_thumbnails,
+            ),
+        };
+        let runtime = runtime_map.get(name);
+        let profile = profile_map.get(name);
+        let position = self
+            .config
+            .resolve_initial_thumbnail_position(runtime, profile, None, Some(source))
+            .unwrap_or(source);
+
+        let rule = kind.is_custom().then(|| self.custom_rule(name)).flatten();
+        let default_size = || {
+            Dimensions::new(
+                self.config.profile.thumbnail_default_width,
+                self.config.profile.thumbnail_default_height,
+            )
+        };
+        let (dimensions, preview_mode) = match (runtime.or(profile), rule) {
+            (_, Some(rule)) => (
+                Dimensions::new(rule.default_width, rule.default_height),
+                rule.preview_mode.clone().unwrap_or_else(|| {
+                    runtime
+                        .or(profile)
+                        .map(|settings| settings.preview_mode.clone())
+                        .unwrap_or_default()
+                }),
+            ),
+            (Some(settings), None) => {
+                let dimensions =
+                    if settings.dimensions.width == 0 || settings.dimensions.height == 0 {
+                        default_size()
+                    } else {
+                        settings.dimensions
+                    };
+                (dimensions, settings.preview_mode.clone())
+            }
+            (None, None) => (default_size(), PreviewMode::default()),
+        };
+
+        let enabled = self
+            .display
+            .settings_for(kind, name)
+            .and_then(|settings| settings.override_render_preview)
+            .unwrap_or(self.display.enabled);
+
+        Layout {
+            identity,
+            position,
+            dimensions,
+            preview_mode,
+            enabled,
+        }
+    }
+
+    /// The full scene for the script.
+    pub fn scene(&self, seq: u64) -> Scene {
+        let mut previews: Vec<(KwinId, PreviewScene)> = self
+            .sources
+            .iter()
+            .filter_map(|(id, source)| {
+                let window = self.windows.get(&id)?;
+                let layout = self.layouts.get(&id)?;
+                Some((id, self.preview_scene(id, source, window, layout)))
+            })
+            .collect();
+        previews.sort_by_key(|(id, _)| *id);
+        Scene {
+            seq,
+            fps: self.fps,
+            previews: previews.into_iter().map(|(_, preview)| preview).collect(),
+        }
+    }
+
+    fn preview_scene(
+        &self,
+        id: KwinId,
+        source: &TrackedSource,
+        window: &WindowInfo,
+        layout: &Layout,
+    ) -> PreviewScene {
+        let profile = &self.config.profile;
+        let kind = source.kind();
+        let style_name = layout
+            .identity
+            .as_ref()
+            .map_or("", |identity| identity.name.as_str());
+        let settings = self.display.settings_for(kind, style_name);
+        // A minimized source draws its border as unfocused, as on X11.
+        let focused = self.active == Some(id) && !window.minimized;
+
+        let border_size = if focused {
+            settings
+                .and_then(|s| s.override_active_border_size)
+                .unwrap_or(self.display.active_border_size)
+        } else {
+            settings
+                .and_then(|s| s.override_inactive_border_size)
+                .unwrap_or(self.display.inactive_border_size)
+        };
+        let draw_border = border_size > 0 && (focused || self.display.inactive_border_enabled);
+        let border_override = settings.and_then(|s| {
+            if focused {
+                s.override_active_border_color.as_deref()
+            } else {
+                s.override_inactive_border_color.as_deref()
+            }
+        });
+        let border_color = border_override
+            .and_then(HexColor::parse)
+            .map(HexColor::argb32)
+            .unwrap_or_else(|| {
+                if focused {
+                    profile_color(&profile.thumbnail_active_border_color, 0xFFFF_0000)
+                } else {
+                    profile_color(&profile.thumbnail_inactive_border_color, 0)
+                }
+            });
+
+        let display_name = self.display_name(id, source);
+        let (label, label_color) = if display_name.is_empty() {
+            (String::new(), self.display.text_color)
+        } else {
+            let label = settings
+                .and_then(|s| s.alias.clone())
+                .unwrap_or(display_name);
+            let color = settings
+                .and_then(|s| s.override_text_color.as_deref())
+                .and_then(HexColor::parse)
+                .map(HexColor::argb32)
+                .unwrap_or(self.display.text_color);
+            (label, color)
+        };
+        let label = if label_color >> 24 == 0 {
+            String::new()
+        } else {
+            label
+        };
+
+        let (live, fill) = match &layout.preview_mode {
+            PreviewMode::Live => (true, String::new()),
+            PreviewMode::Static { color } => (
+                false,
+                argb_hex(HexColor::parse(color).map_or(0xFF00_0000, HexColor::argb32)),
+            ),
+        };
+        let visible = layout.enabled && !self.config.runtime_hidden;
+
+        PreviewScene {
+            id: id.to_string(),
+            x: i32::from(layout.position.x),
+            y: i32::from(layout.position.y),
+            width: u32::from(layout.dimensions.width),
+            height: u32::from(layout.dimensions.height),
+            visible,
+            opacity: f64::from(profile.thumbnail_opacity.min(100)) / 100.0,
+            live,
+            fill,
+            border_width: if draw_border { border_size } else { 0 },
+            border_color: argb_hex(border_color),
+            label,
+            label_color: argb_hex(label_color),
+            label_font: crate::daemon::font::discovery::parse_font_name(
+                &profile.thumbnail_text_font,
+            )
+            .0
+            .to_string(),
+            label_size: profile.thumbnail_text_size,
+            label_x: i32::from(self.display.text_offset.x),
+            label_y: i32::from(self.display.text_offset.y),
+            minimized: window.minimized,
+            minimized_overlay: window.minimized && self.display.minimized_overlay_enabled,
+            keep_alive: visible && live && window.kind == WindowKind::Wayland,
+        }
+    }
+
+    /// The label text before per-source aliases: the live character, a logged-out
+    /// client's last character when enabled, or the custom source's alias.
+    fn display_name(&self, id: KwinId, source: &TrackedSource) -> String {
+        match source {
+            TrackedSource::Custom { alias } => alias.clone(),
+            TrackedSource::Eve(_) => match self.sources.live_identity(id) {
+                Some(identity) => identity.name,
+                None if self.display.show_logged_out_character_name => self
+                    .sources
+                    .remembered_character(id)
+                    .unwrap_or_default()
+                    .to_string(),
+                None => String::new(),
+            },
+        }
+    }
+}
+
+fn clamp_i16(value: f64) -> i16 {
+    // Saturating float-to-int conversion is the intent: KWin coordinates are logical
+    // pixels and EPM stores positions as i16.
+    value
+        .round()
+        .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
+/// A profile color, with the X11 path's fallback when the hex is invalid.
+fn profile_color(hex: &str, fallback: u32) -> u32 {
+    HexColor::parse(hex).map_or(fallback, HexColor::argb32)
+}
+
+/// `#AARRGGBB`, which QML colors accept.
+fn argb_hex(argb: u32) -> String {
+    format!("#{argb:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::types::CharacterSettings;
+    use crate::config::profile::Profile;
+
+    const A: &str = "{00000000-0000-0000-0000-00000000000a}";
+    const B: &str = "{00000000-0000-0000-0000-00000000000b}";
+
+    fn config(profile: Profile) -> DaemonConfig {
+        DaemonConfig {
+            character_thumbnails: profile.character_thumbnails.clone(),
+            custom_source_thumbnails: profile.custom_source_thumbnails.clone(),
+            profile,
+            profile_hotkeys: HashMap::new(),
+            runtime_hidden: false,
+        }
+    }
+
+    fn profile() -> Profile {
+        Profile::default_with_name("Test".into(), String::new())
+    }
+
+    fn model(profile: Profile) -> Model {
+        Model::new(config(profile), 30, HashSet::from([1]))
+    }
+
+    fn window(id: &str, caption: &str) -> WindowInfo {
+        WindowInfo {
+            id: id.into(),
+            caption: caption.into(),
+            class: "exefile.exe".into(),
+            pid: 100,
+            minimized: false,
+            x: 500.0,
+            y: 300.0,
+            kind: WindowKind::X11,
+        }
+    }
+
+    fn only_preview(model: &Model) -> PreviewScene {
+        let scene = model.scene(1);
+        assert_eq!(scene.previews.len(), 1, "{scene:?}");
+        scene.previews[0].clone()
+    }
+
+    #[test]
+    fn kwin_ids_round_trip_through_kwin_format() {
+        let text = "{9f28dfbe-3beb-409e-97bb-9311d1bcda1a}";
+        let id = KwinId::parse(text).unwrap();
+        assert_eq!(id.to_string(), text);
+        assert_eq!(KwinId::parse(&text.to_uppercase()).unwrap(), id);
+        for bad in [
+            "",
+            "{}",
+            "9f28dfbe-3beb-409e-97bb-9311d1bcda1a",
+            "{9f28dfbe-3beb-409e-97bb-9311d1bcda1}",
+            "{9f28dfbe3beb-409e-97bb-9311d1bcda1a0}",
+            "{9f28dfbe-3beb-409e-97bb-9311d1bcdaZZ}",
+        ] {
+            assert_eq!(KwinId::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn eve_windows_are_admitted_and_others_ignored() {
+        let mut model = model(profile());
+        model.upsert(window(A, "EVE - Alice"));
+        model.upsert(window(B, "Firefox"));
+        let preview = only_preview(&model);
+        assert_eq!(preview.id, A);
+        assert_eq!(preview.label, "Alice");
+        assert!(preview.live);
+        assert!(preview.visible);
+    }
+
+    #[test]
+    fn epm_own_windows_and_previews_are_never_sources() {
+        let mut model = model(profile());
+        let mut manager = window(A, "EVE - Looks Like A Client");
+        manager.pid = 1; // An ignored pid.
+        model.upsert(manager);
+        model.upsert(window(B, PREVIEW_TITLE));
+        assert!(model.scene(1).previews.is_empty());
+    }
+
+    #[test]
+    fn a_title_set_after_mapping_admits_the_window() {
+        let mut model = model(profile());
+        model.upsert(window(A, ""));
+        assert!(model.scene(1).previews.is_empty());
+        model.upsert(window(A, "EVE"));
+        assert_eq!(only_preview(&model).label, "");
+        model.upsert(window(A, "EVE - Alice"));
+        assert_eq!(only_preview(&model).label, "Alice");
+    }
+
+    #[test]
+    fn logout_keeps_last_character_only_when_configured() {
+        let mut profile = profile();
+        profile.thumbnail_show_logged_out_character_name = true;
+        let mut shown = model(profile);
+        shown.upsert(window(A, "EVE - Alice"));
+        shown.upsert(window(A, "EVE"));
+        assert_eq!(only_preview(&shown).label, "Alice");
+
+        let mut hidden = model(self::profile());
+        hidden.upsert(window(A, "EVE - Alice"));
+        hidden.upsert(window(A, "EVE"));
+        assert_eq!(only_preview(&hidden).label, "");
+    }
+
+    #[test]
+    fn saved_settings_place_the_preview_and_new_ones_spawn_near_the_source() {
+        let mut profile = profile();
+        profile.thumbnail_default_position_enabled = false;
+        profile
+            .character_thumbnails
+            .insert("Alice".into(), CharacterSettings::new(40, 60, 320, 180));
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        model.upsert(window(B, "EVE - Bob"));
+        let scene = model.scene(1);
+        let alice = &scene.previews[0];
+        assert_eq!(
+            (alice.x, alice.y, alice.width, alice.height),
+            (40, 60, 320, 180)
+        );
+        let bob = &scene.previews[1];
+        let offset = i32::from(crate::common::constants::positioning::DEFAULT_SPAWN_OFFSET);
+        assert_eq!((bob.x, bob.y), (500 + offset, 300 + offset));
+    }
+
+    #[test]
+    fn custom_rules_admit_by_title_or_class() {
+        let mut profile = profile();
+        let mut rule: CustomWindowRule = serde_json::from_str(
+            r#"{"title_pattern":null,"class_pattern":"firefox","alias":"Browser"}"#,
+        )
+        .unwrap();
+        rule.default_width = 200;
+        rule.default_height = 100;
+        profile.custom_windows.push(rule);
+        let mut model = model(profile);
+        let mut firefox = window(A, "Dotlan");
+        firefox.class = "firefox".into();
+        model.upsert(firefox);
+        let preview = only_preview(&model);
+        assert_eq!(preview.label, "Browser");
+        assert_eq!((preview.width, preview.height), (200, 100));
+    }
+
+    #[test]
+    fn border_follows_the_active_window() {
+        let mut profile = profile();
+        profile.thumbnail_active_border = true;
+        profile.thumbnail_active_border_size = 3;
+        profile.thumbnail_active_border_color = "#00ff00".into();
+        profile.thumbnail_inactive_border = false;
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        assert_eq!(only_preview(&model).border_width, 0);
+
+        model.set_active(Some(A));
+        let preview = only_preview(&model);
+        assert_eq!(preview.border_width, 3);
+        assert_eq!(preview.border_color, "#ff00ff00");
+
+        let mut minimized = window(A, "EVE - Alice");
+        minimized.minimized = true;
+        model.upsert(minimized);
+        let preview = only_preview(&model);
+        assert_eq!(
+            preview.border_width, 0,
+            "minimized sources draw as unfocused"
+        );
+        assert!(preview.minimized);
+    }
+
+    #[test]
+    fn keep_alive_only_for_native_live_previews() {
+        let mut model = model(profile());
+        let mut native = window(A, "EVE - Alice");
+        native.kind = WindowKind::Wayland;
+        model.upsert(native);
+        model.upsert(window(B, "EVE - Bob"));
+        let scene = model.scene(1);
+        assert!(scene.previews[0].keep_alive);
+        assert!(!scene.previews[1].keep_alive);
+    }
+
+    #[test]
+    fn removal_and_restart_forget_sources() {
+        let mut model = model(profile());
+        model.upsert(window(A, "EVE - Alice"));
+        model.remove(A);
+        assert!(model.scene(1).previews.is_empty());
+
+        model.replace_windows(vec![window(B, "EVE - Bob")], Some(B));
+        let preview = only_preview(&model);
+        assert_eq!(preview.id, B);
+    }
+
+    #[test]
+    fn hidden_previews_stay_in_the_scene() {
+        let mut config = config(profile());
+        config.runtime_hidden = true;
+        let mut model = Model::new(config, 30, HashSet::new());
+        model.upsert(window(A, "EVE - Alice"));
+        assert!(!only_preview(&model).visible);
+    }
+}

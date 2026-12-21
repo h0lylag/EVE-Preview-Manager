@@ -5,10 +5,11 @@
 //! See `docs/kwin-previews-plan.md`.
 
 mod bridge;
+mod model;
 mod protocol;
 mod script;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,14 +21,19 @@ use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
 use zbus::names::{BusName, OwnedUniqueName};
 
 use crate::common::ipc::{ConfigMessage, DaemonMessage};
+use crate::config::DaemonConfig;
 
 use super::manager_link::{self, DaemonControlMessage, ManagerLink};
 use bridge::{Bridge, BridgeEvent};
-use protocol::{Scene, ScriptEvent, WindowInfo};
+use model::Model;
+use protocol::ScriptEvent;
 use script::ScriptLoader;
 
 /// Selects the preview backend for this prototype; there is no profile setting yet.
 const BACKEND_ENV: &str = "EPM_PREVIEW_BACKEND";
+/// Overrides the preview frame-rate cap, for measurements. 0 means uncapped.
+const FPS_ENV: &str = "EPM_KWIN_PREVIEW_FPS";
+const DEFAULT_PREVIEW_FPS: u32 = 30;
 const KWIN_SERVICE: &str = "org.kde.KWin";
 /// How long a freshly loaded script has to call `Hello`.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,6 +59,22 @@ pub(super) fn requested_backend() -> RequestedBackend {
     backend
 }
 
+/// The preview frame-rate cap: `EPM_KWIN_PREVIEW_FPS`, or 30.
+fn preview_fps() -> u32 {
+    let value = std::env::var(FPS_ENV).ok();
+    match value.as_deref().map(str::parse::<u32>) {
+        None => DEFAULT_PREVIEW_FPS,
+        Some(Ok(fps)) => fps,
+        Some(Err(_)) => {
+            warn!(
+                value,
+                "Invalid {FPS_ENV} value; using {DEFAULT_PREVIEW_FPS}"
+            );
+            DEFAULT_PREVIEW_FPS
+        }
+    }
+}
+
 fn parse_backend(value: Option<&str>) -> RequestedBackend {
     match value {
         Some(value) if value.eq_ignore_ascii_case("kwin") => RequestedBackend::KWin,
@@ -60,9 +82,10 @@ fn parse_backend(value: Option<&str>) -> RequestedBackend {
     }
 }
 
-/// A running KWin backend: bus connection, loaded script and window table.
+/// A running KWin backend: bus connection, loaded script and source model.
 pub(super) struct KwinSession {
     conn: Connection,
+    dbus: DBusProxy<'static>,
     scripts: ScriptLoader,
     events: mpsc::Receiver<BridgeEvent>,
     owner_changes: NameOwnerChangedStream,
@@ -71,14 +94,16 @@ pub(super) struct KwinSession {
     scene_tx: watch::Sender<String>,
     seq: u64,
     pending: VecDeque<(u64, Instant)>,
-    windows: HashMap<String, WindowInfo>,
+    model: Model,
+    /// Previews of the last published scene, to skip publishing unchanged ones.
+    last_previews: Option<Vec<protocol::PreviewScene>>,
 }
 
 /// Check the session, connect to KWin and start the script.
 ///
 /// Fails, after cleaning up, when this is not a Plasma Wayland session or the script does
 /// not call `Hello` in time; the caller then falls back to X11.
-pub(super) async fn start() -> Result<KwinSession> {
+pub(super) async fn start(config: &DaemonConfig) -> Result<KwinSession> {
     let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
     if session_type != "wayland" {
         bail!("not a Wayland session (XDG_SESSION_TYPE={session_type:?})");
@@ -97,7 +122,9 @@ pub(super) async fn start() -> Result<KwinSession> {
     log_kwin_version(&conn).await;
 
     let (events_tx, events) = mpsc::channel(256);
-    let (scene_tx, scene_rx) = watch::channel(Scene { seq: 0 }.to_json());
+    let ignored_pids = ignored_pids(&dbus, &kwin).await;
+    let model = Model::new(config.clone(), preview_fps(), ignored_pids);
+    let (scene_tx, scene_rx) = watch::channel(model.scene(0).to_json());
     conn.object_server()
         .at(bridge::OBJECT_PATH, Bridge::new(events_tx, scene_rx))
         .await
@@ -116,6 +143,7 @@ pub(super) async fn start() -> Result<KwinSession> {
 
     let mut session = KwinSession {
         conn,
+        dbus,
         scripts,
         events,
         owner_changes,
@@ -123,7 +151,8 @@ pub(super) async fn start() -> Result<KwinSession> {
         scene_tx,
         seq: 0,
         pending: VecDeque::new(),
-        windows: HashMap::new(),
+        model,
+        last_previews: None,
     };
     if let Err(error) = session.load_and_greet().await {
         session.scripts.unload().await;
@@ -159,7 +188,7 @@ impl KwinSession {
                             windows = hello.windows.len(),
                             "KWin script started"
                         );
-                        self.replace_windows(hello.windows);
+                        self.model.replace_windows(hello.windows, hello.active.as_deref());
                         self.publish_scene().await;
                         return Ok(());
                     }
@@ -229,8 +258,10 @@ impl KwinSession {
         match args.new_owner().as_ref() {
             Some(owner) => {
                 info!(owner = %owner, "KWin appeared on the session bus; reloading the script");
-                self.kwin = Some(owner.to_owned().into());
-                self.windows.clear();
+                let owner: OwnedUniqueName = owner.to_owned().into();
+                self.model
+                    .set_ignored_pids(ignored_pids(&self.dbus, &owner).await);
+                self.kwin = Some(owner);
                 // A KWin restart loses every script. Hello arrives later through the
                 // normal event path.
                 if let Err(error) = self.scripts.load().await {
@@ -251,19 +282,20 @@ impl KwinSession {
         match event {
             BridgeEvent::Hello(hello) => {
                 info!(windows = hello.windows.len(), "KWin script (re)started");
-                self.replace_windows(hello.windows);
-                self.publish_scene().await;
+                self.model
+                    .replace_windows(hello.windows, hello.active.as_deref());
+                // A restarted script has no scene yet, even if nothing changed here.
+                self.last_previews = None;
             }
-            BridgeEvent::Event(ScriptEvent::WindowAdded { window }) => {
-                debug!(id = %window.id, caption = %window.caption, "KWin window added");
-                self.windows.insert(window.id.clone(), window);
-                self.publish_scene().await;
+            BridgeEvent::Event(ScriptEvent::WindowAdded { window })
+            | BridgeEvent::Event(ScriptEvent::WindowChanged { window }) => {
+                self.model.upsert(window);
             }
             BridgeEvent::Event(ScriptEvent::WindowRemoved { id }) => {
-                if let Some(window) = self.windows.remove(&id) {
-                    debug!(id = %id, caption = %window.caption, "KWin window removed");
-                    self.publish_scene().await;
-                }
+                self.model.remove(&id);
+            }
+            BridgeEvent::Event(ScriptEvent::Activated { id }) => {
+                self.model.set_active(id.as_deref());
             }
             BridgeEvent::Event(ScriptEvent::SceneApplied { seq }) => {
                 if let Some(index) = self.pending.iter().position(|(s, _)| *s == seq) {
@@ -276,24 +308,21 @@ impl KwinSession {
                 }
                 // Older scenes were superseded; the script ignores them.
                 self.pending.retain(|(s, _)| *s > seq);
+                return;
             }
         }
-    }
-
-    fn replace_windows(&mut self, windows: Vec<WindowInfo>) {
-        self.windows = windows
-            .into_iter()
-            .map(|window| (window.id.clone(), window))
-            .collect();
-        for window in self.windows.values() {
-            debug!(id = %window.id, caption = %window.caption, "KWin window");
-        }
+        self.publish_scene().await;
     }
 
     /// Bump the sequence number and push the scene to the script.
     async fn publish_scene(&mut self) {
-        self.seq += 1;
-        let json = Scene { seq: self.seq }.to_json();
+        let scene = self.model.scene(self.seq + 1);
+        if self.last_previews.as_ref() == Some(&scene.previews) {
+            return; // Nothing visible changed.
+        }
+        self.seq = scene.seq;
+        let json = scene.to_json();
+        self.last_previews = Some(scene.previews);
         self.scene_tx.send_replace(json.clone());
 
         let Some(kwin) = &self.kwin else {
@@ -308,6 +337,25 @@ impl KwinSession {
         }
         self.pending.push_back((self.seq, Instant::now()));
     }
+}
+
+/// Processes whose windows are never sources: this daemon, the Manager that started it,
+/// and KWin, which owns the script's own preview windows.
+async fn ignored_pids(dbus: &DBusProxy<'_>, kwin: &OwnedUniqueName) -> HashSet<i64> {
+    let mut pids = HashSet::from([
+        i64::from(std::process::id()),
+        i64::from(std::os::unix::process::parent_id()),
+    ]);
+    match dbus
+        .get_connection_unix_process_id(BusName::Unique(kwin.as_ref()))
+        .await
+    {
+        Ok(pid) => {
+            pids.insert(i64::from(pid));
+        }
+        Err(error) => warn!(error = %error, "Could not read KWin's process id"),
+    }
+    pids
 }
 
 /// Log the running KWin version from its support information. Best effort.

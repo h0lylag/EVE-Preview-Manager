@@ -815,7 +815,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     if super::kwin::requested_backend() == super::kwin::RequestedBackend::KWin {
         // The KWin backend needs no X11 connection, so the Manager link comes first.
         let link = manager_link::connect(ipc_server_name)?;
-        match super::kwin::start().await {
+        match super::kwin::start(&link.initial_config).await {
             Ok(session) => return super::kwin::run(session, link).await,
             Err(error) => {
                 warn!(

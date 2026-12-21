@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 use zbus::{Connection, proxy};
 
 use super::bridge::{INTERFACE, OBJECT_PATH};
+use super::model::PREVIEW_TITLE;
 use super::protocol::PROTOCOL_VERSION;
 
 const QML_TEMPLATE: &str = include_str!("epm.qml");
@@ -41,6 +42,7 @@ pub(super) fn render(service: &str, script_name: &str) -> String {
         .replace("@EPM_PATH@", &quote(OBJECT_PATH))
         .replace("@EPM_INTERFACE@", &quote(INTERFACE))
         .replace("@SCRIPT_NAME@", &quote(script_name))
+        .replace("@PREVIEW_TITLE@", &quote(PREVIEW_TITLE))
         .replace("@PROTOCOL@", &PROTOCOL_VERSION.to_string())
 }
 
@@ -165,6 +167,7 @@ mod tests {
         let qml = render(":1.42", "eve-preview-manager-7");
         assert!(!qml.contains("@EPM_"), "unfilled placeholder in:\n{qml}");
         assert!(!qml.contains("@SCRIPT_NAME@"));
+        assert!(!qml.contains("@PREVIEW_TITLE@"));
         assert!(!qml.contains("@PROTOCOL@"));
         assert!(qml.contains(r#"readonly property string epmService: ":1.42""#));
         assert!(qml.contains(&format!(
