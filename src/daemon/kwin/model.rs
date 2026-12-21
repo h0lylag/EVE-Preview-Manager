@@ -12,6 +12,7 @@ use anyhow::Result;
 use tracing::{debug, info, warn};
 
 use crate::common::color::HexColor;
+use crate::common::constants::MANAGER_WINDOW_CLASS;
 use crate::common::ipc::ThumbnailSpatialUpdate;
 use crate::common::types::{
     CharacterSettings, Dimensions, EveWindowType, Position, PreviewMode, SourceIdentity, SourceKind,
@@ -155,10 +156,23 @@ impl Model {
 
     /// Start over from a full window list (a script start or restart).
     pub fn replace_windows(&mut self, windows: Vec<WindowInfo>, active: Option<&str>) {
+        // Windows that are still there keep their remembered character and position.
+        let present: HashSet<KwinId> = windows
+            .iter()
+            .filter_map(|window| KwinId::parse(&window.id))
+            .collect();
+        let gone: Vec<KwinId> = self
+            .sources
+            .windows()
+            .filter(|id| !present.contains(id))
+            .collect();
+        for id in gone {
+            self.sources.remove(id);
+            self.cycle.source_removed(id);
+        }
+        self.layouts.retain(|id, _| present.contains(id));
         self.windows.clear();
-        self.sources = SourceRegistry::default();
         self.pending_activation = None;
-        self.layouts.clear();
         for window in windows {
             self.upsert(window);
         }
@@ -290,9 +304,24 @@ impl Model {
                     return None;
                 };
                 info!(window = %id, source = ?identity, "Activating window via hotkey");
-                Some(self.request_activation(id, identity.as_ref()))
+                let Command::Activate { id, mut minimize } =
+                    self.request_activation(id, identity.as_ref());
+                if self.config.profile.client_minimize_on_switch {
+                    // As on X11, a hotkey switch also puts the Manager out of the way.
+                    minimize.extend(self.manager_windows());
+                }
+                Some(Command::Activate { id, minimize })
             }
         }
+    }
+
+    fn manager_windows(&self) -> impl Iterator<Item = String> + '_ {
+        self.windows
+            .iter()
+            .filter(|(id, window)| {
+                window.class == MANAGER_WINDOW_CLASS && !self.sources.contains(**id)
+            })
+            .map(|(id, _)| id.to_string())
     }
 
     /// Skip or unskip the active source while cycling.
@@ -433,6 +462,10 @@ impl Model {
         }
 
         let identity = self.sources.effective_identity(id);
+        if self.exceeds_limit(id, identity.as_ref()) {
+            debug!(window = %id, "No preview: its custom rule allows a single instance");
+            return;
+        }
         if self
             .layouts
             .get(&id)
@@ -442,6 +475,7 @@ impl Model {
             let layout = self.resolve_layout(
                 identity.clone(),
                 Position::new(self.to_native(window.x), self.to_native(window.y)),
+                self.layouts.get(&id),
             );
             debug!(window = %id, layout = ?layout, "Resolved KWin preview layout");
             if let Some(identity) = identity
@@ -455,6 +489,20 @@ impl Model {
             }
             self.layouts.insert(id, layout);
         }
+    }
+
+    /// Whether a "Single Instance" rule denies `id` a preview because another window with
+    /// its alias has one. As on X11, the window is still a source for cycling.
+    fn exceeds_limit(&self, id: KwinId, identity: Option<&SourceIdentity>) -> bool {
+        let Some(identity) = identity.filter(|identity| identity.kind.is_custom()) else {
+            return false;
+        };
+        self.custom_rule(&identity.name)
+            .is_some_and(|rule| rule.limit)
+            && self
+                .layouts
+                .iter()
+                .any(|(other, layout)| *other != id && layout.identity.as_ref() == Some(identity))
     }
 
     /// Updates for the Manager produced since the last call.
@@ -501,16 +549,27 @@ impl Model {
 
     /// Position, size, mode and visibility, resolved like the X11 path's
     /// `check_and_create_window`: saved settings, then defaults,
-    /// with a custom rule's size and mode taking precedence.
-    fn resolve_layout(&self, identity: Option<SourceIdentity>, source: Position) -> Layout {
+    /// with a custom rule's size and mode taking precedence. A character without saved
+    /// settings keeps the size of the preview it logs in on (`previous`), and the position
+    /// too when the profile preserves it on a character swap.
+    fn resolve_layout(
+        &self,
+        identity: Option<SourceIdentity>,
+        source: Position,
+        previous: Option<&Layout>,
+    ) -> Layout {
         let (kind, name) = identity.as_ref().map_or((SourceKind::Eve, ""), |identity| {
             (identity.kind, identity.name.as_str())
         });
         let saved = identity
             .as_ref()
             .and_then(|identity| self.config.profile.thumbnail_settings(identity));
+        let session = previous
+            .filter(|_| self.config.profile.thumbnail_preserve_position_on_swap)
+            .map(|layout| layout.position);
         let position = saved
             .map(CharacterSettings::position)
+            .or(session)
             .or_else(|| self.config.fallback_new_thumbnail_position(Some(source)))
             .unwrap_or(source);
 
@@ -528,7 +587,13 @@ impl Model {
                 self.config.resolve_thumbnail_size(settings.dimensions),
                 settings.preview_mode.clone(),
             ),
-            (None, None) => (self.config.default_thumbnail_size(), PreviewMode::default()),
+            (None, None) => (
+                previous.map_or_else(
+                    || self.config.default_thumbnail_size(),
+                    |layout| layout.dimensions,
+                ),
+                PreviewMode::default(),
+            ),
         };
 
         let enabled = self
@@ -1324,5 +1389,116 @@ mod tests {
         assert_eq!(update.dimensions, Dimensions::new(250, 140));
         let alice = &model.scene(2).previews[0];
         assert_eq!((alice.x, alice.y), (200, 100));
+    }
+
+    /// Two windows matching one custom rule with the alias "Browser".
+    fn two_browsers(limit: bool) -> Model {
+        let mut profile = profile();
+        let mut rule: CustomWindowRule = serde_json::from_str(
+            r#"{"title_pattern":null,"class_pattern":"firefox","alias":"Browser"}"#,
+        )
+        .unwrap();
+        rule.limit = limit;
+        profile.custom_windows.push(rule);
+        let mut model = model(profile);
+        for id in [A, B] {
+            model.upsert(browser(id));
+        }
+        model
+    }
+
+    fn browser(id: &str) -> WindowInfo {
+        WindowInfo {
+            class: "firefox".into(),
+            ..window(id, "Some page")
+        }
+    }
+
+    #[test]
+    fn a_single_instance_rule_shows_one_preview_and_hands_it_over() {
+        let mut model = two_browsers(true);
+        assert_eq!(only_preview(&model).id, A);
+        model.upsert(browser(A));
+        assert_eq!(only_preview(&model).id, A, "the preview stays put");
+
+        model.remove(A);
+        model.upsert(browser(B));
+        assert_eq!(only_preview(&model).id, B);
+    }
+
+    #[test]
+    fn a_drag_does_not_stack_windows_sharing_an_alias() {
+        let mut model = two_browsers(false);
+        model.drag_end(A, 1200.0, 900.0).unwrap();
+        let previews = model.scene(1).previews;
+        assert_eq!((previews[0].x, previews[0].y), (1200, 900));
+        assert_ne!((previews[1].x, previews[1].y), (1200, 900));
+    }
+
+    #[test]
+    fn a_new_character_keeps_the_preview_it_logs_in_on() {
+        let mut moved = model(profile());
+        moved.upsert(window(A, "EVE"));
+        moved.drag_end(A, 900.0, 700.0);
+        moved.upsert(window(A, "EVE - Brand New"));
+        let preview = only_preview(&moved);
+        assert_eq!((preview.x, preview.y), (900, 700));
+        let updates = moved.take_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].position, Position::new(900, 700));
+
+        for preserve in [true, false] {
+            let mut profile = profile();
+            profile.thumbnail_preserve_position_on_swap = preserve;
+            profile
+                .character_thumbnails
+                .insert("Alice".into(), CharacterSettings::new(40, 60, 320, 180));
+            let mut swapped = model(profile);
+            swapped.upsert(window(A, "EVE - Alice"));
+            swapped.upsert(window(A, "EVE"));
+            swapped.upsert(window(A, "EVE - Brand New"));
+            let preview = only_preview(&swapped);
+            assert_eq!((preview.width, preview.height), (320, 180));
+            assert_eq!((preview.x, preview.y) == (40, 60), preserve);
+        }
+    }
+
+    #[test]
+    fn a_repeated_hello_keeps_what_is_known_about_open_windows() {
+        let mut profile = profile();
+        profile.thumbnail_show_logged_out_character_name = true;
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        model.upsert(window(A, "EVE"));
+        model.upsert(window(B, "EVE"));
+        model.drag_end(B, 900.0, 700.0);
+
+        model.replace_windows(vec![window(A, "EVE"), window(B, "EVE")], None);
+        let previews = model.scene(1).previews;
+        assert_eq!(previews[0].label, "Alice");
+        assert_eq!((previews[1].x, previews[1].y), (900, 700));
+    }
+
+    #[test]
+    fn a_hotkey_switch_also_minimizes_the_manager_when_configured() {
+        const MANAGER: &str = "{00000000-0000-0000-0000-00000000000e}";
+        for minimize_on_switch in [true, false] {
+            let mut profile = profile();
+            profile.client_minimize_on_switch = minimize_on_switch;
+            let mut model = cycling_model(profile);
+            let mut manager = window(MANAGER, "EVE Preview Manager");
+            manager.class = MANAGER_WINDOW_CLASS.into();
+            manager.pid = 1; // An ignored pid.
+            model.upsert(manager);
+
+            let minimized = |command: Option<Command>| -> bool {
+                let Some(Command::Activate { minimize, .. }) = command else {
+                    panic!("no activation");
+                };
+                minimize.contains(&MANAGER.to_string())
+            };
+            assert_eq!(minimized(model.hotkey(&forward())), minimize_on_switch);
+            assert!(!minimized(model.click(A, MouseButton::Left)));
+        }
     }
 }
