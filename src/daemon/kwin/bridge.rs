@@ -41,7 +41,8 @@ impl Bridge {
     }
 }
 
-#[interface(name = "com.evepreview.Manager.KWin1")]
+// Without `spawn = false` every call gets its own task, and events could change order.
+#[interface(name = "com.evepreview.Manager.KWin1", spawn = false)]
 impl Bridge {
     /// Register a freshly started script and return the current scene.
     async fn hello(&self, payload: String) -> fdo::Result<String> {

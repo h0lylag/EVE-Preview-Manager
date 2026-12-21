@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use futures_lite::StreamExt;
 use ipc_channel::ipc::IpcSender;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 use zbus::Connection;
@@ -38,12 +39,21 @@ use script::ScriptLoader;
 
 /// Selects the preview backend for this prototype; there is no profile setting yet.
 const BACKEND_ENV: &str = "EPM_PREVIEW_BACKEND";
-/// Overrides the preview frame-rate cap, for measurements. 0 means uncapped.
+/// Sets a preview frame-rate cap, for measurements. 0, the default, means uncapped.
+///
+/// A cap has to recreate each thumbnail's source on every tick, and KWin (6.8.4, and
+/// master in December 2026) leaks two signal connections per source until the client
+/// closes: about 14 kB/s per preview at 30 fps. See `WindowThumbnailSource::getOrCreate`.
 const FPS_ENV: &str = "EPM_KWIN_PREVIEW_FPS";
-const DEFAULT_PREVIEW_FPS: u32 = 30;
+const DEFAULT_PREVIEW_FPS: u32 = 0;
 const KWIN_SERVICE: &str = "org.kde.KWin";
 /// How long a freshly loaded script has to call `Hello`.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Limit for one D-Bus call. A hung KWin must not block the loop until the Manager misses
+/// its heartbeats (15 s); a reload makes at most two calls that time out.
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Script loads to try after a KWin restart before giving up.
+const MAX_RELOAD_ATTEMPTS: u32 = 6;
 /// Scenes awaiting `sceneApplied`, kept only to log round-trip times.
 const MAX_PENDING_SCENES: usize = 32;
 
@@ -66,12 +76,16 @@ pub(super) fn requested_backend() -> RequestedBackend {
     backend
 }
 
-/// The preview frame-rate cap: `EPM_KWIN_PREVIEW_FPS`, or 30.
+/// The preview frame-rate cap: `EPM_KWIN_PREVIEW_FPS`, or uncapped.
 fn preview_fps() -> u32 {
     let value = std::env::var(FPS_ENV).ok();
     match value.as_deref().map(str::parse::<u32>) {
         None => DEFAULT_PREVIEW_FPS,
-        Some(Ok(fps)) => fps,
+        Some(Ok(0)) => 0,
+        Some(Ok(fps)) => {
+            warn!(fps, "{FPS_ENV} is set: a preview cap leaks memory in KWin");
+            fps
+        }
         Some(Err(_)) => {
             warn!(
                 value,
@@ -107,6 +121,9 @@ pub(super) struct KwinSession {
     /// Whether a source is active, shared with the hotkey listener so it can hand keys
     /// back to other applications.
     source_focused: Arc<AtomicBool>,
+    /// When to load the script again unless it says `Hello` first; set after a KWin restart.
+    reload_at: Option<Instant>,
+    reload_attempts: u32,
 }
 
 /// Check the session, connect to KWin and start the script.
@@ -119,7 +136,10 @@ pub(super) async fn start(config: &DaemonConfig) -> Result<KwinSession> {
         bail!("not a Wayland session (XDG_SESSION_TYPE={session_type:?})");
     }
 
-    let conn = Connection::session()
+    let conn = zbus::connection::Builder::session()
+        .context("cannot find the session bus")?
+        .method_timeout(CALL_TIMEOUT)
+        .build()
         .await
         .context("cannot connect to the session bus")?;
     let dbus = DBusProxy::new(&conn)
@@ -164,6 +184,8 @@ pub(super) async fn start(config: &DaemonConfig) -> Result<KwinSession> {
         model,
         last_previews: None,
         source_focused: Arc::default(),
+        reload_at: None,
+        reload_attempts: 0,
     };
     if let Err(error) = session.load_and_greet().await {
         session.scripts.unload().await;
@@ -229,11 +251,16 @@ impl KwinSession {
             FocusGate::Flag(Arc::clone(&self.source_focused)),
         );
 
+        // The X11 path ignores this legacy signal too; unhandled, it would end the daemon.
+        let mut sigusr1 =
+            signal(SignalKind::user_defined1()).context("Failed to register SIGUSR1 handler")?;
+
         info!("KWin preview backend running");
         // Sources first seen while the script started.
         send_positions(&status_tx, self.model.take_updates());
         loop {
             let focus_deadline = self.model.next_deadline();
+            let reload_at = self.reload_at;
             tokio::select! {
                 biased;
 
@@ -263,6 +290,13 @@ impl KwinSession {
                     }
                 }
 
+                _ = sigusr1.recv() => {
+                    info!("SIGUSR1 received; configuration changes require a Manager-driven daemon restart");
+                    let _ = status_tx.send(DaemonMessage::Status(
+                        "SIGUSR1 ignored: use Save & Apply to reload configuration".to_string(),
+                    ));
+                }
+
                 Some(TimestampedCommand { command, .. }) = hotkeys.rx.recv() => {
                     self.handle_hotkey(&command, &hotkeys.groups, &initial_config, &status_tx)
                         .await;
@@ -270,6 +304,14 @@ impl KwinSession {
 
                 Some(change) = self.owner_changes.next() => {
                     self.handle_owner_change(&change).await;
+                }
+
+                () = sleep_until(reload_at) => {
+                    if self.reload_attempts >= MAX_RELOAD_ATTEMPTS {
+                        bail!("the KWin script did not start after {MAX_RELOAD_ATTEMPTS} attempts");
+                    }
+                    warn!("The KWin script has not started; loading it again");
+                    self.reload_script().await;
                 }
 
                 () = sleep_until(focus_deadline) => {
@@ -297,20 +339,30 @@ impl KwinSession {
                 self.model
                     .set_ignored_pids(ignored_pids(&self.dbus, &owner).await);
                 self.kwin = Some(owner);
-                // A KWin restart loses every script. Hello arrives later through the
-                // normal event path.
-                if let Err(error) = self.scripts.load().await {
-                    error!(
-                        error = format!("{error:#}"),
-                        "Failed to reload the KWin script"
-                    );
-                }
+                self.reload_attempts = 0;
+                self.reload_script().await;
             }
             None => {
                 warn!("KWin left the session bus; waiting for it to return");
                 self.kwin = None;
+                self.reload_at = None;
             }
         }
+    }
+
+    /// Load the script after a KWin restart, which lost it. KWin owns its bus name before
+    /// its scripting interface is ready, so this repeats until `Hello` arrives through the
+    /// normal event path.
+    async fn reload_script(&mut self) {
+        self.reload_attempts += 1;
+        if let Err(error) = self.scripts.load().await {
+            warn!(
+                error = format!("{error:#}"),
+                attempt = self.reload_attempts,
+                "Failed to reload the KWin script"
+            );
+        }
+        self.reload_at = Some(Instant::now() + HELLO_TIMEOUT);
     }
 
     async fn handle_bridge_event(
@@ -360,6 +412,7 @@ impl KwinSession {
         match event {
             BridgeEvent::Hello(hello) => {
                 info!(windows = hello.windows.len(), "KWin script (re)started");
+                self.reload_at = None;
                 self.model.set_scale(xwayland::scale(hello.scale));
                 self.model
                     .replace_windows(hello.windows, hello.active.as_deref());

@@ -22,7 +22,8 @@ Item {
     // Sequence number of the last applied scene; -1 before the first one.
     property real seq: -1
     property bool stopping: false
-    // Preview update cap from the scene; 0 means every source frame.
+    // Preview update cap from the scene; 0 means every source frame. A cap leaks memory in
+    // KWin (see FPS_ENV in mod.rs), so it is only for experiments.
     property int fps: 0
 
     // The highest output scale, which KWin also uses for Xwayland.
@@ -42,6 +43,8 @@ Item {
     // windowsRevision changes whenever the map does.
     property var windowsById: ({})
     property int windowsRevision: 0
+    // The WindowWatcher of each window in windowsById.
+    property var watchersById: ({})
 
     function log(message) {
         console.info("eve-preview-manager:", message);
@@ -79,16 +82,14 @@ Item {
         const id = String(w.internalId);
         windowsById[id] = w;
         windowsRevision++;
-        w.captionNormalChanged.connect(function () {
-            root.sendEvent({ type: "windowChanged", window: root.windowInfo(w) });
-        });
-        w.minimizedChanged.connect(function () {
-            root.sendEvent({ type: "windowChanged", window: root.windowInfo(w) });
-        });
+        watchersById[id] = windowWatcher.createObject(root, { target: w });
     }
 
     function untrack(w) {
-        delete windowsById[String(w.internalId)];
+        const id = String(w.internalId);
+        watchersById[id].destroy();
+        delete watchersById[id];
+        delete windowsById[id];
         windowsRevision++;
     }
 
@@ -244,6 +245,21 @@ Item {
         unloadCall.call();
     }
 
+    // Reports title and minimize changes of one window. The connections belong to the script,
+    // so they go when it is unloaded; handlers connected in JavaScript would outlive it.
+    Component {
+        id: windowWatcher
+
+        Connections {
+            function onCaptionNormalChanged() {
+                root.sendEvent({ type: "windowChanged", window: root.windowInfo(target) });
+            }
+            function onMinimizedChanged() {
+                root.sendEvent({ type: "windowChanged", window: root.windowInfo(target) });
+            }
+        }
+    }
+
     ListModel {
         id: previewModel
     }
@@ -293,6 +309,13 @@ Item {
             onCappedChanged: live = !capped
             onSceneXChanged: settling = false
             onSceneYChanged: settling = false
+            // A window hidden mid-drag gets no release: end the drag at the scene's position.
+            onVisibleChanged: {
+                if (!visible) {
+                    dragging = false;
+                    settling = false;
+                }
+            }
             // The refreshed frame is on screen: drop the source until the next tick.
             onFrameSwapped: {
                 if (capped && live)
@@ -438,6 +461,8 @@ Item {
                     y: model.labelY
                     visible: text !== ""
                     text: model.label
+                    // Labels come from window titles, which must never load as rich text.
+                    textFormat: Text.PlainText
                     color: model.labelColor
                     font.family: model.labelFont
                     font.pixelSize: model.labelSize
