@@ -175,6 +175,47 @@ Item {
         }
     }
 
+    function applyCommands(json) {
+        if (stopping)
+            return;
+        let commands;
+        try {
+            commands = JSON.parse(json);
+        } catch (error) {
+            log("unreadable commands: " + error);
+            return;
+        }
+        for (let i = 0; i < commands.length; i++) {
+            const command = commands[i];
+            if (command.type === "activate")
+                activate(command.id, command.minimize);
+            else
+                log("unknown command: " + command.type);
+        }
+    }
+
+    // Activation is synchronous in KWin 6.8 (Workspace::requestFocus sets the active
+    // window at once, X11 clients included) and unminimizes the window. The other
+    // clients are minimized only once the switch has happened, so a refused activation
+    // never leaves the user without a client.
+    function activate(id, minimize) {
+        const w = windowsById[id];
+        if (!w) {
+            log("activate: unknown window " + id);
+            return;
+        }
+        KWinComponents.Workspace.activeWindow = w;
+        if (KWinComponents.Workspace.activeWindow !== w) {
+            log("activate: KWin refused to activate " + id);
+            return;
+        }
+        for (let i = 0; i < minimize.length; i++) {
+            const other = windowsById[minimize[i]];
+            if (other && other !== w)
+                other.minimized = true;
+        }
+    }
+
     function stop(reason) {
         if (stopping)
             return;
@@ -208,17 +249,32 @@ Item {
             // Set by source damage; a capped tick only refreshes a changed window.
             property bool dirty: true
 
+            // Right-button drag: the window follows the pointer, then stays at the drop
+            // point until EPM's next scene places it (snapped), or until `settle` expires
+            // when EPM keeps it where it is.
+            property bool dragging: false
+            property bool settling: false
+            property real dragX: 0
+            property real dragY: 0
+            // The pointer's offset inside the window when the drag began.
+            property real grabX: 0
+            property real grabY: 0
+            readonly property int sceneX: model.px
+            readonly property int sceneY: model.py
+
             flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.BypassWindowManagerHint
             transientParent: null
             title: root.previewTitle
             color: "transparent"
-            x: model.px
-            y: model.py
+            x: dragging || settling ? dragX : sceneX
+            y: dragging || settling ? dragY : sceneY
             width: model.pw
             height: model.ph
             visible: model.shown
 
             onCappedChanged: live = !capped
+            onSceneXChanged: settling = false
+            onSceneYChanged: settling = false
             // The refreshed frame is on screen: drop the source until the next tick.
             onFrameSwapped: {
                 if (capped && live)
@@ -253,6 +309,56 @@ Item {
                 id: hold
                 interval: 50
                 onTriggered: win.live = !win.capped
+            }
+
+            Timer {
+                id: settle
+                interval: 500
+                onTriggered: win.settling = false
+            }
+
+            // Left click activates the source; right drag moves the preview. Global
+            // pointer positions come from KWin, so the window's own moves do not feed back.
+            MouseArea {
+                anchors.fill: parent
+                z: 1
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                preventStealing: true
+
+                onPressed: function (mouse) {
+                    if (mouse.button !== Qt.RightButton)
+                        return;
+                    const cursor = KWinComponents.Workspace.cursorPos;
+                    win.dragX = win.x;
+                    win.dragY = win.y;
+                    win.grabX = cursor.x - win.x;
+                    win.grabY = cursor.y - win.y;
+                    win.settling = false;
+                    win.dragging = true;
+                }
+                onPositionChanged: function (mouse) {
+                    if (!win.dragging)
+                        return;
+                    const cursor = KWinComponents.Workspace.cursorPos;
+                    win.dragX = cursor.x - win.grabX;
+                    win.dragY = cursor.y - win.grabY;
+                }
+                onReleased: function (mouse) {
+                    if (mouse.button !== Qt.RightButton || !win.dragging)
+                        return;
+                    win.dragging = false;
+                    if (win.dragX === win.sceneX && win.dragY === win.sceneY)
+                        return; // Not moved.
+                    win.settling = true;
+                    settle.restart();
+                    root.sendEvent({ type: "dragEnd", id: win.wid, x: win.dragX, y: win.dragY });
+                }
+                // A grab taken away mid-drag: return to the scene's position.
+                onCanceled: win.dragging = false
+                onClicked: function (mouse) {
+                    if (mouse.button === Qt.LeftButton)
+                        root.sendEvent({ type: "click", id: win.wid, button: "left" });
+                }
             }
 
             Item {
@@ -355,7 +461,8 @@ Item {
         method: "unloadScript"
     }
 
-    // EPM pushes scenes as a D-Bus signal, the only way into a running KWin script.
+    // EPM pushes scenes and commands as D-Bus signals, the only way into a running KWin
+    // script.
     DBus.SignalWatcher {
         service: root.epmService
         path: root.epmPath
@@ -363,6 +470,10 @@ Item {
 
         function dbusScene(json) {
             root.applyScene(json);
+        }
+
+        function dbusCommands(json) {
+            root.applyCommands(json);
         }
     }
 

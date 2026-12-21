@@ -2,18 +2,17 @@ pub(super) mod input;
 pub(super) mod state;
 pub(super) mod window;
 
-use super::source_registry::SourceRegistry;
+use super::source_registry::{SourceKey, SourceRegistry};
 use crate::config::DisplayConfig;
-use x11rb::protocol::xproto::Window;
 
 /// Select every tracked source window that should be minimized after activation.
 /// Preview rendering is intentionally irrelevant; thumbnails are only used later
 /// for optional border cleanup.
-pub(super) fn source_windows_to_minimize(
-    sources: &SourceRegistry,
+pub(in crate::daemon) fn source_windows_to_minimize<K: SourceKey>(
+    sources: &SourceRegistry<K>,
     display_config: &DisplayConfig,
-    activated_window: Window,
-) -> Vec<Window> {
+    activated_window: K,
+) -> Vec<K> {
     sources
         .windows()
         .filter(|&source_window| {

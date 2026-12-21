@@ -72,6 +72,10 @@ impl Bridge {
     /// A new scene for the script.
     #[zbus(signal)]
     async fn scene(emitter: &SignalEmitter<'_>, scene: &str) -> zbus::Result<()>;
+
+    /// One-shot actions for the script, as a JSON array.
+    #[zbus(signal)]
+    async fn commands(emitter: &SignalEmitter<'_>, commands: &str) -> zbus::Result<()>;
 }
 
 /// Send a scene to the KWin instance that owns `kwin`.
@@ -83,6 +87,17 @@ pub(super) async fn emit_scene(
     let emitter =
         SignalEmitter::new(conn, OBJECT_PATH)?.set_destination(BusName::Unique(kwin.as_ref()));
     Bridge::scene(&emitter, scene).await
+}
+
+/// Send one-shot commands to the KWin instance that owns `kwin`.
+pub(super) async fn emit_commands(
+    conn: &Connection,
+    kwin: &UniqueName<'_>,
+    commands: &str,
+) -> zbus::Result<()> {
+    let emitter =
+        SignalEmitter::new(conn, OBJECT_PATH)?.set_destination(BusName::Unique(kwin.as_ref()));
+    Bridge::commands(&emitter, commands).await
 }
 
 #[cfg(test)]

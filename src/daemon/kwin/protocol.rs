@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the script and the daemon stop understanding each other.
-pub(super) const PROTOCOL_VERSION: u32 = 2;
+pub(super) const PROTOCOL_VERSION: u32 = 3;
 
 /// First call from a freshly started script.
 #[derive(Debug, Deserialize)]
@@ -64,6 +64,40 @@ pub(super) enum ScriptEvent {
     SceneApplied {
         seq: u64,
     },
+    /// A click (press and release inside the preview) that was not a drag.
+    Click {
+        id: String,
+        button: MouseButton,
+    },
+    /// The user finished dragging a preview; `x`/`y` is where it was dropped.
+    DragEnd {
+        id: String,
+        x: f64,
+        y: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    #[serde(other)]
+    Other,
+}
+
+/// One-shot actions for the script, sent with the `Commands` signal. Unlike the scene,
+/// they must run once, so they are never part of the state `Hello` returns.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(super) enum Command {
+    /// Activate `id`; once KWin reports it active, minimize `minimize`.
+    Activate { id: String, minimize: Vec<String> },
+}
+
+pub(super) fn commands_json(commands: &[Command]) -> String {
+    serde_json::to_string(commands).expect("commands serialize to JSON")
 }
 
 /// Everything the script should show. Sent whole on every change.
@@ -124,10 +158,10 @@ mod tests {
     #[test]
     fn hello_parses_window_list() {
         let hello: Hello = serde_json::from_str(&format!(
-            r#"{{"protocol":2,"windows":[{WINDOW}],"active":"{{a}}"}}"#
+            r#"{{"protocol":3,"windows":[{WINDOW}],"active":"{{a}}"}}"#
         ))
         .unwrap();
-        assert_eq!(hello.protocol, 2);
+        assert_eq!(hello.protocol, 3);
         assert_eq!(hello.windows.len(), 1);
         assert_eq!(hello.windows[0].caption, "EVE - Pilot");
         assert_eq!(hello.windows[0].kind, WindowKind::X11);
@@ -164,6 +198,34 @@ mod tests {
         let applied: ScriptEvent =
             serde_json::from_str(r#"{"type":"sceneApplied","seq":7}"#).unwrap();
         assert!(matches!(applied, ScriptEvent::SceneApplied { seq: 7 }));
+    }
+
+    #[test]
+    fn input_events_parse() {
+        let click: ScriptEvent =
+            serde_json::from_str(r#"{"type":"click","id":"{a}","button":"left"}"#).unwrap();
+        assert!(matches!(
+            click,
+            ScriptEvent::Click {
+                button: MouseButton::Left,
+                ..
+            }
+        ));
+        let drag: ScriptEvent =
+            serde_json::from_str(r#"{"type":"dragEnd","id":"{a}","x":12,"y":-4}"#).unwrap();
+        assert!(matches!(drag, ScriptEvent::DragEnd { x, y, .. } if x == 12.0 && y == -4.0));
+    }
+
+    #[test]
+    fn commands_serialize_with_type_tags() {
+        let json = commands_json(&[Command::Activate {
+            id: "{a}".into(),
+            minimize: vec!["{b}".into()],
+        }]);
+        assert_eq!(
+            json,
+            r#"[{"type":"activate","id":"{a}","minimize":["{b}"]}]"#
+        );
     }
 
     #[test]
