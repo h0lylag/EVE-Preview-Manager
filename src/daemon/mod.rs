@@ -8,7 +8,9 @@ mod dispatcher;
 mod focus;
 pub mod font;
 mod group_drag;
+mod kwin;
 mod main_loop;
+mod manager_link;
 
 pub mod handlers;
 mod overlay;

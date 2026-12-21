@@ -919,6 +919,7 @@ dependencies = [
  "flate2",
  "fontconfig",
  "fontdue",
+ "futures-lite",
  "ipc-channel",
  "jiff",
  "ksni",
@@ -932,6 +933,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x11rb 0.14.0",
+ "zbus",
 ]
 
 [[package]]

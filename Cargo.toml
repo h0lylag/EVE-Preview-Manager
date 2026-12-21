@@ -33,6 +33,9 @@ jiff = { version = "1.1.1", default-features = false, features = ["tz-system", "
 flate2 = "1.1.10"
 tar = "0.4.46"
 tempfile = "3.27.0"
+# Already in the tree through ksni; used directly by the KWin preview backend.
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 x11rb = { version = "0.14.0", features = ["xtest"] }

@@ -1,0 +1,354 @@
+//! KWin preview backend (prototype, Plasma 6 Wayland sessions only).
+//!
+//! KWin draws the previews inside a QML script that this module generates and loads.
+//! The daemon keeps every decision; the script reports windows and applies scenes.
+//! See `docs/kwin-previews-plan.md`.
+
+mod bridge;
+mod protocol;
+mod script;
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use futures_lite::StreamExt;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, error, info, warn};
+use zbus::Connection;
+use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
+use zbus::names::{BusName, OwnedUniqueName};
+
+use crate::common::ipc::{ConfigMessage, DaemonMessage};
+
+use super::manager_link::{self, DaemonControlMessage, ManagerLink};
+use bridge::{Bridge, BridgeEvent};
+use protocol::{Scene, ScriptEvent, WindowInfo};
+use script::ScriptLoader;
+
+/// Selects the preview backend for this prototype; there is no profile setting yet.
+const BACKEND_ENV: &str = "EPM_PREVIEW_BACKEND";
+const KWIN_SERVICE: &str = "org.kde.KWin";
+/// How long a freshly loaded script has to call `Hello`.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Scenes awaiting `sceneApplied`, kept only to log round-trip times.
+const MAX_PENDING_SCENES: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestedBackend {
+    X11,
+    KWin,
+}
+
+/// Read `EPM_PREVIEW_BACKEND`. Unset or unknown values mean X11.
+pub(super) fn requested_backend() -> RequestedBackend {
+    let value = std::env::var(BACKEND_ENV).ok();
+    let backend = parse_backend(value.as_deref());
+    if let Some(value) = value.as_deref()
+        && backend == RequestedBackend::X11
+        && !value.eq_ignore_ascii_case("x11")
+    {
+        warn!(value, "Unknown {BACKEND_ENV} value; using X11");
+    }
+    backend
+}
+
+fn parse_backend(value: Option<&str>) -> RequestedBackend {
+    match value {
+        Some(value) if value.eq_ignore_ascii_case("kwin") => RequestedBackend::KWin,
+        _ => RequestedBackend::X11,
+    }
+}
+
+/// A running KWin backend: bus connection, loaded script and window table.
+pub(super) struct KwinSession {
+    conn: Connection,
+    scripts: ScriptLoader,
+    events: mpsc::Receiver<BridgeEvent>,
+    owner_changes: NameOwnerChangedStream,
+    /// Current owner of `org.kde.KWin`; scenes are addressed to it.
+    kwin: Option<OwnedUniqueName>,
+    scene_tx: watch::Sender<String>,
+    seq: u64,
+    pending: VecDeque<(u64, Instant)>,
+    windows: HashMap<String, WindowInfo>,
+}
+
+/// Check the session, connect to KWin and start the script.
+///
+/// Fails, after cleaning up, when this is not a Plasma Wayland session or the script does
+/// not call `Hello` in time; the caller then falls back to X11.
+pub(super) async fn start() -> Result<KwinSession> {
+    let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    if session_type != "wayland" {
+        bail!("not a Wayland session (XDG_SESSION_TYPE={session_type:?})");
+    }
+
+    let conn = Connection::session()
+        .await
+        .context("cannot connect to the session bus")?;
+    let dbus = DBusProxy::new(&conn)
+        .await
+        .context("cannot create a proxy for the bus daemon")?;
+    let kwin = dbus
+        .get_name_owner(BusName::try_from(KWIN_SERVICE)?)
+        .await
+        .context("KWin is not on the session bus")?;
+    log_kwin_version(&conn).await;
+
+    let (events_tx, events) = mpsc::channel(256);
+    let (scene_tx, scene_rx) = watch::channel(Scene { seq: 0 }.to_json());
+    conn.object_server()
+        .at(bridge::OBJECT_PATH, Bridge::new(events_tx, scene_rx))
+        .await
+        .context("cannot serve the KWin bridge object")?;
+    // Subscribe before loading, so a KWin restart during startup is not missed.
+    let owner_changes = dbus
+        .receive_name_owner_changed_with_args(&[(0, KWIN_SERVICE)])
+        .await
+        .context("cannot watch KWin's bus name")?;
+
+    let service = conn
+        .unique_name()
+        .context("session bus connection has no unique name")?
+        .to_string();
+    let scripts = ScriptLoader::new(&conn, service).await?;
+
+    let mut session = KwinSession {
+        conn,
+        scripts,
+        events,
+        owner_changes,
+        kwin: Some(kwin),
+        scene_tx,
+        seq: 0,
+        pending: VecDeque::new(),
+        windows: HashMap::new(),
+    };
+    if let Err(error) = session.load_and_greet().await {
+        session.scripts.unload().await;
+        return Err(error);
+    }
+    Ok(session)
+}
+
+/// Run the KWin backend until the Manager shuts it down, then unload the script.
+pub(super) async fn run(mut session: KwinSession, link: ManagerLink) -> Result<()> {
+    let result = session.event_loop(link).await;
+    session.scripts.unload().await;
+    result
+}
+
+impl KwinSession {
+    /// Load the script and wait for its `Hello`.
+    async fn load_and_greet(&mut self) -> Result<()> {
+        self.scripts.load().await?;
+        let started = Instant::now();
+        let deadline = tokio::time::sleep(HELLO_TIMEOUT);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                () = &mut deadline => bail!(
+                    "the KWin script did not start within {}s; check `journalctl --user -b -g eve-preview-manager`",
+                    HELLO_TIMEOUT.as_secs()
+                ),
+                event = self.events.recv() => match event {
+                    Some(BridgeEvent::Hello(hello)) => {
+                        info!(
+                            elapsed_ms = started.elapsed().as_millis(),
+                            windows = hello.windows.len(),
+                            "KWin script started"
+                        );
+                        self.replace_windows(hello.windows);
+                        self.publish_scene().await;
+                        return Ok(());
+                    }
+                    Some(BridgeEvent::Event(event)) => {
+                        debug!(?event, "Ignoring KWin script event before Hello");
+                    }
+                    None => bail!("KWin bridge closed during startup"),
+                },
+            }
+        }
+    }
+
+    async fn event_loop(&mut self, link: ManagerLink) -> Result<()> {
+        let ManagerLink {
+            config_rx,
+            status_tx,
+            initial_config: _,
+        } = link;
+        let mut control = manager_link::spawn_config_bridge(config_rx);
+        let mut heartbeat = tokio::time::interval(manager_link::HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        info!("KWin preview backend running");
+        loop {
+            tokio::select! {
+                biased;
+
+                msg = control.recv() => match msg {
+                    None | Some(DaemonControlMessage::ManagerDisconnected) => {
+                        info!("Manager IPC disconnected - shutting down daemon");
+                        return Ok(());
+                    }
+                    Some(DaemonControlMessage::Config(ConfigMessage::Shutdown)) => {
+                        info!("Graceful shutdown requested by Manager");
+                        return Ok(());
+                    }
+                    Some(DaemonControlMessage::Config(ConfigMessage::InitialConfig(_))) => {
+                        bail!("Received InitialConfig after daemon initialization");
+                    }
+                    Some(DaemonControlMessage::Config(ConfigMessage::ThumbnailMoves { updates })) => {
+                        debug!(update_count = updates.len(), "Ignoring thumbnail moves (not implemented for KWin yet)");
+                    }
+                },
+
+                _ = heartbeat.tick() => {
+                    if let Err(e) = status_tx.send(DaemonMessage::Heartbeat) {
+                        error!(error = %e, "Failed to send heartbeat to Manager");
+                    }
+                }
+
+                Some(change) = self.owner_changes.next() => {
+                    self.handle_owner_change(&change).await;
+                }
+
+                Some(event) = self.events.recv() => {
+                    self.handle_bridge_event(event).await;
+                }
+            }
+        }
+    }
+
+    async fn handle_owner_change(&mut self, change: &zbus::fdo::NameOwnerChanged) {
+        let Ok(args) = change.args() else {
+            warn!("Unreadable NameOwnerChanged signal for KWin");
+            return;
+        };
+        match args.new_owner().as_ref() {
+            Some(owner) => {
+                info!(owner = %owner, "KWin appeared on the session bus; reloading the script");
+                self.kwin = Some(owner.to_owned().into());
+                self.windows.clear();
+                // A KWin restart loses every script. Hello arrives later through the
+                // normal event path.
+                if let Err(error) = self.scripts.load().await {
+                    error!(
+                        error = format!("{error:#}"),
+                        "Failed to reload the KWin script"
+                    );
+                }
+            }
+            None => {
+                warn!("KWin left the session bus; waiting for it to return");
+                self.kwin = None;
+            }
+        }
+    }
+
+    async fn handle_bridge_event(&mut self, event: BridgeEvent) {
+        match event {
+            BridgeEvent::Hello(hello) => {
+                info!(windows = hello.windows.len(), "KWin script (re)started");
+                self.replace_windows(hello.windows);
+                self.publish_scene().await;
+            }
+            BridgeEvent::Event(ScriptEvent::WindowAdded { window }) => {
+                debug!(id = %window.id, caption = %window.caption, "KWin window added");
+                self.windows.insert(window.id.clone(), window);
+                self.publish_scene().await;
+            }
+            BridgeEvent::Event(ScriptEvent::WindowRemoved { id }) => {
+                if let Some(window) = self.windows.remove(&id) {
+                    debug!(id = %id, caption = %window.caption, "KWin window removed");
+                    self.publish_scene().await;
+                }
+            }
+            BridgeEvent::Event(ScriptEvent::SceneApplied { seq }) => {
+                if let Some(index) = self.pending.iter().position(|(s, _)| *s == seq) {
+                    let (_, sent) = self.pending.remove(index).expect("index is in range");
+                    debug!(
+                        seq,
+                        round_trip_us = sent.elapsed().as_micros(),
+                        "KWin script applied scene"
+                    );
+                }
+                // Older scenes were superseded; the script ignores them.
+                self.pending.retain(|(s, _)| *s > seq);
+            }
+        }
+    }
+
+    fn replace_windows(&mut self, windows: Vec<WindowInfo>) {
+        self.windows = windows
+            .into_iter()
+            .map(|window| (window.id.clone(), window))
+            .collect();
+        for window in self.windows.values() {
+            debug!(id = %window.id, caption = %window.caption, "KWin window");
+        }
+    }
+
+    /// Bump the sequence number and push the scene to the script.
+    async fn publish_scene(&mut self) {
+        self.seq += 1;
+        let json = Scene { seq: self.seq }.to_json();
+        self.scene_tx.send_replace(json.clone());
+
+        let Some(kwin) = &self.kwin else {
+            return; // The script fetches the latest scene with Hello once KWin is back.
+        };
+        if let Err(error) = bridge::emit_scene(&self.conn, kwin, &json).await {
+            warn!(error = %error, "Failed to send a scene to the KWin script");
+            return;
+        }
+        if self.pending.len() == MAX_PENDING_SCENES {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((self.seq, Instant::now()));
+    }
+}
+
+/// Log the running KWin version from its support information. Best effort.
+async fn log_kwin_version(conn: &Connection) {
+    let reply = conn
+        .call_method(
+            Some(KWIN_SERVICE),
+            "/KWin",
+            Some("org.kde.KWin"),
+            "supportInformation",
+            &(),
+        )
+        .await;
+    let version = reply
+        .ok()
+        .and_then(|message| message.body().deserialize::<String>().ok())
+        .and_then(|info| {
+            info.lines()
+                .find_map(|line| line.strip_prefix("KWin version: ").map(str::to_owned))
+        });
+    match version {
+        Some(version) => info!(version = %version, "Connected to KWin"),
+        None => warn!("Could not read the KWin version"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_defaults_to_x11() {
+        assert_eq!(parse_backend(None), RequestedBackend::X11);
+        assert_eq!(parse_backend(Some("")), RequestedBackend::X11);
+        assert_eq!(parse_backend(Some("x11")), RequestedBackend::X11);
+        assert_eq!(parse_backend(Some("wayland")), RequestedBackend::X11);
+    }
+
+    #[test]
+    fn backend_kwin_is_case_insensitive() {
+        assert_eq!(parse_backend(Some("kwin")), RequestedBackend::KWin);
+        assert_eq!(parse_backend(Some("KWin")), RequestedBackend::KWin);
+    }
+}
