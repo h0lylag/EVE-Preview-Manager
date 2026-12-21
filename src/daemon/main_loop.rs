@@ -14,16 +14,16 @@ use crate::common::constants::eve;
 use crate::common::ipc::{ConfigMessage, DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::SourceIdentity;
 use crate::config::DaemonConfig;
-use crate::config::profile::LoggedOutUnidentifiedCycleMode;
-use crate::input::listener::{self, CycleCommand, TimestampedCommand};
+use crate::input::listener::{CycleCommand, TimestampedCommand};
 use crate::x11::{AppContext, CachedAtoms};
 use ipc_channel::ipc::{IpcReceiver, IpcSender};
 
 use super::activation::{self, ActivationOrigin};
-use super::cycle_state::{CycleActivation, CycleState, LoggedOutCycling};
+use super::cycle_state::{CycleActivation, CycleState};
 use super::dispatcher::{EventContext, handle_event};
 use super::font;
 use super::group_drag::GroupDragState;
+use super::hotkeys;
 use super::manager_link::{self, DaemonControlMessage};
 use super::session_state::SessionState;
 use super::source_registry::SourceRegistry;
@@ -31,17 +31,9 @@ use super::thumbnail::Thumbnail;
 
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
-use std::thread::JoinHandle;
 use x11rb::rust_connection::RustConnection;
 
-use crate::input::backend::AllowedWindows;
-
-struct HotkeyResources {
-    #[allow(dead_code)]
-    handle: Option<Vec<JoinHandle<()>>>,
-    rx: mpsc::Receiver<TimestampedCommand>,
-    groups: HashMap<crate::config::HotkeyBinding, Vec<SourceIdentity>>,
-}
+use crate::input::backend::{AllowedWindows, FocusGate};
 
 struct DaemonResources<'a> {
     config: DaemonConfig,
@@ -269,194 +261,6 @@ fn initialize_state(
     let cycle_state = CycleState::new(daemon_config.profile.cycle_groups.clone());
 
     Ok((daemon_config, config, session_state, cycle_state))
-}
-
-fn cycle_hotkeys(
-    profile: &crate::config::profile::Profile,
-) -> Vec<(CycleCommand, crate::config::HotkeyBinding)> {
-    let mut cycle_hotkeys: Vec<(CycleCommand, crate::config::HotkeyBinding)> = profile
-        .cycle_groups
-        .iter()
-        .flat_map(|g| {
-            let mut hotkeys = Vec::new();
-            if let Some(fwd) = &g.hotkey_forward {
-                hotkeys.push((CycleCommand::Forward(g.name.clone()), fwd.clone()));
-            }
-            if let Some(bwd) = &g.hotkey_backward {
-                hotkeys.push((CycleCommand::Backward(g.name.clone()), bwd.clone()));
-            }
-            hotkeys
-        })
-        .collect();
-
-    if let Some(fwd) = &profile.hotkey_logged_out_unidentified_cycle_forward {
-        cycle_hotkeys.push((CycleCommand::LoggedOutUnidentifiedForward, fwd.clone()));
-    }
-    if let Some(bwd) = &profile.hotkey_logged_out_unidentified_cycle_backward {
-        cycle_hotkeys.push((CycleCommand::LoggedOutUnidentifiedBackward, bwd.clone()));
-    }
-
-    cycle_hotkeys
-}
-
-fn setup_hotkeys(daemon_config: &DaemonConfig, allowed_windows: AllowedWindows) -> HotkeyResources {
-    // Create channel for hotkey thread → main loop
-    let (hotkey_tx, hotkey_rx) = mpsc::channel(32);
-
-    // Build direct-source hotkey listener list from all EVE character hotkeys.
-    // This ensures detached characters still have their hotkeys registered.
-    let mut source_hotkeys: Vec<_> = daemon_config
-        .profile
-        .character_hotkeys
-        .values()
-        .cloned()
-        .collect();
-
-    let profile_hotkeys: Vec<_> = daemon_config.profile_hotkeys.keys().cloned().collect();
-
-    // Group typed sources by hotkey binding so one key can rotate through every
-    // EVE character or custom source assigned to it.
-    let mut hotkey_groups: HashMap<crate::config::HotkeyBinding, Vec<SourceIdentity>> =
-        HashMap::new();
-
-    // Iterate over ALL defined character hotkeys, not just those in the cycle group.
-    // This allows characters outside the cycle group to still be activated via hotkey.
-    for (char_name, binding) in &daemon_config.profile.character_hotkeys {
-        hotkey_groups
-            .entry(binding.clone())
-            .or_default()
-            .push(SourceIdentity::eve(char_name.clone()));
-    }
-
-    // Include Custom Source hotkeys in the groups
-    for rule in &daemon_config.profile.custom_windows {
-        if let Some(binding) = &rule.hotkey {
-            hotkey_groups
-                .entry(binding.clone())
-                .or_default()
-                .push(SourceIdentity::custom(rule.alias.clone()));
-
-            source_hotkeys.push(binding.clone());
-        }
-    }
-
-    debug!(
-        unique_hotkeys = hotkey_groups.len(),
-        cycle_groups = daemon_config.profile.cycle_groups.len(),
-        "Built direct-source hotkey groups"
-    );
-
-    // Debug: log each hotkey group
-    for (binding, sources) in &hotkey_groups {
-        debug!(
-            binding = %binding.display_name(),
-            sources = ?sources,
-            "Hotkey group registered"
-        );
-    }
-
-    // Spawn hotkey listener (start if any hotkeys configured: cycle or direct-source)
-    let cycle_hotkeys = cycle_hotkeys(&daemon_config.profile);
-
-    let has_cycle_keys = !cycle_hotkeys.is_empty();
-    let has_direct_source_hotkeys = !source_hotkeys.is_empty();
-    let _has_profile_hotkeys = !profile_hotkeys.is_empty();
-    let has_profile_hotkeys = !profile_hotkeys.is_empty();
-    let has_skip_key = daemon_config.profile.hotkey_toggle_skip.is_some();
-    let has_toggle_previews_key = daemon_config.profile.hotkey_toggle_previews.is_some();
-
-    let hotkey_handle = if has_cycle_keys
-        || has_direct_source_hotkeys
-        || has_profile_hotkeys
-        || has_skip_key
-        || has_toggle_previews_key
-    {
-        // Select backend based on functionality
-        use crate::config::HotkeyBackendType;
-        use crate::input::backend::{HotkeyBackend, HotkeyConfiguration};
-
-        let hotkey_config = HotkeyConfiguration {
-            cycle_hotkeys,
-            character_hotkeys: source_hotkeys.clone(),
-            profile_hotkeys: profile_hotkeys.clone(),
-            toggle_skip_key: daemon_config.profile.hotkey_toggle_skip.clone(),
-            toggle_previews_key: daemon_config.profile.hotkey_toggle_previews.clone(),
-        };
-
-        match daemon_config.profile.hotkey_backend {
-            HotkeyBackendType::X11 => {
-                debug!("Using X11 hotkey backend");
-                match crate::input::x11_backend::X11Backend::spawn(
-                    hotkey_tx,
-                    hotkey_config,
-                    daemon_config.profile.hotkey_input_device.clone(),
-                    daemon_config.profile.hotkey_require_eve_focus,
-                    allowed_windows.clone(),
-                ) {
-                    Ok(handle) => {
-                        debug!(
-                            enabled = true,
-                            backend = "x11",
-                            has_cycle_keys = has_cycle_keys,
-                            has_direct_source_hotkeys = has_direct_source_hotkeys,
-                            has_profile_hotkeys = has_profile_hotkeys,
-                            has_skip_key = has_skip_key,
-                            has_toggle_previews_key = has_toggle_previews_key,
-                            "Hotkey support enabled"
-                        );
-                        Some(handle)
-                    }
-                    Err(e) => {
-                        error!(error = %e, backend = "x11", "Failed to start hotkey listener");
-                        None
-                    }
-                }
-            }
-            HotkeyBackendType::Evdev => {
-                info!("Using evdev hotkey backend (requires input group membership)");
-                if !crate::input::evdev_backend::EvdevBackend::is_available() {
-                    listener::print_permission_error();
-                    None
-                } else {
-                    match crate::input::evdev_backend::EvdevBackend::spawn(
-                        hotkey_tx,
-                        hotkey_config,
-                        daemon_config.profile.hotkey_input_device.clone(),
-                        daemon_config.profile.hotkey_require_eve_focus,
-                        allowed_windows.clone(),
-                    ) {
-                        Ok(handle) => {
-                            debug!(
-                                enabled = true,
-                                backend = "evdev",
-                                has_cycle_keys = has_cycle_keys,
-                                has_direct_source_hotkeys = has_direct_source_hotkeys,
-                                has_profile_hotkeys = has_profile_hotkeys,
-                                has_skip_key = has_skip_key,
-                                has_toggle_previews_key = has_toggle_previews_key,
-                                "Hotkey support enabled"
-                            );
-                            Some(handle)
-                        }
-                        Err(e) => {
-                            error!(error = %e, backend = "evdev", "Failed to start hotkey listener");
-                            listener::print_permission_error();
-                            None
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        info!("No hotkeys configured - hotkey support disabled");
-        None
-    };
-
-    HotkeyResources {
-        handle: hotkey_handle,
-        rx: hotkey_rx,
-        groups: hotkey_groups,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -872,7 +676,10 @@ async fn run_x11_daemon(x11: X11Init, link: manager_link::ManagerLink) -> Result
 
     // 4. Setup Hotkeys
     let allowed_windows = Arc::new(RwLock::new(HashSet::new()));
-    let hotkeys = setup_hotkeys(&daemon_config, allowed_windows.clone());
+    let hotkeys = hotkeys::setup(
+        &daemon_config,
+        FocusGate::TrackedWindows(allowed_windows.clone()),
+    );
 
     // 5. Initialize Font Renderer
     // This depends on config so it runs after config load
@@ -955,93 +762,20 @@ fn handle_cycle_command<'a>(
     status_tx: &IpcSender<DaemonMessage>,
     hotkey_groups: &HashMap<crate::config::HotkeyBinding, Vec<SourceIdentity>>,
 ) -> Option<CycleActivation> {
-    let logged_out = if resources.config.profile.hotkey_logged_out_cycle {
-        LoggedOutCycling::IncludeRemembered
-    } else {
-        LoggedOutCycling::LiveOnly
-    };
-    let append_unidentified = resources
-        .config
-        .profile
-        .hotkey_logged_out_unidentified_cycle_mode
-        == LoggedOutUnidentifiedCycleMode::AppendToGroups;
-
     match command {
-        CycleCommand::Forward(group) => {
-            if append_unidentified {
-                resources.cycle.cycle_forward_with_unidentified(
-                    &resources.sources,
-                    group,
-                    logged_out,
-                    resources.config.profile.hotkey_cycle_reset_index,
-                )
-            } else {
-                resources.cycle.cycle_forward(
-                    &resources.sources,
-                    group,
-                    logged_out,
-                    resources.config.profile.hotkey_cycle_reset_index,
-                )
-            }
-        }
-        CycleCommand::Backward(group) => {
-            if append_unidentified {
-                resources.cycle.cycle_backward_with_unidentified(
-                    &resources.sources,
-                    group,
-                    logged_out,
-                    resources.config.profile.hotkey_cycle_reset_index,
-                )
-            } else {
-                resources.cycle.cycle_backward(
-                    &resources.sources,
-                    group,
-                    logged_out,
-                    resources.config.profile.hotkey_cycle_reset_index,
-                )
-            }
-        }
-        CycleCommand::LoggedOutUnidentifiedForward => resources
-            .cycle
-            .cycle_unidentified_logged_out_forward(&resources.sources),
-        CycleCommand::LoggedOutUnidentifiedBackward => resources
-            .cycle
-            .cycle_unidentified_logged_out_backward(&resources.sources),
-        CycleCommand::CharacterHotkey(binding) => {
-            debug!(binding = %binding.display_name(), "Received direct-source hotkey command");
-
-            // Find the group of typed sources sharing this hotkey.
-            if let Some(source_group) = hotkey_groups.get(binding) {
-                debug!(
-                    binding = %binding.display_name(),
-                    group = ?source_group,
-                    "Found hotkey group"
-                );
-
-                // Delegate logic to CycleState
-                resources
-                    .cycle
-                    .activate_next_in_group(&resources.sources, source_group, logged_out)
-            } else {
-                warn!(
-                    binding = %binding.display_name(),
-                    available_groups = hotkey_groups.len(),
-                    "Direct-source hotkey binding not found in groups - this shouldn't happen!"
-                );
-                None
-            }
-        }
+        CycleCommand::Forward(_)
+        | CycleCommand::Backward(_)
+        | CycleCommand::LoggedOutUnidentifiedForward
+        | CycleCommand::LoggedOutUnidentifiedBackward
+        | CycleCommand::CharacterHotkey(_) => hotkeys::cycle_target(
+            command,
+            &mut resources.cycle,
+            &resources.sources,
+            &resources.config.profile,
+            hotkey_groups,
+        ),
         CycleCommand::ProfileHotkey(binding) => {
-            info!(binding = %binding.display_name(), "Received profile switch hotkey");
-
-            if let Some(profile_name) = resources.config.profile_hotkeys.get(binding) {
-                info!(target_profile = %profile_name, "Requesting profile switch via IPC");
-                if let Err(e) =
-                    status_tx.send(DaemonMessage::RequestProfileSwitch(profile_name.clone()))
-                {
-                    error!(error = %e, "Failed to send profile switch request to Manager");
-                }
-            }
+            hotkeys::request_profile_switch(&resources.config, binding, status_tx);
             None
         }
         CycleCommand::ToggleSkip => {
@@ -1099,67 +833,13 @@ mod tests {
     //! Run display tests serially on isolated Xvfb with EPM_X11_TESTS=1 and an outer timeout.
     use super::*;
     use crate::common::types::{Dimensions, PreviewMode};
-    use crate::config::profile::{CycleSlot, Profile};
+    use crate::config::profile::{CycleSlot, LoggedOutUnidentifiedCycleMode, Profile};
+    use crate::daemon::cycle_state::LoggedOutCycling;
     use crate::daemon::font::FontRenderer;
     use crate::daemon::source_registry::TrackedSource;
     use crate::x11::CachedFormats;
     use ipc_channel::ipc;
     use x11rb::wrapper::ConnectionExt as _;
-
-    #[test]
-    fn unidentified_hotkeys_are_registered_in_both_modes() {
-        use crate::config::HotkeyBinding;
-        for mode in [
-            LoggedOutUnidentifiedCycleMode::SeparateHotkeys,
-            LoggedOutUnidentifiedCycleMode::AppendToGroups,
-        ] {
-            let mut profile = Profile {
-                hotkey_logged_out_unidentified_cycle_mode: mode,
-                hotkey_logged_out_unidentified_cycle_forward: Some(HotkeyBinding::new(
-                    16, false, false, false, false,
-                )),
-                hotkey_logged_out_unidentified_cycle_backward: Some(HotkeyBinding::new(
-                    17, false, false, false, false,
-                )),
-                ..Profile::default()
-            };
-            profile.cycle_groups[0].hotkey_forward =
-                Some(HotkeyBinding::new(18, false, false, false, false));
-            let keys = cycle_hotkeys(&profile);
-            assert_eq!(keys.len(), 3);
-            assert!(
-                matches!(&keys[0].0, CycleCommand::Forward(name) if name == &profile.cycle_groups[0].name)
-            );
-            assert!(matches!(
-                keys[1].0,
-                CycleCommand::LoggedOutUnidentifiedForward
-            ));
-            assert_eq!(
-                Some(&keys[1].1),
-                profile
-                    .hotkey_logged_out_unidentified_cycle_forward
-                    .as_ref()
-            );
-            assert!(matches!(
-                keys[2].0,
-                CycleCommand::LoggedOutUnidentifiedBackward
-            ));
-            assert_eq!(
-                Some(&keys[2].1),
-                profile
-                    .hotkey_logged_out_unidentified_cycle_backward
-                    .as_ref()
-            );
-            profile.hotkey_logged_out_unidentified_cycle_forward = None;
-            let keys = cycle_hotkeys(&profile);
-            assert_eq!(keys.len(), 2);
-            assert_eq!(keys[1].0, CycleCommand::LoggedOutUnidentifiedBackward);
-            profile.hotkey_logged_out_unidentified_cycle_backward = None;
-            assert_eq!(cycle_hotkeys(&profile).len(), 1);
-            profile.cycle_groups[0].hotkey_forward = None;
-            assert!(cycle_hotkeys(&profile).is_empty());
-        }
-    }
 
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]

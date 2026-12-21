@@ -10,6 +10,8 @@ mod protocol;
 mod script;
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -23,7 +25,10 @@ use zbus::names::{BusName, OwnedUniqueName};
 
 use crate::common::ipc::{ConfigMessage, DaemonMessage, ThumbnailSpatialUpdate};
 use crate::config::DaemonConfig;
+use crate::input::backend::FocusGate;
+use crate::input::listener::{CycleCommand, TimestampedCommand};
 
+use super::hotkeys::{self, HotkeyGroups};
 use super::manager_link::{self, DaemonControlMessage, ManagerLink};
 use bridge::{Bridge, BridgeEvent};
 use model::Model;
@@ -98,6 +103,9 @@ pub(super) struct KwinSession {
     model: Model,
     /// Previews of the last published scene, to skip publishing unchanged ones.
     last_previews: Option<Vec<protocol::PreviewScene>>,
+    /// Whether a source is active, shared with the hotkey listener so it can hand keys
+    /// back to other applications.
+    source_focused: Arc<AtomicBool>,
 }
 
 /// Check the session, connect to KWin and start the script.
@@ -154,6 +162,7 @@ pub(super) async fn start(config: &DaemonConfig) -> Result<KwinSession> {
         pending: VecDeque::new(),
         model,
         last_previews: None,
+        source_focused: Arc::default(),
     };
     if let Err(error) = session.load_and_greet().await {
         session.scripts.unload().await;
@@ -206,11 +215,17 @@ impl KwinSession {
         let ManagerLink {
             config_rx,
             status_tx,
-            initial_config: _,
+            initial_config,
         } = link;
         let mut control = manager_link::spawn_config_bridge(config_rx);
         let mut heartbeat = tokio::time::interval(manager_link::HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        self.update_focus_flag();
+        let mut hotkeys = hotkeys::setup(
+            &initial_config,
+            FocusGate::Flag(Arc::clone(&self.source_focused)),
+        );
 
         info!("KWin preview backend running");
         // Sources first seen while the script started.
@@ -244,6 +259,11 @@ impl KwinSession {
                     if let Err(e) = status_tx.send(DaemonMessage::Heartbeat) {
                         error!(error = %e, "Failed to send heartbeat to Manager");
                     }
+                }
+
+                Some(TimestampedCommand { command, .. }) = hotkeys.rx.recv() => {
+                    self.handle_hotkey(&command, &hotkeys.groups, &initial_config, &status_tx)
+                        .await;
                 }
 
                 Some(change) = self.owner_changes.next() => {
@@ -297,7 +317,37 @@ impl KwinSession {
         status_tx: &IpcSender<DaemonMessage>,
     ) {
         self.dispatch_bridge_event(event, status_tx).await;
+        self.update_focus_flag();
         send_positions(status_tx, self.model.take_updates());
+    }
+
+    fn update_focus_flag(&self) {
+        self.source_focused
+            .store(self.model.source_focused(), Ordering::Relaxed);
+    }
+
+    async fn handle_hotkey(
+        &mut self,
+        command: &CycleCommand,
+        groups: &HotkeyGroups,
+        config: &DaemonConfig,
+        status_tx: &IpcSender<DaemonMessage>,
+    ) {
+        // The X11 listener already checked the shared flag; evdev has no focus check.
+        if config.profile.hotkey_require_eve_focus && !self.model.source_focused() {
+            info!(?command, "Hotkey ignored: no tracked source is active");
+            return;
+        }
+        debug!(?command, "Received hotkey command");
+        if let CycleCommand::ProfileHotkey(binding) = command {
+            hotkeys::request_profile_switch(config, binding, status_tx);
+            return;
+        }
+        if let Some(command) = self.model.hotkey(command, groups) {
+            self.send_commands(&[command]).await;
+        }
+        // Skip marks and the previews toggle change the scene.
+        self.publish_scene().await;
     }
 
     async fn dispatch_bridge_event(
@@ -328,6 +378,10 @@ impl KwinSession {
                     self.send_commands(&[command]).await;
                 }
                 return; // The scene follows the activation KWin reports back.
+            }
+            BridgeEvent::Event(ScriptEvent::ActivateDone { id }) => {
+                self.model.activation_done(&id);
+                return; // Only the cycle position changed.
             }
             BridgeEvent::Event(ScriptEvent::DragEnd { id, x, y }) => {
                 if let Some(update) = self.model.drag_end(&id, x, y) {
@@ -375,14 +429,16 @@ impl KwinSession {
         self.pending.push_back((self.seq, Instant::now()));
     }
 
-    async fn send_commands(&self, commands: &[Command]) {
+    async fn send_commands(&mut self, commands: &[Command]) {
         let Some(kwin) = &self.kwin else {
             debug!("KWin is away; dropping script commands");
+            self.model.cancel_activation();
             return;
         };
         let json = protocol::commands_json(commands);
         if let Err(error) = bridge::emit_commands(&self.conn, kwin, &json).await {
             warn!(error = %error, "Failed to send commands to the KWin script");
+            self.model.cancel_activation();
         }
     }
 }

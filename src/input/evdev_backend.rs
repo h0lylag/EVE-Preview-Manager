@@ -24,9 +24,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::common::constants::{input, paths, permissions};
-use crate::input::backend::{
-    AllowedWindows, BackendCapabilities, HotkeyBackend, HotkeyConfiguration,
-};
+use crate::input::backend::{BackendCapabilities, FocusGate, HotkeyBackend, HotkeyConfiguration};
 use crate::input::device_detection;
 use crate::input::listener::{CycleCommand, TimestampedCommand};
 
@@ -112,7 +110,7 @@ impl HotkeyBackend for EvdevBackend {
         config: HotkeyConfiguration,
         selected_device_id: Option<String>,
         require_eve_focus: bool,
-        _allowed_windows: AllowedWindows,
+        _focus_gate: FocusGate,
     ) -> Result<Vec<JoinHandle<()>>> {
         spawn_listener_impl(sender, config, selected_device_id, require_eve_focus)
     }

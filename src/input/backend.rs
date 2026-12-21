@@ -43,6 +43,16 @@ pub struct HotkeyConfiguration {
 /// Thread-safe set of allowed active window IDs (tracked clients)
 pub type AllowedWindows = std::sync::Arc<std::sync::RwLock<std::collections::HashSet<u32>>>;
 
+/// How a backend tells whether a tracked client has focus, for "require EVE focus".
+#[derive(Debug, Clone)]
+pub enum FocusGate {
+    /// Compare X11 input focus with the tracked windows and their descendants.
+    TrackedWindows(AllowedWindows),
+    /// The daemon follows focus itself and keeps this flag current (KWin previews, where
+    /// clients have no X11 window ids).
+    Flag(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
 /// Hotkey backend trait
 ///
 /// Each backend must implement this trait to be used by the daemon
@@ -54,7 +64,7 @@ pub trait HotkeyBackend: Sized {
     /// * `config` - Hotkey binding configuration
     /// * `device_id` - Optional specific input device to listen on (backend specific)
     /// * `require_eve_focus` - If true, backend should only trigger when EVE is focused (optimization)
-    /// * `allowed_windows` - Shared set of allowed active window IDs (tracked clients)
+    /// * `focus_gate` - How to tell whether a tracked client is focused
     ///
     /// Returns handles to spawned threads for cleanup on shutdown
     fn spawn(
@@ -62,7 +72,7 @@ pub trait HotkeyBackend: Sized {
         config: HotkeyConfiguration,
         device_id: Option<String>,
         require_eve_focus: bool,
-        allowed_windows: AllowedWindows,
+        focus_gate: FocusGate,
     ) -> Result<Vec<JoinHandle<()>>>;
 
     /// Check if this backend is available on the current system

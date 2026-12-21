@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::common::color::HexColor;
 use crate::common::ipc::ThumbnailSpatialUpdate;
@@ -17,10 +17,13 @@ use crate::common::types::{
 };
 use crate::config::profile::CustomWindowRule;
 use crate::config::{DaemonConfig, DisplayConfig};
+use crate::daemon::cycle_state::CycleState;
 use crate::daemon::handlers::{source_windows_to_minimize, upsert_spatial_settings};
+use crate::daemon::hotkeys::{self, HotkeyGroups};
 use crate::daemon::preview_visibility::policy_blocks;
 use crate::daemon::snapping::{Rect, find_snap_position};
 use crate::daemon::source_registry::{SourceRegistry, TrackedSource};
+use crate::input::listener::CycleCommand;
 
 use super::protocol::{Command, MouseButton, PreviewScene, Scene, WindowInfo, WindowKind};
 
@@ -89,6 +92,11 @@ pub(super) struct Model {
     windows: HashMap<KwinId, WindowInfo>,
     sources: SourceRegistry<KwinId>,
     layouts: HashMap<KwinId, Layout>,
+    cycle: CycleState<KwinId>,
+    /// The last activation sent to the script, until it answers. The cycle position stays
+    /// on it meanwhile, so quick key presses advance from the requested source instead of
+    /// one that focus is still passing through.
+    pending_activation: Option<KwinId>,
     active: Option<KwinId>,
     /// Focus has rested outside every source past the hide delay.
     focus_hidden: bool,
@@ -104,6 +112,7 @@ pub(super) struct Model {
 impl Model {
     pub fn new(config: DaemonConfig, fps: u32, ignored_pids: HashSet<i64>) -> Self {
         let display = config.build_display_config();
+        let cycle = CycleState::new(config.profile.cycle_groups.clone());
         Self {
             config,
             display,
@@ -112,6 +121,8 @@ impl Model {
             windows: HashMap::new(),
             sources: SourceRegistry::default(),
             layouts: HashMap::new(),
+            cycle,
+            pending_activation: None,
             active: None,
             focus_hidden: false,
             focus_loss_deadline: None,
@@ -128,6 +139,7 @@ impl Model {
     pub fn replace_windows(&mut self, windows: Vec<WindowInfo>, active: Option<&str>) {
         self.windows.clear();
         self.sources = SourceRegistry::default();
+        self.pending_activation = None;
         self.layouts.clear();
         for window in windows {
             self.upsert(window);
@@ -137,6 +149,7 @@ impl Model {
         self.active_source = self.active.filter(|id| self.sources.contains(*id));
         self.focus_loss_deadline = None;
         self.focus_hidden = self.display.hide_when_no_focus && self.active_source.is_none();
+        self.sync_cycle_position();
     }
 
     /// A window appeared or changed (caption or minimized state).
@@ -162,6 +175,10 @@ impl Model {
         }
         if let Some(source) = self.sources.remove(id) {
             info!(window = %id, source = ?source, "KWin source window removed");
+            self.cycle.source_removed(id);
+        }
+        if self.pending_activation == Some(id) {
+            self.pending_activation = None;
         }
         self.update_focus(Instant::now());
     }
@@ -185,6 +202,101 @@ impl Model {
         self.active_source = active_source.or(self
             .active_source
             .filter(|id| in_grace && self.sources.contains(*id)));
+        self.sync_cycle_position();
+    }
+
+    /// Whether KWin's active window is a source, for "require EVE focus".
+    pub fn source_focused(&self) -> bool {
+        self.active.is_some_and(|id| self.sources.contains(id))
+    }
+
+    /// Cycle from the active source, or from no source while focus is elsewhere.
+    fn sync_cycle_position(&mut self) {
+        if self.pending_activation.is_some() {
+            return;
+        }
+        match self.active.filter(|id| self.sources.contains(*id)) {
+            Some(id) => {
+                let remembered = self
+                    .sources
+                    .remembered_character(id)
+                    .map(SourceIdentity::eve);
+                self.cycle.set_current_by_window_with_identity(
+                    &self.sources,
+                    id,
+                    remembered.as_ref(),
+                );
+            }
+            None => self.cycle.clear_current_window(),
+        }
+    }
+
+    /// The script ran an activation. KWin may have refused it, so the cycle position
+    /// follows the active window again.
+    pub fn activation_done(&mut self, id: &str) {
+        let id = KwinId::parse(id);
+        if id.is_some() && self.pending_activation == id {
+            self.cancel_activation();
+        }
+    }
+
+    /// Stop waiting for an activation, for example one that could not be sent.
+    pub fn cancel_activation(&mut self) {
+        self.pending_activation = None;
+        self.sync_cycle_position();
+    }
+
+    /// Run a hotkey command. Returns the activation it asks for, if any. Profile
+    /// switches are the caller's.
+    pub fn hotkey(&mut self, command: &CycleCommand, groups: &HotkeyGroups) -> Option<Command> {
+        match command {
+            CycleCommand::ToggleSkip => {
+                self.toggle_skip();
+                None
+            }
+            CycleCommand::TogglePreviews => {
+                self.config.runtime_hidden = !self.config.runtime_hidden;
+                info!(
+                    hidden = self.config.runtime_hidden,
+                    "Toggled previews visibility"
+                );
+                None
+            }
+            CycleCommand::ProfileHotkey(_) => None,
+            CycleCommand::Forward(_)
+            | CycleCommand::Backward(_)
+            | CycleCommand::LoggedOutUnidentifiedForward
+            | CycleCommand::LoggedOutUnidentifiedBackward
+            | CycleCommand::CharacterHotkey(_) => {
+                let target = hotkeys::cycle_target(
+                    command,
+                    &mut self.cycle,
+                    &self.sources,
+                    &self.config.profile,
+                    groups,
+                );
+                let Some((id, identity)) = target else {
+                    warn!("No window to activate via hotkey");
+                    return None;
+                };
+                info!(window = %id, source = ?identity, "Activating window via hotkey");
+                Some(self.request_activation(id, identity.as_ref()))
+            }
+        }
+    }
+
+    /// Skip or unskip the active source while cycling.
+    fn toggle_skip(&mut self) {
+        let Some(id) = self.active.filter(|id| self.sources.contains(*id)) else {
+            warn!("Cannot toggle skip: No tracked window focused");
+            return;
+        };
+        let Some(identity) = self.sources.effective_identity(id) else {
+            warn!("Cannot toggle skip: Focused window has no source identity");
+            return;
+        };
+        let skipped = self.cycle.toggle_skip(&identity);
+        info!(identity = ?identity, skipped, "Toggled skip status");
     }
 
     /// When the pending focus-loss hide is due, if one is.
@@ -204,23 +316,32 @@ impl Model {
         }
     }
 
-    /// A click on a preview: a left click activates its source, minimizing the other
-    /// sources afterwards when "minimize on switch" is on (exempt sources excepted).
-    pub fn click(&self, id: &str, button: MouseButton) -> Option<Command> {
+    /// A click on a preview: a left click activates its source.
+    pub fn click(&mut self, id: &str, button: MouseButton) -> Option<Command> {
         if button != MouseButton::Left {
             return None;
         }
         let id = KwinId::parse(id).filter(|id| self.sources.contains(*id))?;
+        let identity = self.sources.effective_identity(id);
+        Some(self.request_activation(id, identity.as_ref()))
+    }
+
+    /// Activate `id`, minimizing the other sources afterwards when "minimize on switch"
+    /// is on (exempt sources excepted), and cycle from it next.
+    fn request_activation(&mut self, id: KwinId, identity: Option<&SourceIdentity>) -> Command {
+        self.pending_activation = Some(id);
+        self.cycle
+            .set_current_by_window_with_identity(&self.sources, id, identity);
         let mut minimize = if self.config.profile.client_minimize_on_switch {
             source_windows_to_minimize(&self.sources, &self.display, id)
         } else {
             Vec::new()
         };
         minimize.sort();
-        Some(Command::Activate {
+        Command::Activate {
             id: id.to_string(),
             minimize: minimize.iter().map(KwinId::to_string).collect(),
-        })
+        }
     }
 
     /// A finished drag: snap to the other visible previews, keep the position, and return
@@ -591,6 +712,7 @@ impl Model {
             label_size: profile.thumbnail_text_size,
             label_x: i32::from(self.display.text_offset.x),
             label_y: i32::from(self.display.text_offset.y),
+            skipped: self.cycle.is_skipped(layout.identity.as_ref()),
             minimized: window.minimized,
             minimized_overlay: window.minimized && self.display.minimized_overlay_enabled,
             keep_alive: visible && live && window.kind == WindowKind::Wayland,
@@ -637,7 +759,8 @@ fn argb_hex(argb: u32) -> String {
 mod tests {
     use super::*;
     use crate::common::types::CharacterSettings;
-    use crate::config::profile::Profile;
+    use crate::config::HotkeyBinding;
+    use crate::config::profile::{CycleGroup, CycleSlot, Profile};
 
     const A: &str = "{00000000-0000-0000-0000-00000000000a}";
     const B: &str = "{00000000-0000-0000-0000-00000000000b}";
@@ -1064,5 +1187,157 @@ mod tests {
         model.upsert(window(A, "EVE"));
         model.upsert(window(A, "EVE - Alice"));
         assert!(model.take_updates().is_empty());
+    }
+
+    const C: &str = "{00000000-0000-0000-0000-00000000000c}";
+
+    /// Alice, Bob and Carol in one group, with Alice active.
+    fn cycling_model(mut profile: Profile) -> Model {
+        profile.cycle_groups = vec![CycleGroup {
+            name: "Fleet".into(),
+            cycle_list: ["Alice", "Bob", "Carol"]
+                .map(|name| CycleSlot::Eve(name.into()))
+                .into(),
+            hotkey_forward: None,
+            hotkey_backward: None,
+        }];
+        let mut model = model(profile);
+        model.replace_windows(
+            vec![
+                window(A, "EVE - Alice"),
+                window(B, "EVE - Bob"),
+                window(C, "EVE - Carol"),
+            ],
+            Some(A),
+        );
+        model
+    }
+
+    fn press(model: &mut Model, command: CycleCommand) -> Option<String> {
+        model
+            .hotkey(&command, &HotkeyGroups::new())
+            .map(|Command::Activate { id, .. }| id)
+    }
+
+    fn forward() -> CycleCommand {
+        CycleCommand::Forward("Fleet".into())
+    }
+
+    #[test]
+    fn cycling_starts_from_the_active_source_and_wraps() {
+        let mut model = cycling_model(profile());
+        for expected in [B, C, A] {
+            assert_eq!(press(&mut model, forward()).as_deref(), Some(expected));
+            model.set_active(Some(expected), Instant::now());
+            model.activation_done(expected);
+        }
+        // The user picks Carol some other way: cycling continues from there.
+        model.set_active(Some(C), Instant::now());
+        let backward = CycleCommand::Backward("Fleet".into());
+        assert_eq!(press(&mut model, backward).as_deref(), Some(B));
+    }
+
+    #[test]
+    fn quick_presses_advance_past_activations_still_in_flight() {
+        let mut model = cycling_model(profile());
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(C));
+        // Reports for the first press arrive only now and must not pull the position back.
+        model.set_active(Some(B), Instant::now());
+        model.activation_done(B);
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(A));
+    }
+
+    #[test]
+    fn a_refused_activation_returns_the_position_to_the_active_source() {
+        let mut model = cycling_model(profile());
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
+        model.activation_done(B); // Alice is still active.
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
+    }
+
+    #[test]
+    fn closing_the_requested_source_ends_the_wait() {
+        let mut model = cycling_model(profile());
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
+        model.remove(B);
+        model.set_active(Some(C), Instant::now());
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(A));
+    }
+
+    #[test]
+    fn hotkeys_minimize_the_other_clients_when_configured() {
+        let mut profile = profile();
+        profile.client_minimize_on_switch = true;
+        let mut model = cycling_model(profile);
+        assert_eq!(
+            model.hotkey(&forward(), &HotkeyGroups::new()),
+            Some(Command::Activate {
+                id: B.into(),
+                minimize: vec![A.into(), C.into()],
+            })
+        );
+    }
+
+    #[test]
+    fn toggle_skip_marks_the_active_source_and_cycling_passes_it() {
+        let mut model = cycling_model(profile());
+        model.set_active(Some(B), Instant::now());
+        assert_eq!(press(&mut model, CycleCommand::ToggleSkip), None);
+        let skipped = |model: &Model| -> Vec<bool> {
+            model.scene(1).previews.iter().map(|p| p.skipped).collect()
+        };
+        assert_eq!(skipped(&model), [false, true, false]);
+        model.set_active(Some(A), Instant::now());
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(C));
+
+        // With no source active there is nothing to skip.
+        model.activation_done(C);
+        model.set_active(None, Instant::now());
+        press(&mut model, CycleCommand::ToggleSkip);
+        assert_eq!(skipped(&model), [false, true, false]);
+    }
+
+    #[test]
+    fn toggle_previews_hides_and_restores() {
+        let mut model = cycling_model(profile());
+        press(&mut model, CycleCommand::TogglePreviews);
+        assert!(model.scene(1).previews.iter().all(|p| !p.visible));
+        press(&mut model, CycleCommand::TogglePreviews);
+        assert!(model.scene(1).previews.iter().all(|p| p.visible));
+    }
+
+    #[test]
+    fn a_shared_direct_hotkey_alternates_between_its_sources() {
+        let mut model = cycling_model(profile());
+        let binding = HotkeyBinding::new(59, false, false, false, false);
+        let groups = HotkeyGroups::from([(
+            binding.clone(),
+            vec![SourceIdentity::eve("Alice"), SourceIdentity::eve("Carol")],
+        )]);
+        let command = CycleCommand::CharacterHotkey(binding);
+        for expected in [C, A] {
+            let activation = model.hotkey(&command, &groups);
+            assert!(
+                matches!(&activation, Some(Command::Activate { id, .. }) if id == expected),
+                "{activation:?}"
+            );
+            model.set_active(Some(expected), Instant::now());
+            model.activation_done(expected);
+        }
+    }
+
+    #[test]
+    fn only_sources_count_as_eve_focus() {
+        let mut model = cycling_model(profile());
+        model.upsert(window("{00000000-0000-0000-0000-00000000000d}", "Firefox"));
+        assert!(model.source_focused());
+        model.set_active(
+            Some("{00000000-0000-0000-0000-00000000000d}"),
+            Instant::now(),
+        );
+        assert!(!model.source_focused());
+        model.set_active(None, Instant::now());
+        assert!(!model.source_focused());
     }
 }

@@ -125,6 +125,7 @@ Item {
             labelSize: Math.max(1, p.labelSize),
             labelX: p.labelX,
             labelY: p.labelY,
+            skipped: p.skipped,
             minimized: p.minimized,
             minimizedOverlay: p.minimizedOverlay,
             keepAlive: p.keepAlive
@@ -187,10 +188,12 @@ Item {
         }
         for (let i = 0; i < commands.length; i++) {
             const command = commands[i];
-            if (command.type === "activate")
+            if (command.type === "activate") {
                 activate(command.id, command.minimize);
-            else
+                sendEvent({ type: "activateDone", id: command.id });
+            } else {
                 log("unknown command: " + command.type);
+            }
         }
     }
 
@@ -386,6 +389,28 @@ Item {
                         text: "MINIMIZED"
                         color: "white"
                         font.pixelSize: 14
+                    }
+                }
+
+                // Skipped while cycling: a red cross under the label, as on X11.
+                Item {
+                    anchors.fill: parent
+                    visible: model.skipped
+                    clip: true
+
+                    Repeater {
+                        model: [1, -1]
+
+                        Rectangle {
+                            required property int modelData
+
+                            anchors.centerIn: parent
+                            width: Math.hypot(parent.width, parent.height)
+                            height: 3
+                            rotation: modelData * Math.atan2(parent.height, parent.width) * 180 / Math.PI
+                            color: "red"
+                            antialiasing: true
+                        }
                     }
                 }
 
