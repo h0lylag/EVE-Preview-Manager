@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use tracing::{debug, warn};
 use x11rb::protocol::xproto::Window;
 
-use super::source_registry::SourceRegistry;
+use super::source_registry::{SourceKey, SourceRegistry};
 use crate::common::types::SourceIdentity;
 use crate::config::profile::{CycleSlot, LoggedOutUnidentifiedCycleMode, Profile};
 use crate::input::listener::CycleDirection;
@@ -40,7 +40,7 @@ impl CycleDirection {
 }
 
 /// The window to switch to, and the source it is if that is known.
-pub type CycleActivation = (Window, Option<SourceIdentity>);
+pub type CycleActivation<K = Window> = (K, Option<SourceIdentity>);
 
 /// The profile's choices about cycling.
 #[derive(Debug, Clone, Copy)]
@@ -55,7 +55,11 @@ struct CycleOptions {
 
 impl CycleOptions {
     /// The source that `window` takes part as.
-    fn identity_of(self, sources: &SourceRegistry, window: Window) -> Option<SourceIdentity> {
+    fn identity_of<K: SourceKey>(
+        self,
+        sources: &SourceRegistry<K>,
+        window: K,
+    ) -> Option<SourceIdentity> {
         if self.include_logged_out {
             sources.effective_identity(window)
         } else {
@@ -64,7 +68,11 @@ impl CycleOptions {
     }
 
     /// The window that takes part as `identity`.
-    fn window_of(self, sources: &SourceRegistry, identity: &SourceIdentity) -> Option<Window> {
+    fn window_of<K: SourceKey>(
+        self,
+        sources: &SourceRegistry<K>,
+        identity: &SourceIdentity,
+    ) -> Option<K> {
         let logged_out = || sources.logged_out_window_for(identity);
         sources
             .window_for_identity(identity)
@@ -73,7 +81,7 @@ impl CycleOptions {
 }
 
 /// Cycle positions, cursor, and skip state over the registered sources.
-pub struct CycleState {
+pub struct CycleState<K = Window> {
     options: CycleOptions,
 
     /// Active cycle groups: group_name -> GroupState
@@ -81,7 +89,7 @@ pub struct CycleState {
 
     /// Latest requested source while activation is pending, otherwise observed focus.
     /// Used to resolve starting position for cycling, especially for detached sources.
-    current_window: Option<Window>,
+    current_window: Option<K>,
 
     /// Sources temporarily skipped from cycling.
     skipped_sources: HashSet<SourceIdentity>,
@@ -90,7 +98,7 @@ pub struct CycleState {
     last_active_group: Option<String>,
 }
 
-impl CycleState {
+impl<K: SourceKey> CycleState<K> {
     /// Fails if the names of the profile's cycle groups do not tell them apart.
     pub fn new(profile: &Profile) -> Result<Self> {
         profile
@@ -124,7 +132,7 @@ impl CycleState {
 
     /// Keep cycle positions valid after `window` left the registry.
     /// Call only when the registry actually removed it.
-    pub(super) fn source_removed(&mut self, window: Window) {
+    pub(super) fn source_removed(&mut self, window: K) {
         // If a tracked window disappeared, keep group indices in range.
         self.clamp_indices();
 
@@ -165,10 +173,10 @@ impl CycleState {
     /// Move to the next entry of a group that is running and not skipped.
     pub fn cycle_group(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         group_name: &str,
         direction: CycleDirection,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         let Some(group) = self.groups.get_mut(group_name) else {
             warn!("Nothing to switch to: there is no cycle group {group_name}");
             return None;
@@ -211,7 +219,7 @@ impl CycleState {
                 let window = appended[index - group.order.len()];
                 debug!(
                     group = group_name,
-                    window,
+                    ?window,
                     index,
                     ?direction,
                     "Cycling to unidentified logged-out client"
@@ -230,7 +238,7 @@ impl CycleState {
                 debug!(
                     group = group_name,
                     ?identity,
-                    window,
+                    ?window,
                     index,
                     ?direction,
                     "Cycling to source"
@@ -252,9 +260,9 @@ impl CycleState {
     /// Move to the next client that never had a character.
     pub fn cycle_unidentified(
         &self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         direction: CycleDirection,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         let candidates = sources.unidentified_logged_out();
         if candidates.is_empty() {
             warn!("Nothing to switch to: every login screen belongs to a known character");
@@ -266,7 +274,7 @@ impl CycleState {
             .unwrap_or_else(|| direction.before_first(candidates.len()));
         let window = candidates[direction.step(start, candidates.len())];
         debug!(
-            window,
+            ?window,
             ?direction,
             "Cycling to unidentified logged-out client"
         );
@@ -276,9 +284,9 @@ impl CycleState {
     /// The window of `identity` if it is running. Every group with it goes on from there.
     fn activate_identity(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         identity: &SourceIdentity,
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         let window = self.options.window_of(sources, identity)?;
         self.set_current_group_index(identity);
         Some((window, Some(identity.clone())))
@@ -300,8 +308,8 @@ impl CycleState {
     /// logged-out EVE windows whose live thumbnail name is empty.
     pub fn set_current_by_window_with_identity(
         &mut self,
-        sources: &SourceRegistry,
-        window: Window,
+        sources: &SourceRegistry<K>,
+        window: K,
         identity: Option<&SourceIdentity>,
     ) -> bool {
         self.current_window = Some(window);
@@ -334,9 +342,9 @@ impl CycleState {
     /// shortcut that belongs to a single source always goes to it.
     pub fn activate_next_of(
         &mut self,
-        sources: &SourceRegistry,
+        sources: &SourceRegistry<K>,
         sharing: &[SourceIdentity],
-    ) -> Option<CycleActivation> {
+    ) -> Option<CycleActivation<K>> {
         let default_group = self.groups.get("Default");
         let default_position = |identity: &SourceIdentity| {
             let order = &default_group?.order;
@@ -390,7 +398,7 @@ impl CycleState {
     }
 
     /// Get the requested or observed source cursor (if known)
-    pub fn get_current_window(&self) -> Option<Window> {
+    pub fn get_current_window(&self) -> Option<K> {
         self.current_window
     }
 }

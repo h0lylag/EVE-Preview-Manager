@@ -90,6 +90,27 @@ pub struct CustomWindowRule {
     pub hotkey: Option<crate::config::HotkeyBinding>,
 }
 
+impl CustomWindowRule {
+    /// Whether a window with this title and class matches the rule.
+    ///
+    /// Every pattern the rule defines must occur in its field, ignoring case, and a rule
+    /// with no pattern matches nothing. Both preview backends use this.
+    pub fn matches(&self, title: &str, class: &str) -> bool {
+        let contains =
+            |field: &str, pattern: &str| field.to_lowercase().contains(&pattern.to_lowercase());
+        if self.title_pattern.is_none() && self.class_pattern.is_none() {
+            return false;
+        }
+        self.title_pattern
+            .as_deref()
+            .is_none_or(|pattern| contains(title, pattern))
+            && self
+                .class_pattern
+                .as_deref()
+                .is_none_or(|pattern| contains(class, pattern))
+    }
+}
+
 /// Hotkey backend type selection
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

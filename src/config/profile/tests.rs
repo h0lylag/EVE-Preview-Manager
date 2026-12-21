@@ -1,4 +1,30 @@
 #[test]
+fn custom_rules_require_every_defined_pattern() {
+    use super::CustomWindowRule;
+    let rule = |title: Option<&str>, class: Option<&str>| CustomWindowRule {
+        title_pattern: title.map(str::to_string),
+        class_pattern: class.map(str::to_string),
+        ..serde_json::from_str(r#"{"title_pattern":null,"class_pattern":null,"alias":"a"}"#)
+            .unwrap()
+    };
+
+    let title_only = rule(Some("discord"), None);
+    assert!(title_only.matches("#fleet - Discord", "anything"));
+    assert!(!title_only.matches("Firefox", "discord"));
+
+    let class_only = rule(None, Some("FIREFOX"));
+    assert!(class_only.matches("any title", "firefox"));
+    assert!(!class_only.matches("firefox", "chromium"));
+
+    let both = rule(Some("map"), Some("firefox"));
+    assert!(both.matches("Dotlan Map", "firefox"));
+    assert!(!both.matches("Dotlan Map", "chromium"));
+    assert!(!both.matches("Inbox", "firefox"));
+
+    assert!(!rule(None, None).matches("anything", "anything"));
+}
+
+#[test]
 fn cycle_group_names_validate_and_rename_without_losing_contents() {
     use super::{CycleGroup, CycleSlot, Profile};
     let mut profile = Profile::default_with_name("Mining".into(), String::new());

@@ -461,7 +461,7 @@ fn cycle_group_startup_rejects_duplicates_and_preserves_distinct_orders() {
     );
     for invalid in ["Fleet", "fleet", "", " Fleet "] {
         profile.cycle_groups[1].name = invalid.into();
-        assert!(CycleState::new(&profile).is_err());
+        assert!(<CycleState>::new(&profile).is_err());
     }
 }
 
