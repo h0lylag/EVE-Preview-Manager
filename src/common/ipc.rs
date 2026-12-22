@@ -32,10 +32,10 @@ pub enum ConfigMessage {
     /// restarting the daemon and sending a new startup snapshot.
     InitialConfig(Box<DaemonConfig>),
 
-    /// Lightweight spatial deltas for one or more thumbnails.
+    /// Acknowledges a `PositionsChanged` batch by returning it.
     ///
-    /// Used to acknowledge daemon-originated position batches without serializing the full
-    /// configuration. The Daemon applies each update idempotently.
+    /// It only repeats positions the daemon already has, and can arrive after a newer drag.
+    /// The X11 backend applies each update idempotently; the KWin backend ignores it.
     ThumbnailMoves {
         updates: Vec<ThumbnailSpatialUpdate>,
     },

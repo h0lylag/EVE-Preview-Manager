@@ -15,7 +15,7 @@ use crate::common::types::SourceIdentity;
 use crate::x11::{activate_window, minimize_window, refresh_pointer_state, unminimize_window};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(50);
-const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(1000);
+pub(super) const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(1000);
 const HIDE_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

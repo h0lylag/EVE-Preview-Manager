@@ -17,6 +17,7 @@ use crate::common::types::{
 };
 use crate::config::profile::CustomWindowRule;
 use crate::config::{DaemonConfig, DisplayConfig};
+use crate::daemon::activation::ACTIVATION_TIMEOUT;
 use crate::daemon::cycle_state::CycleState;
 use crate::daemon::handlers::{source_windows_to_minimize, upsert_spatial_settings};
 use crate::daemon::hotkeys::{self, HotkeyGroups};
@@ -88,6 +89,15 @@ struct Layout {
     enabled: bool,
 }
 
+/// An activation the script has not answered yet.
+#[derive(Debug, Clone, Copy)]
+struct PendingActivation {
+    request: u32,
+    window: KwinId,
+    /// When to stop waiting, in case the command or its answer was lost.
+    deadline: Instant,
+}
+
 pub(super) struct Model {
     config: DaemonConfig,
     display: DisplayConfig,
@@ -108,7 +118,10 @@ pub(super) struct Model {
     /// The last activation sent to the script, until it answers. The cycle position stays
     /// on it meanwhile, so quick key presses advance from the requested source instead of
     /// one that focus is still passing through.
-    pending_activation: Option<KwinId>,
+    pending_activation: Option<PendingActivation>,
+    /// The last activation's request number. Answers to earlier ones are ignored, even if
+    /// they were for the same window.
+    last_request: u32,
     active: Option<KwinId>,
     /// Focus has rested outside every source past the hide delay.
     focus_hidden: bool,
@@ -137,6 +150,7 @@ impl Model {
             last_revision: 0,
             cycle,
             pending_activation: None,
+            last_request: 0,
             active: None,
             focus_hidden: false,
             focus_loss_deadline: None,
@@ -230,7 +244,10 @@ impl Model {
             info!(window = %id, source = ?source, "KWin source window removed");
             self.cycle.source_removed(id);
         }
-        if self.pending_activation == Some(id) {
+        if self
+            .pending_activation
+            .is_some_and(|pending| pending.window == id)
+        {
             self.pending_activation = None;
         }
         self.update_focus(Instant::now());
@@ -286,9 +303,11 @@ impl Model {
 
     /// The script ran an activation. KWin may have refused it, so the cycle position
     /// follows the active window again.
-    pub fn activation_done(&mut self, id: &str) {
-        let id = KwinId::parse(id);
-        if id.is_some() && self.pending_activation == id {
+    pub fn activation_done(&mut self, request: u32) {
+        if self
+            .pending_activation
+            .is_some_and(|pending| pending.request == request)
+        {
             self.cancel_activation();
         }
     }
@@ -333,13 +352,20 @@ impl Model {
                     return None;
                 };
                 info!(window = %id, source = ?identity, "Activating window via hotkey");
-                let Command::Activate { id, mut minimize } =
-                    self.request_activation(id, identity.as_ref());
+                let Command::Activate {
+                    request,
+                    id,
+                    mut minimize,
+                } = self.request_activation(id, identity.as_ref());
                 if self.config.profile.client_minimize_on_switch {
                     // As on X11, a hotkey switch also puts the Manager out of the way.
                     minimize.extend(self.manager_windows());
                 }
-                Some(Command::Activate { id, minimize })
+                Some(Command::Activate {
+                    request,
+                    id,
+                    minimize,
+                })
             }
         }
     }
@@ -365,13 +391,23 @@ impl Model {
         info!(identity = ?identity, skipped, "Toggled skip status");
     }
 
-    /// When the pending focus-loss hide is due, if one is.
+    /// When to call `expire` next: a focus-loss hide or an unanswered activation is due.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.focus_loss_deadline
+        let activation = self.pending_activation.map(|pending| pending.deadline);
+        [self.focus_loss_deadline, activation]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
-    /// Apply a due focus-loss hide. Returns whether the scene changed.
-    pub fn expire_focus_loss(&mut self, now: Instant) -> bool {
+    /// Apply whatever is due. Returns whether the scene changed.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if let Some(pending) = self.pending_activation
+            && now >= pending.deadline
+        {
+            warn!(?pending, "The KWin script did not answer an activation");
+            self.cancel_activation();
+        }
         match self.focus_loss_deadline {
             Some(deadline) if now >= deadline => {
                 self.focus_loss_deadline = None;
@@ -408,7 +444,12 @@ impl Model {
     /// Activate `id`, minimizing the other sources afterwards when "minimize on switch"
     /// is on (exempt sources excepted), and cycle from it next.
     fn request_activation(&mut self, id: KwinId, identity: Option<&SourceIdentity>) -> Command {
-        self.pending_activation = Some(id);
+        self.last_request += 1;
+        self.pending_activation = Some(PendingActivation {
+            request: self.last_request,
+            window: id,
+            deadline: Instant::now() + ACTIVATION_TIMEOUT,
+        });
         self.cycle
             .set_current_by_window_with_identity(&self.sources, id, identity);
         let mut minimize = if self.config.profile.client_minimize_on_switch {
@@ -418,6 +459,7 @@ impl Model {
         };
         minimize.sort();
         Command::Activate {
+            request: self.last_request,
             id: id.to_string(),
             minimize: minimize.iter().map(KwinId::to_string).collect(),
         }
@@ -464,31 +506,6 @@ impl Model {
             ThumbnailSpatialUpdate::new(layout.identity.clone()?, position, layout.dimensions);
         self.save_layout(&update);
         Some(update)
-    }
-
-    /// Positions the Manager saved or changed. Returns whether any preview moved.
-    pub fn apply_moves(&mut self, updates: &[ThumbnailSpatialUpdate]) -> bool {
-        let mut changed = false;
-        for update in updates {
-            self.save_layout(update);
-            // Windows can share a custom alias. If one is already there, this acknowledges
-            // its drag; moving the others would stack them on it.
-            if self.layouts.values().any(|layout| {
-                layout.identity.as_ref() == Some(&update.source)
-                    && layout.position == update.position
-                    && layout.dimensions == update.dimensions
-            }) {
-                continue;
-            }
-            for layout in self.layouts.values_mut() {
-                if layout.identity.as_ref() == Some(&update.source) {
-                    layout.position = update.position;
-                    layout.dimensions = update.dimensions;
-                    changed = true;
-                }
-            }
-        }
-        changed
     }
 
     /// Whether the preview of `id` is shown: enabled for its source and not hidden by the
@@ -1149,12 +1166,12 @@ mod tests {
             only_preview(&model).visible,
             "focus may be passing between clients"
         );
-        assert!(!model.expire_focus_loss(now));
+        assert!(!model.expire(now));
 
         // Leaving focus again does not push the deadline back.
         model.set_active(None, now + Duration::from_millis(50));
         assert_eq!(model.next_deadline(), Some(now + HIDE_DELAY));
-        assert!(model.expire_focus_loss(now + HIDE_DELAY));
+        assert!(model.expire(now + HIDE_DELAY));
         assert!(!only_preview(&model).visible);
         assert_eq!(model.next_deadline(), None);
     }
@@ -1190,7 +1207,7 @@ mod tests {
             [false, true],
             "no flash of Alice's preview"
         );
-        model.expire_focus_loss(now + HIDE_DELAY);
+        model.expire(now + HIDE_DELAY);
         assert_eq!(visible(&model), [false, false]);
 
         model.set_active(Some(B), now + HIDE_DELAY);
@@ -1231,6 +1248,7 @@ mod tests {
         assert_eq!(
             click(&mut model, A, MouseButton::Left),
             Some(Command::Activate {
+                request: 1,
                 id: A.into(),
                 minimize: vec![B.into()],
             })
@@ -1252,6 +1270,7 @@ mod tests {
         assert_eq!(
             click(&mut plain, B, MouseButton::Left),
             Some(Command::Activate {
+                request: 1,
                 id: B.into(),
                 minimize: Vec::new(),
             })
@@ -1271,6 +1290,7 @@ mod tests {
         assert_eq!(
             click(&mut model, A, MouseButton::Left),
             Some(Command::Activate {
+                request: 1,
                 id: A.into(),
                 minimize: Vec::new(),
             })
@@ -1365,24 +1385,6 @@ mod tests {
     }
 
     #[test]
-    fn manager_moves_reposition_matching_previews() {
-        let mut model = model(profile());
-        model.upsert(window(A, "EVE - Alice"));
-        let update = ThumbnailSpatialUpdate::new(
-            SourceIdentity::eve("Alice"),
-            Position::new(7, 9),
-            Dimensions::new(200, 100),
-        );
-        assert!(model.apply_moves(std::slice::from_ref(&update)));
-        let preview = only_preview(&model);
-        assert_eq!(
-            (preview.x, preview.y, preview.width, preview.height),
-            (7, 9, 200, 100)
-        );
-        assert!(!model.apply_moves(&[update]), "an ack of the same position");
-    }
-
-    #[test]
     fn first_sight_of_a_source_is_reported_once() {
         let mut model = model(profile());
         model.upsert(window(A, "EVE - Alice"));
@@ -1426,6 +1428,11 @@ mod tests {
             .map(|Command::Activate { id, .. }| id)
     }
 
+    /// The script answers the latest activation.
+    fn answer(model: &mut Model) {
+        model.activation_done(model.last_request);
+    }
+
     fn forward() -> CycleCommand {
         CycleCommand::Forward("Fleet".into())
     }
@@ -1436,7 +1443,7 @@ mod tests {
         for expected in [B, C, A] {
             assert_eq!(press(&mut model, forward()).as_deref(), Some(expected));
             model.set_active(Some(expected), Instant::now());
-            model.activation_done(expected);
+            answer(&mut model);
         }
         // The user picks Carol some other way: cycling continues from there.
         model.set_active(Some(C), Instant::now());
@@ -1451,15 +1458,46 @@ mod tests {
         assert_eq!(press(&mut model, forward()).as_deref(), Some(C));
         // Reports for the first press arrive only now and must not pull the position back.
         model.set_active(Some(B), Instant::now());
-        model.activation_done(B);
+        model.activation_done(1);
         assert_eq!(press(&mut model, forward()).as_deref(), Some(A));
+    }
+
+    #[test]
+    fn late_answers_do_not_complete_a_repeated_request() {
+        let mut model = cycling_model(profile());
+        let presses = [B, C, A, B];
+        for expected in presses {
+            assert_eq!(press(&mut model, forward()).as_deref(), Some(expected));
+        }
+        // The script works through the first three. The first was for Bob too.
+        for (request, id) in (1..).zip(&presses[..3]) {
+            model.set_active(Some(id), Instant::now());
+            model.activation_done(request);
+        }
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(C));
+    }
+
+    #[test]
+    fn a_lost_answer_stops_holding_the_position_after_a_second() {
+        let mut model = cycling_model(profile());
+        let before = Instant::now();
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
+        let deadline = model.next_deadline().expect("waiting for the answer");
+        assert!(deadline >= before + ACTIVATION_TIMEOUT);
+        assert!(!model.expire(deadline - Duration::from_millis(1)));
+        assert_eq!(model.next_deadline(), Some(deadline));
+
+        assert!(!model.expire(deadline), "nothing visible changes");
+        assert_eq!(model.next_deadline(), None);
+        // Alice still has focus, so the next press asks for Bob again.
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
     }
 
     #[test]
     fn a_refused_activation_returns_the_position_to_the_active_source() {
         let mut model = cycling_model(profile());
         assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
-        model.activation_done(B); // Alice is still active.
+        answer(&mut model); // Alice is still active.
         assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
     }
 
@@ -1497,6 +1535,7 @@ mod tests {
         assert_eq!(
             model.hotkey(&forward(), &HotkeyGroups::new()),
             Some(Command::Activate {
+                request: 1,
                 id: B.into(),
                 minimize: vec![A.into(), C.into()],
             })
@@ -1516,7 +1555,7 @@ mod tests {
         assert_eq!(press(&mut model, forward()).as_deref(), Some(C));
 
         // With no source active there is nothing to skip.
-        model.activation_done(C);
+        answer(&mut model);
         model.set_active(None, Instant::now());
         press(&mut model, CycleCommand::ToggleSkip);
         assert_eq!(skipped(&model), [false, true, false]);
@@ -1547,7 +1586,7 @@ mod tests {
                 "{activation:?}"
             );
             model.set_active(Some(expected), Instant::now());
-            model.activation_done(expected);
+            answer(&mut model);
         }
     }
 
@@ -1631,16 +1670,6 @@ mod tests {
         model.remove(A);
         model.upsert(browser(B));
         assert_eq!(only_preview(&model).id, B);
-    }
-
-    #[test]
-    fn a_drag_acknowledgement_does_not_stack_windows_sharing_an_alias() {
-        let mut model = two_browsers(false);
-        let update = drag(&mut model, A, 1200.0, 900.0).unwrap();
-        assert!(!model.apply_moves(&[update]));
-        let previews = model.scene(1).previews;
-        assert_eq!((previews[0].x, previews[0].y), (1200, 900));
-        assert_ne!((previews[1].x, previews[1].y), (1200, 900));
     }
 
     #[test]

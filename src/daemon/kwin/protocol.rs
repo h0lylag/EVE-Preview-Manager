@@ -91,10 +91,10 @@ pub(super) enum ScriptEvent {
         x: f64,
         y: f64,
     },
-    /// The script ran the `activate` command for `id`, whether or not KWin switched to
-    /// it. An `activated` event for the switch itself comes first.
+    /// The script ran the `activate` command with this request number, whether or not KWin
+    /// switched to the window. An `activated` event for the switch itself comes first.
     ActivateDone {
-        id: String,
+        request: u32,
     },
     /// The highest output scale changed.
     ScaleChanged {
@@ -117,8 +117,13 @@ pub(super) enum MouseButton {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(super) enum Command {
-    /// Activate `id`; once KWin reports it active, minimize `minimize`.
-    Activate { id: String, minimize: Vec<String> },
+    /// Activate `id`; once KWin reports it active, minimize `minimize`. `activateDone`
+    /// returns `request`.
+    Activate {
+        request: u32,
+        id: String,
+        minimize: Vec<String>,
+    },
 }
 
 pub(super) fn commands_json(commands: &[Command]) -> String {
@@ -256,19 +261,20 @@ mod tests {
             matches!(drag, ScriptEvent::DragEnd { revision: 4, x, y, .. } if x == 12.0 && y == -4.0)
         );
         let done: ScriptEvent =
-            serde_json::from_str(r#"{"type":"activateDone","id":"{a}"}"#).unwrap();
-        assert!(matches!(done, ScriptEvent::ActivateDone { id } if id == "{a}"));
+            serde_json::from_str(r#"{"type":"activateDone","request":3}"#).unwrap();
+        assert!(matches!(done, ScriptEvent::ActivateDone { request: 3 }));
     }
 
     #[test]
     fn commands_serialize_with_type_tags() {
         let json = commands_json(&[Command::Activate {
+            request: 3,
             id: "{a}".into(),
             minimize: vec!["{b}".into()],
         }]);
         assert_eq!(
             json,
-            r#"[{"type":"activate","id":"{a}","minimize":["{b}"]}]"#
+            r#"[{"type":"activate","request":3,"id":"{a}","minimize":["{b}"]}]"#
         );
     }
 

@@ -356,7 +356,7 @@ impl KwinSession {
         // Sources first seen while the script started.
         send_positions(&status_tx, self.model.take_updates());
         loop {
-            let focus_deadline = self.model.next_deadline();
+            let model_deadline = self.model.next_deadline();
             let reload_at = self.reload_at;
             tokio::select! {
                 biased;
@@ -374,10 +374,9 @@ impl KwinSession {
                         bail!("Received InitialConfig after daemon initialization");
                     }
                     Some(DaemonControlMessage::Config(ConfigMessage::ThumbnailMoves { updates })) => {
-                        debug!(update_count = updates.len(), "Received thumbnail move batch");
-                        if self.model.apply_moves(&updates) {
-                            self.publish_scene().await?;
-                        }
+                        // It repeats what `send_positions` sent; after a newer drag, applying
+                        // it would move the preview back.
+                        debug!(update_count = updates.len(), "Manager acknowledged positions");
                     }
                 },
 
@@ -415,8 +414,8 @@ impl KwinSession {
                     self.reload_script().await;
                 }
 
-                () = sleep_until(focus_deadline) => {
-                    if self.model.expire_focus_loss(Instant::now()) {
+                () = sleep_until(model_deadline) => {
+                    if self.model.expire(Instant::now()) {
                         self.publish_scene().await?;
                     }
                 }
@@ -549,8 +548,8 @@ impl KwinSession {
                 }
                 return Ok(()); // The scene follows the activation KWin reports back.
             }
-            BridgeEvent::Event(ScriptEvent::ActivateDone { id }) => {
-                self.model.activation_done(&id);
+            BridgeEvent::Event(ScriptEvent::ActivateDone { request }) => {
+                self.model.activation_done(request);
                 return Ok(()); // Only the cycle position changed.
             }
             BridgeEvent::Event(ScriptEvent::ScaleChanged { scale }) => {
