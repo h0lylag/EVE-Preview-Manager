@@ -211,7 +211,7 @@ Item {
             const command = commands[i];
             if (command.type === "activate") {
                 activate(command.id, command.minimize);
-                sendEvent({ type: "activateDone", id: command.id });
+                sendEvent({ type: "activateDone", request: command.request });
             } else {
                 log("unknown command: " + command.type);
             }
