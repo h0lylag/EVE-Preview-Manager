@@ -13,7 +13,9 @@ pub(super) const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::
 
 /// The connected Manager link and the startup configuration it sent.
 pub(super) struct ManagerLink {
-    pub config_rx: IpcReceiver<ConfigMessage>,
+    /// Everything the Manager sends after the startup configuration. It is bridged from the
+    /// start, so a slow backend startup can still see a `Shutdown`.
+    pub control: mpsc::Receiver<DaemonControlMessage>,
     pub status_tx: IpcSender<DaemonMessage>,
     pub initial_config: DaemonConfig,
 }
@@ -58,7 +60,7 @@ pub(super) fn connect(ipc_server_name: String) -> Result<ManagerLink> {
     debug!("Received initial configuration");
 
     Ok(ManagerLink {
-        config_rx,
+        control: spawn_config_bridge(config_rx),
         status_tx,
         initial_config,
     })

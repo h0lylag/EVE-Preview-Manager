@@ -173,12 +173,21 @@ impl Model {
         }
         self.layouts.retain(|id, _| present.contains(id));
         self.windows.clear();
-        self.pending_activation = None;
         for window in windows {
             self.upsert(window);
         }
-        self.active = active.and_then(KwinId::parse);
-        // At startup there is no transition to bridge: apply focus loss at once.
+        self.reset_focus(active.and_then(KwinId::parse));
+    }
+
+    /// KWin is gone: no window has focus, and no activation will be answered.
+    pub fn clear_focus(&mut self) {
+        self.reset_focus(None);
+    }
+
+    /// Set the active window without a transition to bridge: focus loss applies at once.
+    fn reset_focus(&mut self, active: Option<KwinId>) {
+        self.pending_activation = None;
+        self.active = active;
         self.active_source = self.active.filter(|id| self.sources.contains(*id));
         self.focus_loss_deadline = None;
         self.focus_hidden = self.display.hide_when_no_focus && self.active_source.is_none();
@@ -1357,6 +1366,23 @@ mod tests {
         let mut model = cycling_model(profile());
         assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
         model.remove(B);
+        model.set_active(Some(C), Instant::now());
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(A));
+    }
+
+    #[test]
+    fn losing_kwin_clears_focus_and_the_pending_activation() {
+        let mut profile = profile();
+        profile.thumbnail_hide_not_focused = true;
+        let mut model = cycling_model(profile);
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
+        assert!(model.source_focused());
+
+        model.clear_focus();
+        assert!(!model.source_focused());
+        assert_eq!(model.next_deadline(), None);
+        assert!(model.scene(1).previews.iter().all(|p| !p.visible));
+        // The unanswered activation no longer holds the cycle position.
         model.set_active(Some(C), Instant::now());
         assert_eq!(press(&mut model, forward()).as_deref(), Some(A));
     }

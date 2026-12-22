@@ -7,7 +7,7 @@ mod input;
 mod manager;
 mod x11;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::FmtSubscriber;
 
@@ -66,12 +66,9 @@ fn main() -> Result<()> {
                 .build()
                 .expect("Failed to build Tokio runtime");
 
-            rt.block_on(async {
-                if let Err(e) = daemon::run_daemon(ipc_server).await {
-                    eprintln!("Daemon error: {e}");
-                }
-            });
-            Ok(())
+            // A failure exits nonzero, so the Manager reports a crash instead of a normal stop.
+            rt.block_on(daemon::run_daemon(ipc_server))
+                .context("daemon failed")
         }
         None => {
             // Default mode: launch the configuration Manager which manages the daemon lifecycle

@@ -16,7 +16,7 @@ use crate::common::types::SourceIdentity;
 use crate::config::DaemonConfig;
 use crate::input::listener::{CycleCommand, TimestampedCommand};
 use crate::x11::{AppContext, CachedAtoms};
-use ipc_channel::ipc::{IpcReceiver, IpcSender};
+use ipc_channel::ipc::IpcSender;
 
 use super::activation::{self, ActivationOrigin};
 use super::cycle_state::{CycleActivation, CycleState};
@@ -276,14 +276,11 @@ async fn run_event_loop(
     mut hotkey_rx: mpsc::Receiver<TimestampedCommand>,
     hotkey_groups: HashMap<crate::config::HotkeyBinding, Vec<SourceIdentity>>,
     mut sigusr1: tokio::signal::unix::Signal,
-    config_rx: IpcReceiver<ConfigMessage>,
+    mut control: mpsc::Receiver<DaemonControlMessage>,
     status_tx: IpcSender<DaemonMessage>,
     allowed_windows: AllowedWindows,
 ) -> Result<()> {
     debug!("Daemon running (async)");
-
-    // IpcReceiver is blocking, so a thread bridges it into a tokio channel.
-    let mut ipc_config_rx_tokio = manager_link::spawn_config_bridge(config_rx);
 
     // Wrap X11 connection in AsyncFd for async polling
     // This allows us to wake up exactly when X11 has data, without busy polling
@@ -442,7 +439,7 @@ async fn run_event_loop(
             // 2. Handle Manager IPC commands
             // Control is rare and cheap; it precedes input so sustained hotkeys or X traffic cannot
             // starve shutdown.
-            msg = ipc_config_rx_tokio.recv() => {
+            msg = control.recv() => {
                 let Some(msg) = msg else {
                     info!("IPC bridge closed - shutting down daemon");
                     return Ok(());
@@ -618,9 +615,10 @@ async fn run_event_loop(
 pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     if super::kwin::requested_backend() == super::kwin::RequestedBackend::KWin {
         // The KWin backend needs no X11 connection, so the Manager link comes first.
-        let link = manager_link::connect(ipc_server_name)?;
-        match super::kwin::start(&link.initial_config).await {
-            Ok(session) => return super::kwin::run(session, link).await,
+        let mut link = manager_link::connect(ipc_server_name)?;
+        match super::kwin::start(&link.initial_config, &mut link.control).await {
+            Ok(Some(session)) => return super::kwin::run(session, link).await,
+            Ok(None) => return Ok(()), // The Manager stopped the daemon meanwhile.
             Err(error) => {
                 warn!(
                     error = format!("{error:#}"),
@@ -658,7 +656,7 @@ async fn run_x11_daemon(x11: X11Init, link: manager_link::ManagerLink) -> Result
     let screen = &conn.setup().roots[screen_num];
 
     let manager_link::ManagerLink {
-        config_rx,
+        control,
         status_tx,
         initial_config,
     } = link;
@@ -747,7 +745,7 @@ async fn run_x11_daemon(x11: X11Init, link: manager_link::ManagerLink) -> Result
         hotkeys.rx,
         hotkeys.groups,
         sigusr1,
-        config_rx,
+        control,
         status_tx,
         allowed_windows,
     )
@@ -2006,7 +2004,7 @@ mod tests {
                         hotkey_rx,
                         HashMap::new(),
                         signal,
-                        config_rx,
+                        manager_link::spawn_config_bridge(config_rx),
                         status_tx,
                         Arc::new(RwLock::new(HashSet::new())),
                     ),
@@ -2140,7 +2138,7 @@ mod tests {
                         hotkey_rx,
                         HashMap::new(),
                         signal,
-                        config_rx,
+                        manager_link::spawn_config_bridge(config_rx),
                         status_tx,
                         Arc::new(RwLock::new(HashSet::new())),
                     ),
