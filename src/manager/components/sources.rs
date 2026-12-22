@@ -909,4 +909,55 @@ mod tests {
             vec![CycleSlot::Source("Browser Tools Two".to_string())]
         );
     }
+
+    /// Runs in debug builds, where egui panics on layout calls that a grid does not support.
+    #[test]
+    fn expanded_source_rows_render_with_and_without_overrides() {
+        let ctx = Context::default();
+        let mut tab = SourcesTab::default();
+        let mut profile = Profile::default();
+        let mut plain = tab.new_rule.clone();
+        plain.alias = "Plain".to_string();
+        plain.class_pattern = Some("plain".to_string());
+        let mut overridden = plain.clone();
+        overridden.alias = "Overridden".to_string();
+        overridden.active_border_color = Some("#112233".to_string());
+        overridden.active_border_size = Some(3);
+        overridden.inactive_border_color = Some("#445566".to_string());
+        overridden.inactive_border_size = Some(2);
+        overridden.text_color = Some("#778899".to_string());
+        overridden.preview_mode = Some(crate::common::types::PreviewMode::Static {
+            color: "#AABBCC".to_string(),
+        });
+        profile.custom_windows = vec![plain, overridden];
+        let mut hotkeys = HotkeySettingsState::new();
+        // One row at a time: the list scrolls, and rows below its edge are not painted.
+        for (expanded, colors) in [
+            (0, &[][..]),
+            (1, &["#112233", "#445566", "#778899", "#AABBCC"][..]),
+        ] {
+            tab.expanded_rows = HashSet::from([expanded]);
+            for _ in 0..2 {
+                let input = RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 2000.0),
+                    )),
+                    ..RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    assert!(!tab.ui(ui, &mut profile, &mut hotkeys));
+                });
+                output.textures_delta.clear();
+                for color in colors {
+                    assert!(
+                        output.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == *color)
+                        }),
+                        "missing {color}"
+                    );
+                }
+            }
+        }
+    }
 }

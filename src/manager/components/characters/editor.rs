@@ -474,8 +474,6 @@ pub fn render_overrides_section(
                 });
         });
     });
-
-    ui.add_space(ITEM_SPACING);
 }
 
 #[cfg(test)]
@@ -520,6 +518,65 @@ mod tests {
                 }), "missing inherited color {expected}");
             }
             assert_eq!(serde_json::to_value(&settings).unwrap(), before);
+        }
+    }
+
+    /// Runs in debug builds, where egui panics on layout calls that a grid does not support.
+    #[test]
+    fn expanded_character_rows_render_with_and_without_overrides() {
+        let ctx = egui::Context::default();
+        let plain = crate::common::types::CharacterSettings::new(0, 0, 250, 140);
+        let mut overridden = plain.clone();
+        overridden.override_active_border_color = Some("#112233".into());
+        overridden.override_active_border_size = Some(3);
+        overridden.override_inactive_border_color = Some("#445566".into());
+        overridden.override_inactive_border_size = Some(2);
+        overridden.override_text_color = Some("#778899".into());
+        overridden.preview_mode = crate::common::types::PreviewMode::Static {
+            color: "#AABBCC".into(),
+        };
+        let mut profile = Profile::default();
+        let mut state = CharactersState::default();
+        for (name, settings) in [("Plain", plain), ("Overridden", overridden)] {
+            profile.character_thumbnails.insert(name.into(), settings);
+            state.expanded_rows.insert(name.into(), true);
+        }
+        let mut hotkey_state = HotkeySettingsState::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 2000.0),
+            )),
+            ..Default::default()
+        };
+        // A grid lays out from the sizes measured in its first frame.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let mut changed = false;
+                render_character_editor_column(
+                    ui,
+                    &mut profile,
+                    &mut state,
+                    &mut hotkey_state,
+                    &mut changed,
+                );
+                assert!(!changed);
+            });
+            output.textures_delta.clear();
+            let count = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .filter(|shape| {
+                        matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == label)
+                    })
+                    .count()
+            };
+            // The last row of both editors, and every override of one.
+            assert_eq!(count("Preview Visibility:"), 2);
+            for color in ["#112233", "#445566", "#778899", "#AABBCC"] {
+                assert_eq!(count(color), 1, "missing {color}");
+            }
         }
     }
 }
