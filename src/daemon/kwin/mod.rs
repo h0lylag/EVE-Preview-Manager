@@ -539,8 +539,12 @@ impl KwinSession {
             BridgeEvent::Event(ScriptEvent::Activated { id }) => {
                 self.model.set_active(id.as_deref(), Instant::now());
             }
-            BridgeEvent::Event(ScriptEvent::Click { id, button }) => {
-                if let Some(command) = self.model.click(&id, button) {
+            BridgeEvent::Event(ScriptEvent::Click {
+                id,
+                revision,
+                button,
+            }) => {
+                if let Some(command) = self.model.click(&id, revision, button) {
                     self.send_commands(&[command]).await?;
                 }
                 return Ok(()); // The scene follows the activation KWin reports back.
@@ -552,8 +556,8 @@ impl KwinSession {
             BridgeEvent::Event(ScriptEvent::ScaleChanged { scale }) => {
                 self.model.set_scale(xwayland::scale(scale));
             }
-            BridgeEvent::Event(ScriptEvent::DragEnd { id, x, y }) => {
-                if let Some(update) = self.model.drag_end(&id, x, y) {
+            BridgeEvent::Event(ScriptEvent::DragEnd { id, revision, x, y }) => {
+                if let Some(update) = self.model.drag_end(&id, revision, x, y) {
                     send_positions(status_tx, vec![update]);
                 }
             }

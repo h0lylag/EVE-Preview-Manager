@@ -80,6 +80,8 @@ impl fmt::Display for KwinId {
 struct Layout {
     /// The identity the layout was resolved for; a login or logout re-resolves it.
     identity: Option<SourceIdentity>,
+    /// See `PreviewScene::revision`.
+    revision: u32,
     position: Position,
     dimensions: Dimensions,
     preview_mode: PreviewMode,
@@ -99,6 +101,9 @@ pub(super) struct Model {
     windows: HashMap<KwinId, WindowInfo>,
     sources: SourceRegistry<KwinId>,
     layouts: HashMap<KwinId, Layout>,
+    /// The last revision given to a layout. Shared by all of them, so a window that
+    /// loses and regains its preview never repeats one.
+    last_revision: u32,
     cycle: CycleState<KwinId>,
     /// The last activation sent to the script, until it answers. The cycle position stays
     /// on it meanwhile, so quick key presses advance from the requested source instead of
@@ -129,6 +134,7 @@ impl Model {
             windows: HashMap::new(),
             sources: SourceRegistry::default(),
             layouts: HashMap::new(),
+            last_revision: 0,
             cycle,
             pending_activation: None,
             active: None,
@@ -147,6 +153,11 @@ impl Model {
         if self.scale != scale {
             info!(scale, "Xwayland scale");
             self.scale = scale;
+            // A drop in progress reports a position in the old scale.
+            self.last_revision += 1;
+            for layout in self.layouts.values_mut() {
+                layout.revision = self.last_revision;
+            }
         }
     }
 
@@ -371,12 +382,25 @@ impl Model {
         }
     }
 
+    /// The preview a mouse gesture began on, unless it has changed since.
+    fn gesture_target(&self, id: &str, revision: u32) -> Option<KwinId> {
+        let id = KwinId::parse(id)?;
+        let current = self.layouts.get(&id)?.revision;
+        if revision != current {
+            info!(window = %id, revision, current, "Ignoring a mouse gesture: its preview changed");
+            return None;
+        }
+        Some(id)
+    }
+
     /// A click on a preview: a left click activates its source.
-    pub fn click(&mut self, id: &str, button: MouseButton) -> Option<Command> {
+    pub fn click(&mut self, id: &str, revision: u32, button: MouseButton) -> Option<Command> {
         if button != MouseButton::Left {
             return None;
         }
-        let id = KwinId::parse(id).filter(|id| self.sources.contains(*id))?;
+        let id = self
+            .gesture_target(id, revision)
+            .filter(|id| self.sources.contains(*id))?;
         let identity = self.sources.effective_identity(id);
         Some(self.request_activation(id, identity.as_ref()))
     }
@@ -401,8 +425,14 @@ impl Model {
 
     /// A finished drag: snap to the other visible previews, keep the position, and return
     /// the update to save. Unidentified logged-out clients keep their position unsaved.
-    pub fn drag_end(&mut self, id: &str, x: f64, y: f64) -> Option<ThumbnailSpatialUpdate> {
-        let id = KwinId::parse(id)?;
+    pub fn drag_end(
+        &mut self,
+        id: &str,
+        revision: u32,
+        x: f64,
+        y: f64,
+    ) -> Option<ThumbnailSpatialUpdate> {
+        let id = self.gesture_target(id, revision)?;
         let layout = self.layouts.get(&id)?;
         let dragged = Rect {
             x: self.to_native(x),
@@ -512,6 +542,7 @@ impl Model {
             .get(&id)
             .is_none_or(|layout| layout.identity != identity)
         {
+            self.last_revision += 1;
             let window = &self.windows[&id];
             let layout = self.resolve_layout(
                 identity.clone(),
@@ -683,6 +714,7 @@ impl Model {
 
         Layout {
             identity,
+            revision: self.last_revision,
             position,
             dimensions,
             preview_mode,
@@ -787,6 +819,7 @@ impl Model {
 
         PreviewScene {
             id: id.to_string(),
+            revision: layout.revision,
             x,
             y,
             width,
@@ -905,6 +938,23 @@ mod tests {
         let scene = model.scene(1);
         assert_eq!(scene.previews.len(), 1, "{scene:?}");
         scene.previews[0].clone()
+    }
+
+    fn revision(model: &Model, id: &str) -> Option<u32> {
+        let previews = model.scene(1).previews;
+        previews.iter().find(|p| p.id == id).map(|p| p.revision)
+    }
+
+    /// A click that begins and ends on the preview as it is now.
+    fn click(model: &mut Model, id: &str, button: MouseButton) -> Option<Command> {
+        let revision = revision(model, id).unwrap_or_default();
+        model.click(id, revision, button)
+    }
+
+    /// A drag that begins and ends on the preview as it is now.
+    fn drag(model: &mut Model, id: &str, x: f64, y: f64) -> Option<ThumbnailSpatialUpdate> {
+        let revision = revision(model, id).unwrap_or_default();
+        model.drag_end(id, revision, x, y)
     }
 
     #[test]
@@ -1179,15 +1229,19 @@ mod tests {
         model.upsert(window("{00000000-0000-0000-0000-00000000000c}", "Firefox"));
 
         assert_eq!(
-            model.click(A, MouseButton::Left),
+            click(&mut model, A, MouseButton::Left),
             Some(Command::Activate {
                 id: A.into(),
                 minimize: vec![B.into()],
             })
         );
-        assert_eq!(model.click(A, MouseButton::Right), None);
+        assert_eq!(click(&mut model, A, MouseButton::Right), None);
         assert_eq!(
-            model.click("{00000000-0000-0000-0000-00000000000c}", MouseButton::Left),
+            click(
+                &mut model,
+                "{00000000-0000-0000-0000-00000000000c}",
+                MouseButton::Left
+            ),
             None,
             "only sources have previews"
         );
@@ -1196,7 +1250,7 @@ mod tests {
         plain.upsert(window(A, "EVE - Alice"));
         plain.upsert(window(B, "EVE - Bob"));
         assert_eq!(
-            plain.click(B, MouseButton::Left),
+            click(&mut plain, B, MouseButton::Left),
             Some(Command::Activate {
                 id: B.into(),
                 minimize: Vec::new(),
@@ -1215,7 +1269,7 @@ mod tests {
         model.upsert(window(A, "EVE - Alice"));
         model.upsert(window(B, "EVE - Bob"));
         assert_eq!(
-            model.click(A, MouseButton::Left),
+            click(&mut model, A, MouseButton::Left),
             Some(Command::Activate {
                 id: A.into(),
                 minimize: Vec::new(),
@@ -1239,7 +1293,7 @@ mod tests {
         assert!(model.take_updates().is_empty(), "both sources were known");
 
         // Dropped 8 px right of Alice's right edge: snaps flush against it.
-        let update = model.drag_end(B, 108.0, 3.0).expect("Bob is identified");
+        let update = drag(&mut model, B, 108.0, 3.0).expect("Bob is identified");
         assert_eq!(update.source.name, "Bob");
         assert_eq!(update.position, Position::new(100, 0));
         assert_eq!(update.dimensions, Dimensions::new(100, 50));
@@ -1249,15 +1303,63 @@ mod tests {
         assert_eq!((saved.x, saved.y), (100, 0));
 
         // Far from everything: kept where dropped.
-        let update = model.drag_end(B, 600.0, 400.0).unwrap();
+        let update = drag(&mut model, B, 600.0, 400.0).unwrap();
         assert_eq!(update.position, Position::new(600, 400));
+    }
+
+    #[test]
+    fn a_gesture_begun_before_a_character_switch_is_ignored() {
+        let mut profile = profile();
+        profile.thumbnail_snap_threshold = 0;
+        for name in ["Alice", "Bob"] {
+            profile
+                .character_thumbnails
+                .insert(name.into(), CharacterSettings::new(300, 300, 100, 50));
+        }
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        let pressed = revision(&model, A).unwrap();
+        // Unrelated changes leave a gesture alone.
+        let mut minimized = window(A, "EVE - Alice");
+        minimized.minimized = true;
+        model.upsert(minimized);
+        model.upsert(window(B, "EVE - Carol"));
+        assert_eq!(revision(&model, A), Some(pressed));
+
+        model.upsert(window(A, "EVE - Bob"));
+        assert_eq!(model.drag_end(A, pressed, 700.0, 500.0), None);
+        assert_eq!(model.click(A, pressed, MouseButton::Left), None);
+        let bob = &model.scene(1).previews[0];
+        assert_eq!((bob.x, bob.y), (300, 300));
+
+        // Drags and clicks that begin on Bob work.
+        let update = drag(&mut model, A, 700.0, 500.0).unwrap();
+        assert_eq!(update.source.name, "Bob");
+        assert_eq!(update.position, Position::new(700, 500));
+        assert!(click(&mut model, A, MouseButton::Left).is_some());
+    }
+
+    #[test]
+    fn a_gesture_does_not_survive_a_scale_change_or_a_new_preview() {
+        let mut model = model(profile());
+        model.upsert(window(A, "EVE - Alice"));
+        let pressed = revision(&model, A).unwrap();
+        model.set_scale(1.0);
+        assert_eq!(revision(&model, A), Some(pressed), "the scale is the same");
+        model.set_scale(1.5);
+        assert_eq!(model.drag_end(A, pressed, 700.0, 500.0), None);
+
+        let pressed = revision(&model, A).unwrap();
+        model.remove(A);
+        model.upsert(window(A, "EVE - Alice"));
+        assert_eq!(model.click(A, pressed, MouseButton::Left), None);
     }
 
     #[test]
     fn unidentified_previews_move_without_saving() {
         let mut model = model(profile());
         model.upsert(window(A, "EVE"));
-        assert_eq!(model.drag_end(A, 10.0, 20.0), None);
+        assert_eq!(drag(&mut model, A, 10.0, 20.0), None);
         let preview = only_preview(&model);
         assert_eq!((preview.x, preview.y), (10, 20));
     }
@@ -1489,7 +1591,7 @@ mod tests {
         assert_eq!(alice.content_scale, 1.0 / 1.5);
 
         // A drop is reported in logical pixels and saved in Xwayland pixels.
-        let update = model.drag_end(A, 200.0, 100.0).unwrap();
+        let update = drag(&mut model, A, 200.0, 100.0).unwrap();
         assert_eq!(update.position, Position::new(300, 150));
         assert_eq!(update.dimensions, Dimensions::new(250, 140));
         let alice = &model.scene(2).previews[0];
@@ -1534,7 +1636,7 @@ mod tests {
     #[test]
     fn a_drag_acknowledgement_does_not_stack_windows_sharing_an_alias() {
         let mut model = two_browsers(false);
-        let update = model.drag_end(A, 1200.0, 900.0).unwrap();
+        let update = drag(&mut model, A, 1200.0, 900.0).unwrap();
         assert!(!model.apply_moves(&[update]));
         let previews = model.scene(1).previews;
         assert_eq!((previews[0].x, previews[0].y), (1200, 900));
@@ -1545,7 +1647,7 @@ mod tests {
     fn a_new_character_keeps_the_preview_it_logs_in_on() {
         let mut moved = model(profile());
         moved.upsert(window(A, "EVE"));
-        moved.drag_end(A, 900.0, 700.0);
+        drag(&mut moved, A, 900.0, 700.0);
         moved.upsert(window(A, "EVE - Brand New"));
         let preview = only_preview(&moved);
         assert_eq!((preview.x, preview.y), (900, 700));
@@ -1577,7 +1679,7 @@ mod tests {
         model.upsert(window(A, "EVE - Alice"));
         model.upsert(window(A, "EVE"));
         model.upsert(window(B, "EVE"));
-        model.drag_end(B, 900.0, 700.0);
+        drag(&mut model, B, 900.0, 700.0);
 
         model.replace_windows(vec![window(A, "EVE"), window(B, "EVE")], None);
         let previews = model.scene(1).previews;
@@ -1607,7 +1709,7 @@ mod tests {
                 minimized(model.hotkey(&forward(), &HotkeyGroups::new())),
                 minimize_on_switch
             );
-            assert!(!minimized(model.click(A, MouseButton::Left)));
+            assert!(!minimized(click(&mut model, A, MouseButton::Left)));
         }
     }
 }

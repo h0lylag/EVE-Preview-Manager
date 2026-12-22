@@ -128,6 +128,7 @@ Item {
     function previewRow(p) {
         return {
             wid: p.id,
+            revision: p.revision,
             px: p.x,
             py: p.y,
             pw: p.width,
@@ -300,6 +301,19 @@ Item {
             readonly property int sceneX: model.px
             readonly property int sceneY: model.py
 
+            // The preview's revision at the press, sent back with the gesture's result.
+            readonly property int revision: model.revision
+            property int pressRevision: 0
+            // This gesture must do nothing: another button joined in, or the preview now
+            // stands for something else. Only the first press of the next one clears it.
+            property bool cancelled: false
+
+            function cancelGesture() {
+                cancelled = true;
+                dragging = false;
+                settling = false;
+            }
+
             flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.BypassWindowManagerHint
             transientParent: null
             title: root.previewTitle
@@ -313,6 +327,7 @@ Item {
             onCappedChanged: live = !capped
             onSceneXChanged: settling = false
             onSceneYChanged: settling = false
+            onRevisionChanged: cancelGesture()
             // A window hidden mid-drag gets no release: end the drag at the scene's position.
             onVisibleChanged: {
                 if (!visible) {
@@ -371,6 +386,12 @@ Item {
                 preventStealing: true
 
                 onPressed: function (mouse) {
+                    if (mouse.buttons & ~mouse.button) {
+                        win.cancelGesture();
+                        return;
+                    }
+                    win.cancelled = false;
+                    win.pressRevision = win.revision;
                     if (mouse.button !== Qt.RightButton)
                         return;
                     const cursor = KWinComponents.Workspace.cursorPos;
@@ -396,13 +417,25 @@ Item {
                         return; // Not moved.
                     win.settling = true;
                     settle.restart();
-                    root.sendEvent({ type: "dragEnd", id: win.wid, x: win.dragX, y: win.dragY });
+                    root.sendEvent({
+                        type: "dragEnd",
+                        id: win.wid,
+                        revision: win.pressRevision,
+                        x: win.dragX,
+                        y: win.dragY
+                    });
                 }
                 // A grab taken away mid-drag: return to the scene's position.
                 onCanceled: win.dragging = false
                 onClicked: function (mouse) {
-                    if (mouse.button === Qt.LeftButton)
-                        root.sendEvent({ type: "click", id: win.wid, button: "left" });
+                    if (mouse.button !== Qt.LeftButton || win.cancelled)
+                        return;
+                    root.sendEvent({
+                        type: "click",
+                        id: win.wid,
+                        revision: win.pressRevision,
+                        button: "left"
+                    });
                 }
             }
 

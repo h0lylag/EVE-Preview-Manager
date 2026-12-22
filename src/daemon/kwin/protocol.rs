@@ -79,11 +79,15 @@ pub(super) enum ScriptEvent {
     /// A click (press and release inside the preview) that was not a drag.
     Click {
         id: String,
+        /// The preview's `PreviewScene::revision` when the button went down.
+        revision: u32,
         button: MouseButton,
     },
     /// The user finished dragging a preview; `x`/`y` is where it was dropped.
     DragEnd {
         id: String,
+        /// As for `Click`.
+        revision: u32,
         x: f64,
         y: f64,
     },
@@ -144,6 +148,9 @@ impl Scene {
 pub(super) struct PreviewScene {
     /// Source window, as KWin's `{uuid}`.
     pub id: String,
+    /// Changes when the preview comes to stand for another source or scale. Clicks and
+    /// drops return it, so one that began before the change can be told apart.
+    pub revision: u32,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -232,17 +239,22 @@ mod tests {
     #[test]
     fn input_events_parse() {
         let click: ScriptEvent =
-            serde_json::from_str(r#"{"type":"click","id":"{a}","button":"left"}"#).unwrap();
+            serde_json::from_str(r#"{"type":"click","id":"{a}","revision":4,"button":"left"}"#)
+                .unwrap();
         assert!(matches!(
             click,
             ScriptEvent::Click {
+                revision: 4,
                 button: MouseButton::Left,
                 ..
             }
         ));
         let drag: ScriptEvent =
-            serde_json::from_str(r#"{"type":"dragEnd","id":"{a}","x":12,"y":-4}"#).unwrap();
-        assert!(matches!(drag, ScriptEvent::DragEnd { x, y, .. } if x == 12.0 && y == -4.0));
+            serde_json::from_str(r#"{"type":"dragEnd","id":"{a}","revision":4,"x":12,"y":-4}"#)
+                .unwrap();
+        assert!(
+            matches!(drag, ScriptEvent::DragEnd { revision: 4, x, y, .. } if x == 12.0 && y == -4.0)
+        );
         let done: ScriptEvent =
             serde_json::from_str(r#"{"type":"activateDone","id":"{a}"}"#).unwrap();
         assert!(matches!(done, ScriptEvent::ActivateDone { id } if id == "{a}"));
