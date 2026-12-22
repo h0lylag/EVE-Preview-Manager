@@ -63,6 +63,7 @@ See the [keyboard and mouse bindings guide](bindings.md) for preview controls, h
 - **Required:** OpenGL, fontconfig, dbus, libxkbcommon, libxcb (standard on most distros).
 - **Recommended:** Wayland (via XWayland). Native X11 environments are supported but users may experience issues with preview overlays fighting for Z-order and incorrect image offsets.
 - **Optional:** If using evdev instead of x11 hotkeys, you will need to add your user to the `input` group. Not recommended unless you know what you're doing.
+- **Experimental:** On KDE Plasma 6 Wayland, KWin can draw the previews itself. See [KWin previews](kwin-previews.md).
 
 <br>
 
