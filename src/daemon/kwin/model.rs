@@ -219,7 +219,7 @@ impl Model {
         self.sync_cycle_position();
     }
 
-    /// A window appeared or changed (caption or minimized state).
+    /// A window appeared or changed (caption, class or minimized state).
     pub fn upsert(&mut self, window: WindowInfo) {
         let Some(id) = KwinId::parse(&window.id) else {
             debug!(id = %window.id, "Ignoring KWin window with an unreadable id");
@@ -830,7 +830,12 @@ impl Model {
                 argb_hex(HexColor::parse(color).map_or(0xFF00_0000, HexColor::argb32)),
             ),
         };
+        // A preview turned off for its source must not keep KWin rendering that source. One
+        // that is only hidden for now keeps its thumbnail, so it reappears at once.
+        let live = live && layout.enabled;
         let visible = self.is_visible(id);
+        let (label_font, label_font_style) =
+            crate::daemon::font::discovery::parse_font_name(&profile.thumbnail_text_font);
         let (x, width) = logical_span(layout.position.x, layout.dimensions.width, self.scale);
         let (y, height) = logical_span(layout.position.y, layout.dimensions.height, self.scale);
 
@@ -850,11 +855,8 @@ impl Model {
             border_color: argb_hex(border_color),
             label,
             label_color: argb_hex(label_color),
-            label_font: crate::daemon::font::discovery::parse_font_name(
-                &profile.thumbnail_text_font,
-            )
-            .0
-            .to_string(),
+            label_font: label_font.to_string(),
+            label_font_style: label_font_style.unwrap_or_default().to_string(),
             label_size: profile.thumbnail_text_size,
             label_x: i32::from(self.display.text_offset.x),
             label_y: i32::from(self.display.text_offset.y),
@@ -1072,7 +1074,11 @@ mod tests {
         rule.default_height = 100;
         profile.custom_windows.push(rule);
         let mut model = model(profile);
+        // Windows can get their class after they appear.
         let mut firefox = window(A, "Dotlan");
+        firefox.class = String::new();
+        model.upsert(firefox.clone());
+        assert!(model.scene(1).previews.is_empty());
         firefox.class = "firefox".into();
         model.upsert(firefox);
         let preview = only_preview(&model);
@@ -1138,6 +1144,42 @@ mod tests {
         let mut model = Model::new(config, 30, HashSet::new());
         model.upsert(window(A, "EVE - Alice"));
         assert!(!only_preview(&model).visible);
+    }
+
+    #[test]
+    fn only_previews_turned_off_for_their_source_drop_the_thumbnail() {
+        let mut profile = profile();
+        let mut alice = CharacterSettings::new(0, 0, 320, 180);
+        alice.override_render_preview = Some(false);
+        profile.character_thumbnails.insert("Alice".into(), alice);
+        let mut model = model(profile);
+        model.upsert(window(A, "EVE - Alice"));
+        model.upsert(window(B, "EVE - Bob"));
+        model.hotkey(&CycleCommand::TogglePreviews, &HotkeyGroups::new());
+        let previews = model.scene(1).previews;
+        assert!(previews.iter().all(|p| !p.visible));
+        assert!(!previews[0].live, "turned off for Alice");
+        assert!(previews[1].live, "only hidden for now");
+
+        // Logging in as someone else brings the thumbnail back.
+        model.upsert(window(A, "EVE - Carol"));
+        assert!(model.scene(1).previews[0].live);
+    }
+
+    #[test]
+    fn the_label_font_keeps_its_style() {
+        for (name, family, style) in [
+            ("DejaVu Sans", "DejaVu Sans", ""),
+            ("DejaVu Sans Bold Oblique", "DejaVu Sans", "Bold Oblique"),
+        ] {
+            let mut profile = profile();
+            profile.thumbnail_text_font = name.into();
+            let mut model = model(profile);
+            model.upsert(window(A, "EVE - Alice"));
+            let preview = only_preview(&model);
+            assert_eq!(preview.label_font, family);
+            assert_eq!(preview.label_font_style, style);
+        }
     }
 
     #[test]
@@ -1637,14 +1679,14 @@ mod tests {
         assert_eq!((alice.x, alice.y), (200, 100));
     }
 
-    /// Two windows matching one custom rule with the alias "Browser".
-    fn two_browsers(limit: bool) -> Model {
+    /// Two windows matching one "Single Instance" custom rule with the alias "Browser".
+    fn two_browsers() -> Model {
         let mut profile = profile();
         let mut rule: CustomWindowRule = serde_json::from_str(
             r#"{"title_pattern":null,"class_pattern":"firefox","alias":"Browser"}"#,
         )
         .unwrap();
-        rule.limit = limit;
+        rule.limit = true;
         profile.custom_windows.push(rule);
         let mut model = model(profile);
         for id in [A, B] {
@@ -1662,7 +1704,7 @@ mod tests {
 
     #[test]
     fn a_single_instance_rule_shows_one_preview_and_hands_it_over() {
-        let mut model = two_browsers(true);
+        let mut model = two_browsers();
         assert_eq!(only_preview(&model).id, A);
         model.upsert(browser(A));
         assert_eq!(only_preview(&model).id, A, "the preview stays put");

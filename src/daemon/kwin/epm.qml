@@ -143,6 +143,7 @@ Item {
             label: p.label,
             labelColor: p.labelColor,
             labelFont: p.labelFont,
+            labelFontStyle: p.labelFontStyle,
             labelSize: Math.max(1, p.labelSize),
             labelX: p.labelX,
             labelY: p.labelY,
@@ -250,13 +251,17 @@ Item {
         unloadCall.call();
     }
 
-    // Reports title and minimize changes of one window. The connections belong to the script,
-    // so they go when it is unloaded; handlers connected in JavaScript would outlive it.
+    // Reports title, class and minimize changes of one window. The connections belong to the
+    // script, so they go when it is unloaded; handlers connected in JavaScript would outlive
+    // it.
     Component {
         id: windowWatcher
 
         Connections {
             function onCaptionNormalChanged() {
+                root.sendEvent({ type: "windowChanged", window: root.windowInfo(target) });
+            }
+            function onWindowClassChanged() {
                 root.sendEvent({ type: "windowChanged", window: root.windowInfo(target) });
             }
             function onMinimizedChanged() {
@@ -269,8 +274,9 @@ Item {
         id: previewModel
     }
 
-    // One frameless, unmanaged KWin-internal window per preview. Opacity is applied to
-    // the content, not the window, so KWin sees an opaque-opacity ARGB window.
+    // One frameless, unmanaged KWin-internal window per preview. The window's own opacity
+    // stays at 1: KWin ignores translucent windows when it scans out a fullscreen client
+    // directly, which would hide the previews over it.
     Instantiator {
         model: previewModel
 
@@ -439,78 +445,87 @@ Item {
                 }
             }
 
-            // Laid out in Xwayland pixels, like the profile's border and label sizes.
+            // Opacity for the preview as a whole. Without the layer each item would blend on its
+            // own, and the black behind the thumbnail would show through it. The layer sits
+            // outside the scaled content, so its texture has the window's size.
             Item {
-                width: win.width / model.contentScale
-                height: win.height / model.contentScale
-                scale: model.contentScale
-                transformOrigin: Item.TopLeft
+                anchors.fill: parent
                 opacity: model.alpha
+                layer.enabled: model.alpha < 1
 
-                Rectangle {
-                    anchors.fill: parent
-                    color: model.live ? "black" : model.fill
-                }
-
-                KWinComponents.WindowThumbnail {
-                    anchors.fill: parent
-                    visible: model.live
-                    wId: model.live && win.live ? win.wid : root.nullId
-                }
-
-                Rectangle {
-                    anchors.fill: parent
-                    visible: model.minimizedOverlay
-                    color: "#80000000"
-
-                    Text {
-                        anchors.centerIn: parent
-                        text: "MINIMIZED"
-                        color: "white"
-                        font.pixelSize: 14
-                    }
-                }
-
-                // Skipped while cycling: a red cross under the label, as on X11.
+                // Laid out in Xwayland pixels, like the profile's border and label sizes.
                 Item {
-                    anchors.fill: parent
-                    visible: model.skipped
-                    clip: true
+                    width: win.width / model.contentScale
+                    height: win.height / model.contentScale
+                    scale: model.contentScale
+                    transformOrigin: Item.TopLeft
 
-                    Repeater {
-                        model: [1, -1]
+                    Rectangle {
+                        anchors.fill: parent
+                        color: model.live ? "black" : model.fill
+                    }
 
-                        Rectangle {
-                            required property int modelData
+                    KWinComponents.WindowThumbnail {
+                        anchors.fill: parent
+                        visible: model.live
+                        wId: model.live && win.live ? win.wid : root.nullId
+                    }
 
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: model.minimizedOverlay
+                        color: "#80000000"
+
+                        Text {
                             anchors.centerIn: parent
-                            width: Math.hypot(parent.width, parent.height)
-                            height: 3
-                            rotation: modelData * Math.atan2(parent.height, parent.width) * 180 / Math.PI
-                            color: "red"
-                            antialiasing: true
+                            text: "MINIMIZED"
+                            color: "white"
+                            font.pixelSize: 14
                         }
                     }
-                }
 
-                Text {
-                    x: model.labelX
-                    y: model.labelY
-                    visible: text !== ""
-                    text: model.label
-                    // Labels come from window titles, which must never load as rich text.
-                    textFormat: Text.PlainText
-                    color: model.labelColor
-                    font.family: model.labelFont
-                    font.pixelSize: model.labelSize
-                }
+                    // Skipped while cycling: a red cross under the label, as on X11.
+                    Item {
+                        anchors.fill: parent
+                        visible: model.skipped
+                        clip: true
 
-                Rectangle {
-                    anchors.fill: parent
-                    visible: model.borderWidth > 0
-                    color: "transparent"
-                    border.width: model.borderWidth
-                    border.color: model.borderColor
+                        Repeater {
+                            model: [1, -1]
+
+                            Rectangle {
+                                required property int modelData
+
+                                anchors.centerIn: parent
+                                width: Math.hypot(parent.width, parent.height)
+                                height: 3
+                                rotation: modelData * Math.atan2(parent.height, parent.width) * 180 / Math.PI
+                                color: "red"
+                                antialiasing: true
+                            }
+                        }
+                    }
+
+                    Text {
+                        x: model.labelX
+                        y: model.labelY
+                        visible: text !== ""
+                        text: model.label
+                        // Labels come from window titles, which must never load as rich text.
+                        textFormat: Text.PlainText
+                        color: model.labelColor
+                        font.family: model.labelFont
+                        font.styleName: model.labelFontStyle
+                        font.pixelSize: model.labelSize
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: model.borderWidth > 0
+                        color: "transparent"
+                        border.width: model.borderWidth
+                        border.color: model.borderColor
+                    }
                 }
             }
         }
