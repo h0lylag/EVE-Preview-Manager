@@ -2,7 +2,7 @@
 //!
 //! KWin draws the previews inside a QML script that this module generates and loads.
 //! The daemon keeps every decision; the script reports windows and applies scenes.
-//! See `docs/kwin-previews-plan.md`.
+//! See `kwin-previews.md` in the repository root for its limits and manual checks.
 
 mod bridge;
 mod model;
