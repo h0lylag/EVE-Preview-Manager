@@ -61,7 +61,7 @@ pub(super) enum ScriptEvent {
     WindowAdded {
         window: WindowInfo,
     },
-    /// Caption or minimized state changed.
+    /// Caption, class or minimized state changed.
     WindowChanged {
         window: WindowInfo,
     },
@@ -175,7 +175,10 @@ pub(super) struct PreviewScene {
     /// Empty draws no label.
     pub label: String,
     pub label_color: String,
+    /// Font family.
     pub label_font: String,
+    /// Style name within the family, such as `Bold`; empty for the default.
+    pub label_font_style: String,
     pub label_size: u16,
     pub label_x: i32,
     pub label_y: i32,
