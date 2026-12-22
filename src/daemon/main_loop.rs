@@ -178,12 +178,11 @@ async fn run_event_loop(
     ctx: &mut EventContext<'_, '_>,
     mut hotkeys: mpsc::Receiver<TimestampedCommand>,
     mut sigusr1: tokio::signal::unix::Signal,
-    config_rx: IpcReceiver<ConfigMessage>,
+    mut commands: mpsc::Receiver<DaemonControlMessage>,
     allowed_windows: AllowedWindows,
 ) -> Result<()> {
     debug!("Daemon running (async)");
     let conn = ctx.app_ctx.conn;
-    let mut commands = manager_link::forward_commands(config_rx);
 
     // Wrap X11 connection in AsyncFd for async polling
     // This allows us to wake up exactly when X11 has data, without busy polling
@@ -357,14 +356,15 @@ async fn run_connected(
     config_rx: IpcReceiver<ConfigMessage>,
     status_tx: IpcSender<DaemonMessage>,
 ) -> Result<()> {
-    let Some(link) = manager_link::receive_config(config_rx, status_tx)? else {
+    let Some(mut link) = manager_link::receive_config(config_rx, status_tx)? else {
         return Ok(());
     };
     let x11 = match x11 {
         Some(x11) => x11,
         None => {
-            match super::kwin::start(&link.initial_config).await {
-                Ok(session) => return super::kwin::run(session, link).await,
+            match super::kwin::start(&link.initial_config, &mut link.control).await {
+                Ok(Some(session)) => return super::kwin::run(session, link).await,
+                Ok(None) => return Ok(()), // The Manager stopped the daemon meanwhile.
                 Err(error) => {
                     warn!(
                         error = format!("{error:#}"),
@@ -391,7 +391,7 @@ async fn run_x11_daemon(x11: X11Init, link: ManagerLink) -> Result<()> {
         compositor: &compositor,
     };
     let ManagerLink {
-        config_rx,
+        control,
         status_tx,
         initial_config: mut daemon_config,
         memory,
@@ -438,7 +438,7 @@ async fn run_x11_daemon(x11: X11Init, link: ManagerLink) -> Result<()> {
         .context("Failed to get initial list of tracked source windows")?;
     initialize_thumbnail_borders(&mut ctx);
 
-    run_event_loop(&mut ctx, hotkeys, sigusr1, config_rx, allowed_windows).await
+    run_event_loop(&mut ctx, hotkeys, sigusr1, control, allowed_windows).await
 }
 
 /// Act on a shortcut, if shortcuts apply where the focus is now.

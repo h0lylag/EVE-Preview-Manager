@@ -6,12 +6,14 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the script and the daemon stop understanding each other.
-pub(super) const PROTOCOL_VERSION: u32 = 5;
+pub(super) const PROTOCOL_VERSION: u32 = 6;
 
 /// First call from a freshly started script.
 #[derive(Debug, Deserialize)]
 pub(super) struct Hello {
     pub protocol: u32,
+    /// Which load of the script this is.
+    pub generation: u32,
     pub windows: Vec<WindowInfo>,
     /// KWin's active window, if any.
     pub active: Option<String>,
@@ -42,6 +44,14 @@ pub(super) struct WindowInfo {
     pub x: f64,
     pub y: f64,
     pub kind: WindowKind,
+}
+
+/// A later notification and the script load that sent it.
+#[derive(Debug, Deserialize)]
+pub(super) struct EventMessage {
+    pub generation: u32,
+    #[serde(flatten)]
+    pub event: ScriptEvent,
 }
 
 /// Later notifications from the script.
@@ -175,10 +185,11 @@ mod tests {
     #[test]
     fn hello_parses_window_list() {
         let hello: Hello = serde_json::from_str(&format!(
-            r#"{{"protocol":5,"windows":[{WINDOW}],"active":"{{a}}","scale":1.5}}"#
+            r#"{{"protocol":6,"generation":2,"windows":[{WINDOW}],"active":"{{a}}","scale":1.5}}"#
         ))
         .unwrap();
-        assert_eq!(hello.protocol, 5);
+        assert_eq!(hello.protocol, 6);
+        assert_eq!(hello.generation, 2);
         assert_eq!(hello.scale, 1.5);
         assert_eq!(hello.windows.len(), 1);
         assert_eq!(hello.windows[0].caption, "EVE - Pilot");
@@ -246,6 +257,20 @@ mod tests {
         assert_eq!(
             json,
             r#"[{"type":"activate","id":"{a}","minimize":["{b}"]}]"#
+        );
+    }
+
+    #[test]
+    fn events_carry_their_generation() {
+        let message: EventMessage =
+            serde_json::from_str(r#"{"type":"sceneApplied","seq":7,"generation":2}"#).unwrap();
+        assert_eq!(message.generation, 2);
+        assert!(matches!(
+            message.event,
+            ScriptEvent::SceneApplied { seq: 7 }
+        ));
+        assert!(
+            serde_json::from_str::<EventMessage>(r#"{"type":"sceneApplied","seq":7}"#).is_err()
         );
     }
 

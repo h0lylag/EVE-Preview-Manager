@@ -1219,7 +1219,7 @@ fn confirmed_activation_case(
                     &mut events,
                     hotkey_rx,
                     signal,
-                    config_rx,
+                    manager_link::forward_commands(config_rx),
                     AllowedWindows::default(),
                 ),
             )
@@ -1346,7 +1346,7 @@ fn heartbeat_and_shutdown_are_not_starved_by_sustained_hotkeys() {
                     &mut events,
                     hotkey_rx,
                     signal,
-                    config_rx,
+                    manager_link::forward_commands(config_rx),
                     AllowedWindows::default(),
                 ),
             )

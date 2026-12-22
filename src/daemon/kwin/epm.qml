@@ -17,6 +17,8 @@ Item {
     readonly property string scriptName: @SCRIPT_NAME@
     readonly property string previewTitle: @PREVIEW_TITLE@
     readonly property int protocol: @PROTOCOL@
+    // Which load of the script this is; EPM ignores calls from earlier ones.
+    readonly property int generation: @GENERATION@
     readonly property string nullId: "{00000000-0000-0000-0000-000000000000}"
 
     // Sequence number of the last applied scene; -1 before the first one.
@@ -107,6 +109,7 @@ Item {
         const active = KWinComponents.Workspace.activeWindow;
         helloCall.arguments = [JSON.stringify({
             protocol: root.protocol,
+            generation: root.generation,
             windows: windows,
             active: active ? String(active.internalId) : null,
             scale: outputScale
@@ -117,6 +120,7 @@ Item {
     function sendEvent(event) {
         if (stopping)
             return;
+        event.generation = generation;
         eventCall.arguments = [JSON.stringify(event)];
         eventCall.call();
     }
