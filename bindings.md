@@ -33,7 +33,7 @@ Use the exact modifier combination you assigned. For example, a binding for **Ct
 | **Character hotkey** | Switch directly to a character. Assign the same binding to multiple characters to cycle between them. |
 | **Custom-source hotkey** | Switch to a configured custom source window. |
 | **Load Profile Hotkey** | Switch to the associated profile. |
-| **Toggle Skip Hotkey** | Temporarily skip the focused EVE character when cycling. Press again to include it. The character must have a preview. |
+| **Toggle Skip Hotkey** | Temporarily skip the focused EVE character or custom source when cycling. Press again to include it. This also works while its preview is hidden or turned off. |
 | **Toggle Previews Hotkey** | Temporarily hide or show previews. Previews you have individually disabled stay hidden. |
 
 For characters sharing a hotkey, those in the group named **Default** come first in that group's order; the remaining characters follow alphabetically.
@@ -49,11 +49,13 @@ Enable **Include logged-out characters** to include client windows whose charact
 
 Left-click, right-click, and scroll-wheel movement cannot be assigned in the binding dialog. Moving a preview with right-click works independently of your hotkey backend.
 
+With X11, a key you press while still holding a hotkey may not reach the game. Release the hotkey first.
+
 ### When hotkeys work
 
 **Require EVE window focus** is enabled by default. With this setting on, focus an EVE client or a configured custom source before using hotkeys. This applies to cycling, direct switching, profile switching, and preview visibility.
 
-Turn this setting off if you want hotkeys to work while other applications are focused. **Toggle Skip** still needs a focused EVE character to determine which character to skip.
+Turn this setting off if you want hotkeys to work while other applications are focused. **Toggle Skip** still needs a focused EVE client or custom source, so that it knows which one to skip.
 
 ## Manager controls
 
