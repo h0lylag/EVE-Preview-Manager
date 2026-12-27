@@ -75,3 +75,5 @@ Right-click the tray icon to open its menu:
 - **Profile selection** — switch to another profile.
 - **Save Thumbnail Positions** — save your current preview layout.
 - **Quit** — exit the application.
+
+If your desktop's tray goes away while the manager is hidden in it, the window opens by itself after a few seconds.

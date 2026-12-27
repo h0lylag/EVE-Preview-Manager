@@ -2,12 +2,48 @@
 #[cfg(target_os = "linux")]
 use eframe::egui;
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+#[cfg(target_os = "linux")]
+use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
 use crate::manager::{
     state::SharedState, utils::load_tray_icon_pixmap, window_lifecycle::ShowWindowSignal,
 };
+
+/// The desktop's tray service, as ksni last reported it.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrayWatcher {
+    pub(crate) online: bool,
+    /// Counts the reports, so that a wait can tell whether another came in the meantime.
+    reports: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for TrayWatcher {
+    fn default() -> Self {
+        Self {
+            online: true,
+            reports: 0,
+        }
+    }
+}
+
+/// Whether the desktop has a tray service now.
+///
+/// ksni starts following the service only after it registered the icon, so it misses a loss in
+/// between.
+#[cfg(target_os = "linux")]
+pub(crate) async fn tray_service_exists() -> zbus::Result<bool> {
+    let connection = zbus::Connection::session().await?;
+    let bus = zbus::fdo::DBusProxy::new(&connection).await?;
+    let service = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher")?;
+    Ok(bus.name_has_owner(service).await?)
+}
 
 /// System tray icon integration handling menu events and status updates
 #[cfg(target_os = "linux")]
@@ -16,6 +52,9 @@ pub struct AppTray {
     pub ctx: egui::Context,
     pub is_flatpak: bool,
     pub(crate) show_window_signal: ShowWindowSignal,
+    /// Whether the desktop shows the icon.
+    pub(crate) ready: Arc<AtomicBool>,
+    pub(crate) watcher: watch::Sender<TrayWatcher>,
     /// The profile names in the last menu, and whether it had the hidden row.
     pub(crate) last_menu: Mutex<(Vec<String>, bool)>,
 }
@@ -39,6 +78,13 @@ impl AppTray {
             *last = (profile_names.to_vec(), hidden_row);
         }
         last.1
+    }
+
+    fn report_watcher(&self, online: bool) {
+        self.watcher.send_modify(|watcher| {
+            watcher.online = online;
+            watcher.reports += 1;
+        });
     }
 
     fn request_show_window(&self) {
@@ -77,6 +123,21 @@ impl ksni::Tray for AppTray {
 
     fn activate(&mut self, _x: i32, _y: i32) {
         self.request_show_window();
+    }
+
+    /// ksni calls this before it registers the icon again, and `watcher_offline` if that fails.
+    /// The tray thread sets `ready` once the icon is registered.
+    fn watcher_online(&self) {
+        tracing::info!("The system tray is back");
+        self.report_watcher(true);
+    }
+
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        tracing::warn!(?reason, "The system tray is gone");
+        self.ready.store(false, Ordering::Release);
+        self.report_watcher(false);
+        // Keep the icon's service running for when the tray returns.
+        true
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -242,6 +303,8 @@ mod tests {
                 ctx: egui::Context::default(),
                 is_flatpak: false,
                 show_window_signal: ShowWindowSignal::default(),
+                ready: Arc::default(),
+                watcher: watch::Sender::default(),
                 last_menu: Mutex::default(),
             };
             let menu = profile_menu(&tray);
@@ -266,6 +329,30 @@ mod tests {
         }
     }
 
+    /// ksni reports a returning service before it registers the icon with it, which can fail.
+    #[test]
+    fn a_returning_tray_service_does_not_make_the_icon_ready_by_itself() {
+        let tray = AppTray {
+            state: Arc::new(Mutex::new(SharedState::new(config(&["A"]), false))),
+            ctx: egui::Context::default(),
+            is_flatpak: false,
+            show_window_signal: ShowWindowSignal::default(),
+            ready: Arc::new(AtomicBool::new(true)),
+            watcher: watch::Sender::default(),
+            last_menu: Mutex::default(),
+        };
+        let at_start = *tray.watcher.borrow();
+
+        assert!(tray.watcher_offline(ksni::OfflineReason::No));
+        assert!(!tray.ready.load(Ordering::Acquire));
+        tray.watcher_online();
+        assert!(!tray.ready.load(Ordering::Acquire));
+
+        // Back online, but not as if nothing had happened.
+        assert!(tray.watcher.borrow().online);
+        assert_ne!(*tray.watcher.borrow(), at_start);
+    }
+
     /// ksni gives its rows new ids, so clicks on an older menu go nowhere, only when the number
     /// of rows changes. Otherwise a click lands on whatever now has that row.
     #[test]
@@ -276,6 +363,8 @@ mod tests {
             ctx: egui::Context::default(),
             is_flatpak: false,
             show_window_signal: ShowWindowSignal::default(),
+            ready: Arc::default(),
+            watcher: watch::Sender::default(),
             last_menu: Mutex::default(),
         };
         // Show these profiles and count the rows. ksni gives each profile its own.

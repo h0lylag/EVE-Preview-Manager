@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use eframe::{NativeOptions, egui};
@@ -11,6 +11,8 @@ use tracing::{debug, error, info, warn};
 
 #[cfg(target_os = "linux")]
 use ksni::TrayMethods;
+#[cfg(target_os = "linux")]
+use tokio::sync::watch;
 
 use super::components;
 use crate::common::constants::manager_ui::*;
@@ -18,7 +20,7 @@ use crate::config::backup::BackupManager;
 use crate::config::profile::{Config, UnusableConfig};
 use crate::manager::components::profile_selector::{ProfileAction, ProfileSelector};
 #[cfg(target_os = "linux")]
-use crate::manager::components::tray::AppTray;
+use crate::manager::components::tray::{AppTray, TrayWatcher, tray_service_exists};
 use crate::manager::state::core::SaveMode;
 use crate::manager::state::{ManagerTab, SharedState, StatusMessage};
 use crate::manager::utils::load_window_icon;
@@ -186,6 +188,12 @@ impl Application {
 }
 
 impl eframe::App for Application {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Self::Running(manager) = self {
+            manager.raw_input_hook(ctx, raw_input);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Self::Running(manager) = self {
             manager.logic(ctx, frame);
@@ -290,11 +298,14 @@ impl ManagerApp {
 
             runtime.block_on(async move {
                 let is_flatpak = std::env::var("FLATPAK_ID").is_ok();
+                let (watcher_reports, mut watcher) = watch::channel(TrayWatcher::default());
                 let tray = AppTray {
                     state: state_clone,
                     ctx,
                     is_flatpak,
                     show_window_signal,
+                    ready: tray_ready_clone.clone(),
+                    watcher: watcher_reports,
                     last_menu: Mutex::default(),
                 };
 
@@ -307,8 +318,16 @@ impl ManagerApp {
 
                 match result {
                     Ok(handle) => {
-                        tray_ready_clone.store(true, Ordering::Release);
                         debug!("Tray icon created via ksni/D-Bus");
+                        let exists = tray_service_exists().await.unwrap_or_else(|error| {
+                            warn!(%error, "Cannot check for the system tray; assuming it is there");
+                            true
+                        });
+                        if !exists {
+                            warn!("The system tray went away while the icon was being created");
+                        } else if *watcher.borrow() == TrayWatcher::default() {
+                            tray_ready_clone.store(true, Ordering::Release);
+                        }
                         // Event loop for tray management
                         // We use select! to handle both shutdown and update requests
                         loop {
@@ -323,6 +342,16 @@ impl ManagerApp {
                                     // but we just need it to trigger a "PropertiesChanged" signal or similar
                                     // to make the system tray re-read our menu structure.
                                     handle.update(|_| {}).await;
+                                }
+                                Ok(()) = watcher.changed() => {
+                                    let returned = *watcher.borrow_and_update();
+                                    if returned.online {
+                                        // ksni answers after it has registered the icon again.
+                                        handle.update(|_| {}).await;
+                                        if *watcher.borrow() == returned {
+                                            tray_ready_clone.store(true, Ordering::Release);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -457,6 +486,7 @@ impl ManagerApp {
                 start_hidden_enabled: state.config.global.start_minimized_to_tray,
                 tray_ready,
                 is_minimized,
+                now: Instant::now(),
             },
         );
 
@@ -490,6 +520,21 @@ impl ManagerApp {
 }
 
 impl eframe::App for ManagerApp {
+    /// Runs before `logic`, which may hide the window.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let used = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::Key { pressed: true, .. }
+                    | egui::Event::MouseWheel { .. }
+            )
+        });
+        if used {
+            self.window_lifecycle.window_used();
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_logic(ctx);
     }
