@@ -352,13 +352,6 @@ impl SharedState {
                     self.config_status_message = None;
 
                     if auto_save {
-                        // Confirm the complete batch. The daemon will skip its own coordinates
-                        // through the existing idempotency check.
-                        if let Some(ref tx) = self.ipc_config_tx
-                            && let Err(error) = tx.send(ConfigMessage::ThumbnailMoves { updates })
-                        {
-                            warn!(error = %error, "Failed to acknowledge thumbnail position batch");
-                        }
                         self.pending_position_save = true;
                         self.flush_pending_position_save();
                     }
@@ -812,7 +805,7 @@ mod tests {
                 Dimensions::new(200, 100),
             ),
         ];
-        deliver_positions(&mut state, updates.clone());
+        deliver_positions(&mut state, updates);
         assert!(
             Config::read_from(&state.config_path).unwrap().profiles[0]
                 .character_thumbnails
@@ -824,14 +817,11 @@ mod tests {
         assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 50);
         assert_eq!(disk.profiles[0].character_thumbnails["Other"].y, 80);
         assert!(!state.has_unsaved_changes());
+        // The daemon owns live geometry: nothing is sent back, and it keeps its channel.
         assert!(matches!(
-            rx.try_recv().unwrap(),
-            ConfigMessage::ThumbnailMoves { .. }
+            rx.try_recv(),
+            Err(ipc_channel::TryRecvError::Empty)
         ));
-        assert!(
-            matches!(rx.try_recv().unwrap(), ConfigMessage::ThumbnailMoves { updates: batch } if batch == updates)
-        );
-        assert!(rx.try_recv().is_err());
         assert!(state.ipc_config_tx.is_some());
     }
 

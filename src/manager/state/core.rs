@@ -392,8 +392,7 @@ impl SharedState {
             }
         }
 
-        // Write current state to disk. The Manager applies structural changes by restarting
-        // the daemon; live position acknowledgements use ConfigMessage::ThumbnailMoves.
+        // Write current state to disk. The Manager applies settings by restarting the daemon.
         config_to_save.save_to(&self.config_path)?;
 
         // Keep the selected index aligned with the in-memory selected profile name.

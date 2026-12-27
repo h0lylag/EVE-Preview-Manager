@@ -2025,6 +2025,159 @@ mod tests {
         });
     }
 
+    /// Log one client into characters saved at other sizes. The first frame at each size must be
+    /// complete, because an idle source may never send another damage notification.
+    fn check_character_resize(
+        mode: crate::common::types::PreviewMode,
+        minimized: bool,
+        hidden: bool,
+    ) {
+        use crate::{
+            common::types::{CharacterSettings, Dimensions, PreviewMode, ThumbnailState},
+            daemon::handlers::state::toggle_previews,
+        };
+        let mut config = hiding_config(false, false);
+        config.profile.thumbnail_opacity = 100;
+        config.profile.thumbnail_active_border = true;
+        config.profile.thumbnail_active_border_size = 3;
+        config.profile.thumbnail_active_border_color = "#00FF00".into();
+        config.profile.thumbnail_inactive_border = false;
+        config.profile.thumbnail_text_color = "#FFFFFF".into();
+        config.profile.thumbnail_text_x = 10;
+        config.profile.thumbnail_text_y = 10;
+        for (name, width, height) in [("Start", 160, 100), ("Large", 240, 160), ("Small", 120, 80)]
+        {
+            config.profile.character_thumbnails.insert(
+                name.into(),
+                CharacterSettings {
+                    preview_mode: mode.clone(),
+                    ..CharacterSettings::new(700, 0, width, height)
+                },
+            );
+        }
+        config.character_thumbnails = config.profile.character_thumbnails.clone();
+
+        with_x11(|ctx| {
+            // Real damage is subscribed, but no damage event is dispatched in this test.
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_config(ctx, config, |events, _| {
+                let src = window(ctx, "EVE - Start", "eve");
+                handle_event(events, create_event(ctx, src)).unwrap();
+                let gc = ctx.conn.generate_id().unwrap();
+                ctx.conn
+                    .create_gc(gc, src, &CreateGCAux::new())
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                draw_damage(ctx.conn, src, gc, &[0x0000FF]);
+                events
+                    .cycle_state
+                    .toggle_skip(&SourceIdentity::eve("Large"));
+
+                // Large is focused and skipped; Small is neither.
+                for (name, dimensions, marked) in [
+                    ("Large", Dimensions::new(240, 160), true),
+                    ("Small", Dimensions::new(120, 80), false),
+                ] {
+                    events.eve_clients.get_mut(&src).unwrap().state = if minimized {
+                        ThumbnailState::Minimized
+                    } else {
+                        ThumbnailState::Normal { focused: marked }
+                    };
+                    if hidden {
+                        toggle_previews(events);
+                    }
+                    swap_character(ctx, events, src, name);
+                    assert_visible(ctx, events, src, !hidden);
+                    if hidden {
+                        toggle_previews(events);
+                        assert_visible(ctx, events, src, true);
+                    }
+
+                    let case = format!("{name} {mode:?} minimized={minimized} hidden={hidden}");
+                    let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                    assert_eq!(thumbnail.dimensions, dimensions, "{case}");
+                    assert_eq!(thumbnail.state.is_minimized(), minimized, "{case}");
+                    let image = preview_image(ctx, thumbnail);
+                    let (w, h) = (
+                        usize::from(dimensions.width),
+                        usize::from(dimensions.height),
+                    );
+                    assert_eq!(image.len(), w * h * 4, "{case}");
+                    let pixel =
+                        |x, y| pixel_from(ctx, image.as_chunks::<4>().0[y * w + x]) & 0xFFFFFF;
+                    let base = match mode {
+                        _ if minimized => 0,
+                        PreviewMode::Live => 0x0000FF,
+                        PreviewMode::Static { .. } => 0x00FFFF,
+                    };
+                    let marked = marked && !minimized;
+                    assert_eq!(pixel(w / 2, h / 4), base, "{case}: interior");
+                    assert_eq!(
+                        pixel(1, 1),
+                        if marked { 0x00FF00 } else { base },
+                        "{case}: border"
+                    );
+                    assert_eq!(
+                        pixel(3 * w / 4, 3 * h / 4),
+                        if marked { 0xFF0000 } else { base },
+                        "{case}: skip mark"
+                    );
+                    assert!(
+                        (10..30).any(|y| (10..80).any(|x| {
+                            let pixel = pixel(x, y);
+                            pixel & 0xFF0000 != 0 && pixel & 0xFF00 != 0 && pixel & 0xFF != 0
+                        })),
+                        "{case}: name text"
+                    );
+
+                    // The whole frame matches an explicit repaint at the new size.
+                    thumbnail
+                        .border(events.display_config, marked, marked, events.font_renderer)
+                        .unwrap();
+                    assert!(preview_image(ctx, thumbnail) == image, "{case}: repaint");
+
+                    // A refused size leaves the finished frame alone.
+                    assert!(thumbnail.resize(0, 80).is_err());
+                    assert_eq!(thumbnail.dimensions, dimensions, "{case}");
+                    assert!(
+                        preview_image(ctx, thumbnail) == image,
+                        "{case}: refused size"
+                    );
+                }
+                ctx.conn.free_gc(gc).unwrap().check().unwrap();
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn character_resize_repaints_idle_preview() {
+        use crate::common::types::PreviewMode;
+        let fixed = PreviewMode::Static {
+            color: "#00FFFF".into(),
+        };
+        check_character_resize(PreviewMode::Live, false, false);
+        check_character_resize(fixed, false, false);
+        check_character_resize(PreviewMode::Live, true, false);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn character_resize_of_a_hidden_preview_is_ready_on_reveal() {
+        use crate::common::types::PreviewMode;
+        let fixed = PreviewMode::Static {
+            color: "#00FFFF".into(),
+        };
+        check_character_resize(PreviewMode::Live, false, true);
+        check_character_resize(fixed, false, true);
+        check_character_resize(PreviewMode::Live, true, true);
+    }
+
     fn take_exposes(ctx: &AppContext<'_>, preview: Window) -> Vec<ExposeEvent> {
         ctx.conn.get_input_focus().unwrap().reply().unwrap();
         let mut exposes = Vec::new();
@@ -4481,6 +4634,84 @@ mod tests {
                     assert!(activation_requests(ctx).is_empty());
                 }
             })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn dragging_one_preview_of_a_shared_alias_leaves_its_peer_in_place() {
+        use crate::common::{ipc::ThumbnailSpatialUpdate, types::Position};
+        with_x11(|ctx| {
+            // "YouTube" matches any number of windows, so both previews share one identity.
+            with_sources(ctx, |events, rx| {
+                let sources = [
+                    window(ctx, "YouTube one", "browser"),
+                    window(ctx, "YouTube two", "browser"),
+                ];
+                let mut expected = [Position::new(100, 100), Position::new(700, 100)];
+                for (src, position) in sources.into_iter().zip(expected) {
+                    handle_event(events, create_event(ctx, src)).unwrap();
+                    events
+                        .eve_clients
+                        .get_mut(&src)
+                        .unwrap()
+                        .reposition(position.x, position.y)
+                        .unwrap();
+                }
+                published_updates(rx);
+
+                // The last drag follows straight after another one of the same preview.
+                for dragged in [0, 1, 0, 0] {
+                    let preview = &events.eve_clients[&sources[dragged]];
+                    let (window, dimensions) = (preview.window(), preview.dimensions);
+                    // Alternate the direction to stay on screen and clear of the peer.
+                    let (from, to) = if expected[dragged].y == 100 {
+                        (Position::new(110, 110), Position::new(110, 330))
+                    } else {
+                        (Position::new(110, 330), Position::new(110, 110))
+                    };
+                    let mut press = pointer_event(window, 3, true, KeyButMask::default());
+                    let mut motion = drag_motion(window, KeyButMask::BUTTON3);
+                    if let (Event::ButtonPress(press), Event::MotionNotify(motion)) =
+                        (&mut press, &mut motion)
+                    {
+                        (press.root_x, press.root_y) = (from.x, from.y);
+                        (motion.root_x, motion.root_y) = (to.x, to.y);
+                    }
+                    handle_event(events, press).unwrap();
+                    handle_event(events, motion).unwrap();
+                    handle_event(events, pointer_event(window, 3, false, KeyButMask::BUTTON3))
+                        .unwrap();
+                    expected[dragged].y += to.y - from.y;
+
+                    assert_eq!(
+                        published_updates(rx),
+                        [ThumbnailSpatialUpdate::new(
+                            SourceIdentity::custom("YouTube"),
+                            expected[dragged],
+                            dimensions,
+                        )]
+                    );
+                    for (src, position) in sources.into_iter().zip(expected) {
+                        let preview = &events.eve_clients[&src];
+                        let actual = ctx
+                            .conn
+                            .get_geometry(preview.window())
+                            .unwrap()
+                            .reply()
+                            .unwrap();
+                        assert_eq!(preview.current_position, position);
+                        assert_eq!(Position::new(actual.x, actual.y), position);
+                    }
+                    // The alias keeps one saved slot, holding the latest drag.
+                    let saved = &events.daemon_config.custom_source_thumbnails;
+                    assert_eq!(saved.len(), 1);
+                    assert_eq!(
+                        Position::new(saved["YouTube"].x, saved["YouTube"].y),
+                        expected[dragged]
+                    );
+                }
+            });
         });
     }
 
