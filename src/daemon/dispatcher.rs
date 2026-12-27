@@ -42,6 +42,11 @@ pub(super) fn handle_event(ctx: &mut EventContext, event: Event) -> Result<()> {
         Event::Expose(event) => handlers::window::handle_expose(ctx, event),
         CreateNotify(event) => handlers::window::handle_create_notify(ctx, event),
         Event::MapNotify(event) => handlers::window::handle_map_notify(ctx, event),
+        // Sent when the window becomes viewable, also when that takes mapping a window around it.
+        Event::VisibilityNotify(event) => {
+            handlers::window::show_if_restored(ctx, event.window);
+            Ok(())
+        }
         Event::UnmapNotify(event) => {
             if super::activation::structure_change_affects_focus(ctx, event.window) {
                 super::activation::reconcile(ctx, std::time::Instant::now());
@@ -58,8 +63,10 @@ pub(super) fn handle_event(ctx: &mut EventContext, event: Event) -> Result<()> {
         PropertyNotify(event) => {
             if event.atom == ctx.app_ctx.atoms.wm_name || event.atom == ctx.app_ctx.atoms.wm_class {
                 handlers::window::handle_identity_update(ctx, event.window)
-            } else if event.atom == ctx.app_ctx.atoms.net_wm_state {
-                handlers::state::handle_net_wm_state(ctx, event.window, event.atom)
+            } else if event.atom == ctx.app_ctx.atoms.net_wm_state
+                || event.atom == ctx.app_ctx.atoms.wm_state
+            {
+                handlers::state::handle_window_state(ctx, event.window, event.atom)
             } else {
                 Ok(())
             }

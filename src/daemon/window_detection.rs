@@ -176,13 +176,17 @@ pub fn identify_window(
     // - FOCUS_CHANGE: To detect when it gains/loses focus (for borders)
     // - PROPERTY_CHANGE: To detect name/state changes
     // - STRUCTURE_NOTIFY: To detect destruction/unmapping, also inside a frame
+    // - VISIBILITY_CHANGE: To detect that it and every window around it are mapped
     // One that is already gone would never report that, and must not be tracked.
     match ctx
         .conn
         .change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new().event_mask(
-                EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY,
+                EventMask::PROPERTY_CHANGE
+                    | EventMask::FOCUS_CHANGE
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::VISIBILITY_CHANGE,
             ),
         )?
         .check()
@@ -5543,6 +5547,137 @@ mod tests {
                 assert_eq!(events.cycle_state.get_current_window(), None);
             });
         });
+    }
+
+    /// Sets or clears one of the two marks a window manager puts on a minimized window.
+    fn mark_minimized(ctx: &AppContext<'_>, window: Window, atom: Atom, minimized: bool) {
+        let (kind, value) = if atom == ctx.atoms.wm_state {
+            (atom, vec![if minimized { 3 } else { 1 }, 0])
+        } else {
+            let hidden = minimized.then_some(ctx.atoms.net_wm_state_hidden);
+            (AtomEnum::ATOM.into(), hidden.into_iter().collect())
+        };
+        ctx.conn
+            .change_property32(PropMode::REPLACE, window, atom, kind, &value)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn a_client_restored_without_focus_leaves_minimized_rendering() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Map,
+            NetState,
+            WmState,
+        }
+        use Step::*;
+        for order in [
+            [Map, NetState, WmState],
+            [Map, WmState, NetState],
+            [NetState, Map, WmState],
+            [WmState, Map, NetState],
+            [NetState, WmState, Map],
+        ] {
+            with_x11(|ctx| {
+                with_sources(ctx, |events, _| {
+                    let source = window(ctx, "YouTube", "browser");
+                    let green = ChangeWindowAttributesAux::new().background_pixel(GREEN);
+                    ctx.conn.change_window_attributes(source, &green).unwrap();
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    let preview = events.eve_clients.get_mut(&source).unwrap();
+                    preview.reposition(700, 0).unwrap();
+                    let elsewhere = child_window(ctx, ctx.screen.root);
+                    focus_window(events, elsewhere);
+
+                    let (net_state, wm_state) = (ctx.atoms.net_wm_state, ctx.atoms.wm_state);
+                    ctx.conn.unmap_window(source).unwrap();
+                    mark_minimized(ctx, source, wm_state, true);
+                    mark_minimized(ctx, source, net_state, true);
+                    pump(events);
+                    let minimized = |events: &EventContext<'_, '_>| {
+                        events.eve_clients[&source].state.is_minimized()
+                    };
+                    assert!(minimized(events));
+
+                    // Everything but the last step is a restore that may still be refused.
+                    for (done, step) in order.into_iter().enumerate() {
+                        match step {
+                            Map => {
+                                ctx.conn.map_window(source).unwrap().check().unwrap();
+                                handle_event(events, map_event(ctx, source)).unwrap();
+                            }
+                            NetState => mark_minimized(ctx, source, net_state, false),
+                            WmState => mark_minimized(ctx, source, wm_state, false),
+                        }
+                        pump(events);
+                        assert_eq!(minimized(events), done < 2, "{order:?} after {step:?}");
+                    }
+                    assert!(!events.eve_clients[&source].state.is_focused());
+                    assert_eq!(damage_preview_color(events, source), GREEN);
+                });
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn a_framed_client_leaves_minimized_rendering_when_a_window_around_it_maps_last() {
+        use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
+        for (wrapper_last, frame_title, composited) in [
+            (false, "", false),
+            (true, "", false),
+            // A broad rule matches the frame too.
+            (false, "YouTube", false),
+            (false, "", true),
+            (true, "", true),
+        ] {
+            with_x11(|ctx| {
+                watch_root_structure(ctx);
+                let (compositor, _) = x11rb::connect(None).unwrap();
+                if composited {
+                    let root = ctx.screen.root;
+                    compositor
+                        .composite_query_version(0, 4)
+                        .unwrap()
+                        .reply()
+                        .unwrap();
+                    let redirected =
+                        compositor.composite_redirect_subwindows(root, Redirect::MANUAL);
+                    redirected.unwrap().check().unwrap();
+                }
+                with_sources(ctx, |events, _| {
+                    // KWin puts the client in a second window inside the frame.
+                    let frame = window(ctx, frame_title, "frame");
+                    let wrapper = child_window(ctx, frame);
+                    let last = if wrapper_last { wrapper } else { frame };
+                    let source = window(ctx, "YouTube", "browser");
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    reparent(ctx, source, wrapper, 0);
+                    let elsewhere = child_window(ctx, ctx.screen.root);
+                    focus_window(events, elsewhere);
+                    let (net_state, wm_state) = (ctx.atoms.net_wm_state, ctx.atoms.wm_state);
+                    for window in [last, source] {
+                        ctx.conn.unmap_window(window).unwrap();
+                    }
+                    mark_minimized(ctx, source, wm_state, true);
+                    mark_minimized(ctx, source, net_state, true);
+                    pump(events);
+
+                    ctx.conn.map_window(source).unwrap();
+                    mark_minimized(ctx, source, wm_state, false);
+                    mark_minimized(ctx, source, net_state, false);
+                    pump(events);
+                    assert!(events.eve_clients[&source].state.is_minimized());
+                    ctx.conn.map_window(last).unwrap();
+                    pump(events);
+                    let case = format!("{wrapper_last} {frame_title:?} {composited}");
+                    assert!(!events.eve_clients[&source].state.is_minimized(), "{case}");
+                });
+            });
+        }
     }
 
     /// Fail if the Manager was told about an EVE character, then drain the rest.

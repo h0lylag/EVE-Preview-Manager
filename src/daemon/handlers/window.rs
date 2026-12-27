@@ -465,23 +465,64 @@ fn source_is_viewable(ctx: &EventContext, window: Window) -> bool {
     }
 }
 
+/// Whether a source's preview shows it as minimized.
+///
+/// WM state properties can be absent or lag, and a stale MapNotify can arrive while a restore
+/// is refused. Leave minimized rendering only once the source is actually viewable.
+fn source_is_minimized(ctx: &EventContext, window: Window) -> bool {
+    let was_minimized = ctx
+        .eve_clients
+        .get(&window)
+        .is_some_and(|thumbnail| thumbnail.state.is_minimized());
+    crate::x11::is_window_minimized(ctx.app_ctx.conn, window, ctx.app_ctx.atoms).unwrap_or(false)
+        || (was_minimized && !source_is_viewable(ctx, window))
+}
+
+/// End minimized rendering of a source that has been restored, painting it once with its final
+/// border. A restore changes `_NET_WM_STATE` and `WM_STATE` and makes the window viewable, in any
+/// order, so this follows each of them and whichever comes last succeeds.
+pub fn show_if_restored(ctx: &mut EventContext, window: Window) {
+    let minimized = ctx
+        .eve_clients
+        .get(&window)
+        .is_some_and(|thumbnail| thumbnail.state.is_minimized());
+    if !minimized || source_is_minimized(ctx, window) {
+        return;
+    }
+    if let Some(thumbnail) = ctx.eve_clients.get_mut(&window) {
+        thumbnail.state = ThumbnailState::Normal { focused: false };
+    }
+    draw_after_refresh(ctx, window);
+}
+
+/// Reconcile first so a focused or requested window is drawn once, with its final border;
+/// only windows left unfocused need the inactive border.
+fn draw_after_refresh(ctx: &mut EventContext, window: Window) {
+    super::super::activation::reconcile(ctx, std::time::Instant::now());
+    if let Some(thumb) = ctx.eve_clients.get_mut(&window)
+        && !thumb.state.is_minimized()
+        && !thumb.state.is_focused()
+        && let Err(error) = thumb.border(
+            ctx.display_config,
+            false,
+            ctx.cycle_state
+                .is_skipped(thumb.effective_source_identity().as_ref()),
+            ctx.font_renderer,
+        )
+    {
+        tracing::warn!(window, %error, "Failed to draw inactive border for refreshed window");
+    }
+}
+
 fn refresh_tracked_window(
     ctx: &mut EventContext,
     window: Window,
     identity: &crate::daemon::window_detection::WindowIdentity,
 ) -> Result<bool> {
-    use crate::x11::is_window_minimized;
-
     if !ctx.eve_clients.contains_key(&window) {
         return Ok(false);
     }
-
-    // WM state properties can be absent or lag, and a stale MapNotify can arrive while a
-    // restore is refused. Leave minimized rendering only once the source is actually viewable.
-    let was_minimized = ctx.eve_clients[&window].state.is_minimized();
-    let is_minimized = is_window_minimized(ctx.app_ctx.conn, window, ctx.app_ctx.atoms)
-        .unwrap_or(false)
-        || (was_minimized && !source_is_viewable(ctx, window));
+    let is_minimized = source_is_minimized(ctx, window);
 
     let mut position_changed = None;
 
@@ -584,23 +625,7 @@ fn refresh_tracked_window(
         });
     }
 
-    // Reconcile first so a focused or requested window is drawn once, with its final border;
-    // only windows left unfocused need the inactive border.
-    super::super::activation::reconcile(ctx, std::time::Instant::now());
-    if !is_minimized
-        && let Some(thumb) = ctx.eve_clients.get_mut(&window)
-        && !thumb.state.is_focused()
-        && let Err(error) = thumb.border(
-            ctx.display_config,
-            false,
-            ctx.cycle_state
-                .is_skipped(thumb.effective_source_identity().as_ref()),
-            ctx.font_renderer,
-        )
-    {
-        tracing::warn!(window, %error, "Failed to draw inactive border for refreshed window");
-    }
-
+    draw_after_refresh(ctx, window);
     Ok(true)
 }
 
