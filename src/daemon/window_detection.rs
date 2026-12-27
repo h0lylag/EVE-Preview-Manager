@@ -115,8 +115,8 @@ fn should_ignore_source_window(ctx: &AppContext, window: Window) -> Result<bool>
         .is_some_and(|class| class.eq_ignore_ascii_case("eve-preview-thumbnail")))
 }
 
-/// Identify a window as either an EVE client or a Custom Source.
-/// Classification only: registration records the identity once the window is admitted.
+/// Identify a window as either an EVE client or a Custom Source, and subscribe to its events.
+/// Registration records the identity once the window is admitted.
 pub fn identify_window(
     ctx: &AppContext,
     window: Window,
@@ -127,8 +127,7 @@ pub fn identify_window(
     }
 
     // Add identity notifications without dropping this connection's existing
-    // subscriptions. A tracked custom source may take the refresh path without
-    // reinstalling its focus/structure mask during thumbnail creation.
+    // subscriptions.
     let attributes = match ctx
         .conn
         .get_window_attributes(window)
@@ -157,7 +156,7 @@ pub fn identify_window(
         )?;
     }
 
-    if let Some(eve_window) = is_window_eve(ctx.conn, window, ctx.atoms)? {
+    let identity = if let Some(eve_window) = is_window_eve(ctx.conn, window, ctx.atoms)? {
         // A different client can finish setting ownership metadata while we read
         // the title. Recheck before returning an identity.
         if should_ignore_source_window(ctx, window)? {
@@ -166,18 +165,32 @@ pub fn identify_window(
 
         let character_name = eve_window.character_name().to_string();
         debug!(window, character = %character_name, "Confirmed EVE Client");
+        WindowIdentity::new_eve(character_name)
+    } else if let Some(identity) = match_custom_rule(ctx, window, custom_rules)? {
+        identity
+    } else {
+        return Ok(None);
+    };
 
-        ctx.conn.change_window_attributes(
+    // The caller tracks the window from here on, with or without a preview. We need:
+    // - FOCUS_CHANGE: To detect when it gains/loses focus (for borders)
+    // - PROPERTY_CHANGE: To detect name/state changes
+    // - STRUCTURE_NOTIFY: To detect destruction/unmapping, also inside a frame
+    // One that is already gone would never report that, and must not be tracked.
+    match ctx
+        .conn
+        .change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new().event_mask(
                 EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY,
             ),
-        )?;
-
-        return Ok(Some(WindowIdentity::new_eve(character_name)));
+        )?
+        .check()
+    {
+        Ok(()) => Ok(Some(identity)),
+        Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Window => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Failed to subscribe to window {window}")),
     }
-
-    match_custom_rule(ctx, window, custom_rules)
 }
 
 /// Match configured custom-source rules against the window's current title and class.
@@ -337,19 +350,6 @@ pub fn check_and_create_window<'a>(
             debug!(window = window, alias = %identity.name, "Skipping non-normal custom source (utility/dock)");
             return Ok(None);
         }
-
-        // IMPORTANT: Register for events on this custom source window!
-        // identify_window does this for EVE clients; custom sources need it here.
-        // We need:
-        // - FOCUS_CHANGE: To detect when it gains/loses focus (for borders)
-        // - PROPERTY_CHANGE: To detect name/state changes
-        // - STRUCTURE_NOTIFY: To detect destruction/unmapping
-        ctx.conn.change_window_attributes(
-            window,
-            &ChangeWindowAttributesAux::new().event_mask(
-                EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY,
-            ),
-        )?;
 
         // Gather info for filtering and logging
         let mut width = 0;
@@ -5485,6 +5485,64 @@ mod tests {
             window,
             ..Default::default()
         })
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn a_source_destroyed_between_its_identification_and_admission_is_forgotten() {
+        // The startup scan identifies every window before it admits the first one.
+        for (title, class) in [("YouTube", "browser"), ("EVE - Alice", "eve")] {
+            with_x11(|ctx| {
+                with_sources(ctx, |events, _| {
+                    let frame = window(ctx, "", "frame");
+                    let source = window(ctx, title, class);
+                    reparent(ctx, source, frame, 20);
+                    let rules = events.daemon_config.profile.custom_windows.clone();
+                    let identity = super::identify_window(ctx, source, &rules).unwrap();
+                    ctx.conn.destroy_window(source).unwrap().check().unwrap();
+                    let _ = crate::daemon::handlers::window::process_detected_window(
+                        events,
+                        source,
+                        identity.unwrap(),
+                    );
+                    pump(events);
+                    assert!(events.sources.is_empty(), "{title}");
+                });
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn a_utility_window_destroyed_inside_its_frame_is_forgotten() {
+        with_x11(|ctx| {
+            with_sources(ctx, |events, _| {
+                let utility = window(ctx, "YouTube", "browser");
+                ctx.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        utility,
+                        ctx.atoms.net_wm_window_type,
+                        AtomEnum::ATOM,
+                        &[ctx.atoms.net_wm_window_type_utility],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                handle_event(events, create_event(ctx, utility)).unwrap();
+                assert!(events.sources.contains(utility) && events.eve_clients.is_empty());
+                let frame = window(ctx, "", "frame");
+                reparent(ctx, utility, frame, 20);
+                focus_window(events, utility);
+                assert_eq!(events.cycle_state.get_current_window(), Some(utility));
+
+                // Only the utility goes away. Its frame stays, so the root sees nothing.
+                ctx.conn.destroy_window(utility).unwrap();
+                pump(events);
+                assert!(events.sources.is_empty());
+                assert_eq!(events.cycle_state.get_current_window(), None);
+            });
+        });
     }
 
     /// Fail if the Manager was told about an EVE character, then drain the rest.
