@@ -1864,7 +1864,6 @@ mod tests {
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn identity_changes_preserve_focus_and_current_skip_style() {
-        use crate::common::types::{SourceIdentity, ThumbnailState};
         with_x11(|ctx| {
             ctx.conn
                 .damage_query_version(1, 1)
@@ -1876,13 +1875,10 @@ mod tests {
                 handle_event(events, create_event(ctx, src)).unwrap();
                 let thumbnail = events.eve_clients.get_mut(&src).unwrap();
                 thumbnail.reposition(700, 0).unwrap();
-                thumbnail.state = ThumbnailState::Normal { focused: true };
                 events
                     .cycle_state
                     .toggle_skip(&SourceIdentity::eve("Alice"));
-                thumbnail
-                    .border(events.display_config, true, true, events.font_renderer)
-                    .unwrap();
+                focus_window(events, src);
                 swap_character(ctx, events, src, "Bob");
                 let thumbnail = &events.eve_clients[&src];
                 assert!(thumbnail.state.is_focused());
@@ -1975,11 +1971,11 @@ mod tests {
                     ("Large", Dimensions::new(240, 160), true),
                     ("Small", Dimensions::new(120, 80), false),
                 ] {
-                    events.eve_clients.get_mut(&src).unwrap().state = if minimized {
-                        ThumbnailState::Minimized
+                    if minimized {
+                        events.eve_clients.get_mut(&src).unwrap().state = ThumbnailState::Minimized;
                     } else {
-                        ThumbnailState::Normal { focused: marked }
-                    };
+                        focus_window(events, if marked { src } else { ctx.screen.root });
+                    }
                     if hidden {
                         toggle_previews(events);
                     }
@@ -6017,6 +6013,75 @@ mod tests {
                     assert_ne!(saved["Bob"].dimensions.width, 160);
                 });
             });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn cycling_goes_on_from_the_pilot_a_focused_client_changed_to() {
+        use crate::config::profile::CycleSlot;
+        use crate::daemon::{activation, cycle_state::LoggedOutCycling};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Focus {
+            Changed,
+            Elsewhere,
+            // A hotkey asked for Charlie, whose window doesn't have the focus yet.
+            Pending,
+        }
+        for rendered in [true, false] {
+            for focus in [Focus::Changed, Focus::Elsewhere, Focus::Pending] {
+                for reset in [false, true] {
+                    with_x11(|ctx| {
+                        let mut config = hiding_config(false, false);
+                        config.profile.thumbnail_enabled = rendered;
+                        let group = &mut config.profile.cycle_groups[0];
+                        let pilots = ["Alice", "Bob", "Charlie", "Dave"];
+                        group.cycle_list = pilots.map(|name| CycleSlot::Eve(name.into())).to_vec();
+                        let group = group.name.clone();
+                        with_config(ctx, config, |events, _| {
+                            let changing = window(ctx, "EVE - Dave", "eve");
+                            let alice = window(ctx, "EVE - Alice", "eve");
+                            let charlie = window(ctx, "EVE - Charlie", "eve");
+                            for source in [changing, alice, charlie] {
+                                handle_event(events, create_event(ctx, source)).unwrap();
+                            }
+                            let focused = match focus {
+                                Focus::Elsewhere => charlie,
+                                Focus::Changed | Focus::Pending => changing,
+                            };
+                            focus_window(events, focused);
+                            if focus == Focus::Pending {
+                                activation::begin(
+                                    events,
+                                    charlie,
+                                    Some(&SourceIdentity::eve("Charlie")),
+                                    0,
+                                    activation::ActivationOrigin::Hotkey,
+                                );
+                            }
+                            for title in ["EVE", "EVE - Bob"] {
+                                set_title(ctx, changing, title);
+                                let retitled = property_event(changing, ctx.atoms.wm_name);
+                                handle_event(events, retitled).unwrap();
+                            }
+
+                            let (sources, live) = (&*events.sources, LoggedOutCycling::LiveOnly);
+                            let forward = events
+                                .cycle_state
+                                .cycle_forward(sources, &group, live, reset)
+                                .unwrap();
+                            let expected = if focus == Focus::Changed && !reset {
+                                charlie
+                            } else {
+                                // Dave is gone after Charlie, and a reset starts over at Alice.
+                                alice
+                            };
+                            let case = format!("rendered={rendered} {focus:?} reset={reset}");
+                            assert_eq!(forward.0, expected, "{case}");
+                        });
+                    });
+                }
+            }
         }
     }
 

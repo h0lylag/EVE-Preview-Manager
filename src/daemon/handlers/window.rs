@@ -714,8 +714,19 @@ fn observe_source(ctx: &mut EventContext, window: Window, remapped: bool) -> Res
             ))? {
                 Some(eve_window) => {
                     let name = eve_window.character_name().to_string();
-                    // Unrendered clients record the observation when registered below.
-                    if rendered && let Err(error) = apply_eve_rename(ctx, window, &name) {
+                    let before = ctx.sources.live_identity(window);
+                    let renamed = if rendered {
+                        apply_eve_rename(ctx, window, &name)
+                    } else {
+                        // Unrendered clients record the observation when registered below.
+                        Ok(())
+                    };
+                    // Cycling goes on from the pilot the focused client shows now, whether or
+                    // not the preview followed. Registering an unrendered one does the same.
+                    if ctx.sources.live_identity(window) != before {
+                        super::super::activation::reconcile(ctx, std::time::Instant::now());
+                    }
+                    if let Err(error) = renamed {
                         // The registry already holds the new name, and a later observation
                         // retries the rename. A source that maps again still needs its refresh.
                         if !remapped {
