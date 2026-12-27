@@ -99,6 +99,30 @@ impl HotkeyBinding {
             && self.super_key == super_key
     }
 
+    /// Check that a saved copy of this binding would read back as the same binding.
+    ///
+    /// Keys are stored by name. The kernel leaves some codes unnamed, and a modifier alone reads
+    /// back without a main key, so storing either would make the whole configuration unreadable.
+    pub fn check_storable(&self) -> Result<(), String> {
+        let readable = Self::from_key_array(&self.to_key_array()).is_ok_and(|saved| {
+            saved.matches(
+                self.key_code,
+                self.ctrl,
+                self.shift,
+                self.alt,
+                self.super_key,
+            )
+        });
+        if readable {
+            Ok(())
+        } else {
+            Err(format!(
+                "Key code {} can't be used as a shortcut because it has no standard name",
+                self.key_code
+            ))
+        }
+    }
+
     /// Convert to array format for JSON serialization
     /// Format: [modifier_keys..., main_key]
     /// Example: ["KEY_LEFTSHIFT", "KEY_TAB"]
@@ -197,7 +221,8 @@ impl Serialize for HotkeyBinding {
     where
         S: Serializer,
     {
-        use serde::ser::SerializeStruct;
+        use serde::ser::{Error, SerializeStruct};
+        self.check_storable().map_err(S::Error::custom)?;
         let mut state = serializer.serialize_struct("HotkeyBinding", 2)?;
         state.serialize_field("keys", &self.to_key_array())?;
         state.serialize_field("source_devices", &self.source_devices)?;
@@ -355,6 +380,47 @@ fn linux_name_to_key_code(name: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_storable_key_round_trips_and_the_rest_are_refused() {
+        let mut refused = Vec::new();
+        for code in 0..0x300 {
+            let binding = HotkeyBinding::with_devices(
+                code,
+                true,
+                false,
+                true,
+                false,
+                vec!["keyboard".to_string()],
+            );
+            let Ok(json) = serde_json::to_string(&binding) else {
+                assert!(over_ipc(&binding).is_err(), "{code} differs over IPC");
+                refused.push(code);
+                continue;
+            };
+            assert_eq!(
+                serde_json::from_str::<HotkeyBinding>(&json).ok().as_ref(),
+                Some(&binding),
+                "{code} was saved as {json}"
+            );
+            assert_eq!(over_ipc(&binding).unwrap(), binding);
+        }
+        // Only modifiers, which have no main key to read back, and codes the kernel leaves
+        // unnamed (such as 84) are refused. Every other named key and button stays usable.
+        assert!(refused.contains(&84));
+        let named: Vec<_> = refused
+            .into_iter()
+            .filter(|&code| !format!("{:?}", KeyCode(code)).starts_with("unknown key"))
+            .collect();
+        assert_eq!(named, [29, 42, 54, 56, 97, 100, 125, 126]);
+    }
+
+    /// Send a binding through the binary format the daemon reads.
+    fn over_ipc(binding: &HotkeyBinding) -> Result<HotkeyBinding, String> {
+        let (tx, rx) = ipc_channel::ipc::channel().unwrap();
+        tx.send(binding.clone()).map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())
+    }
 
     #[test]
     fn test_display_name() {

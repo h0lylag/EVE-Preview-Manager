@@ -483,7 +483,7 @@ pub fn start_capture(
 
         match result {
             Ok(res) => {
-                let _ = result_tx.send(res);
+                let _ = result_tx.send(refuse_unstorable(res));
             }
             Err(e) => {
                 warn!(error = %e, "Key capture error");
@@ -493,6 +493,17 @@ pub fn start_capture(
     });
 
     Ok((state_rx, result_rx, cancel_tx))
+}
+
+/// Explain a key that could not be saved instead of offering it for Accept.
+fn refuse_unstorable(result: CaptureResult) -> CaptureResult {
+    match result {
+        CaptureResult::Captured(binding) => match binding.check_storable() {
+            Ok(()) => CaptureResult::Captured(binding),
+            Err(reason) => CaptureResult::Error(reason),
+        },
+        CaptureResult::Cancelled | CaptureResult::Timeout | CaptureResult::Error(_) => result,
+    }
 }
 
 /// Blocking key capture using X11 GrabKeyboard
@@ -833,5 +844,30 @@ fn capture_key_blocking(
 
         // Small sleep to avoid busy-waiting when polling multiple devices
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_captured_key_is_offered_only_if_it_can_be_saved() {
+        let captured = |code| {
+            let devices = vec!["keyboard-event-kbd".to_string()];
+            HotkeyBinding::with_devices(code, true, false, false, false, devices)
+        };
+        // F1, and a code that has no key name.
+        let CaptureResult::Captured(binding) =
+            refuse_unstorable(CaptureResult::Captured(captured(59)))
+        else {
+            panic!("a key with a name should be offered");
+        };
+        assert_eq!(binding.source_devices, captured(59).source_devices);
+        assert_eq!(binding, captured(59));
+        assert!(matches!(
+            refuse_unstorable(CaptureResult::Captured(captured(84))),
+            CaptureResult::Error(reason) if !reason.is_empty()
+        ));
     }
 }
