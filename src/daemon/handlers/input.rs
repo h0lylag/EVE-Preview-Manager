@@ -58,11 +58,19 @@ fn start_group_drag(ctx: &mut EventContext<'_, '_>, anchor: Window, pointer_star
         .eve_clients
         .iter_mut()
         .filter_map(|(&source_window, thumbnail)| {
+            let start_position = thumbnail.current_position;
+            // Nothing has been saved of the drag that this one takes over.
+            let settled_position = if thumbnail.input_state.dragging {
+                thumbnail.input_state.win_start
+            } else {
+                start_position
+            };
             thumbnail.input_state.dragging = false;
             thumbnail.input_state.snap_targets.clear();
             thumbnail.is_visible().then_some(GroupDragMember {
                 source_window,
-                start_position: thumbnail.current_position,
+                start_position,
+                settled_position,
             })
         })
         .collect::<Vec<_>>();
@@ -153,7 +161,7 @@ fn commit_thumbnail_positions(ctx: &mut EventContext<'_, '_>, source_windows: &[
     }
 }
 
-/// Restores the captured layout when an external event interrupts a group drag.
+/// Restores the layout from before the gesture when an external event interrupts a group drag.
 /// `excluded_window` identifies a destroyed anchor that can no longer be repositioned.
 pub(in crate::daemon) fn cancel_group_drag(
     conn: &RustConnection,
@@ -176,7 +184,7 @@ pub(in crate::daemon) fn cancel_group_drag(
         };
 
         let restore_result = thumbnail
-            .queue_reposition(member.start_position.x, member.start_position.y)
+            .queue_reposition(member.settled_position.x, member.settled_position.y)
             .with_context(|| {
                 format!(
                     "Failed to restore interrupted group drag for '{}'",
@@ -184,7 +192,7 @@ pub(in crate::daemon) fn cancel_group_drag(
                 )
             });
         match restore_result {
-            Ok(()) => queued_positions.push((member.source_window, member.start_position)),
+            Ok(()) => queued_positions.push((member.source_window, member.settled_position)),
             Err(error) if first_error.is_none() => first_error = Some(error),
             Err(_) => {}
         }
@@ -255,7 +263,7 @@ fn finish_group_drag(ctx: &mut EventContext<'_, '_>, released_button: u8) {
         .filter_map(|member| {
             ctx.eve_clients
                 .get(&member.source_window)
-                .filter(|thumbnail| thumbnail.current_position != member.start_position)
+                .filter(|thumbnail| thumbnail.current_position != member.settled_position)
                 .map(|_| member.source_window)
         })
         .collect::<Vec<_>>();

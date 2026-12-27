@@ -1041,6 +1041,7 @@ mod tests {
                 members.push(GroupDragMember {
                     source_window: src,
                     start_position,
+                    settled_position: start_position,
                 });
             }
             let source = members[0].source_window;

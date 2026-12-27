@@ -4525,6 +4525,100 @@ mod tests {
         });
     }
 
+    /// Starts a group drag on a preview that a right-drag already moved from (100, 100) by
+    /// (200, 220). Its peer is still at (500, 100).
+    fn with_promoted_drag(
+        test: impl FnOnce(&mut EventContext<'_, '_>, &IpcReceiver<DaemonMessage>, [Window; 2], Window),
+    ) {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, true), |events, rx| {
+                let sources = ["EVE - A", "EVE - B"].map(|title| window(ctx, title, "eve"));
+                let outside = window(ctx, "Outside", "untracked");
+                focus_window(events, outside);
+                for (source, x) in sources.into_iter().zip([100, 500]) {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    let preview = events.eve_clients.get_mut(&source).unwrap();
+                    preview.reposition(x, 100).unwrap();
+                }
+                let preview = events.eve_clients[&sources[0]].window();
+                drain_messages(rx);
+                queued_events(ctx);
+                for event in [
+                    pointer_event(preview, 3, true, KeyButMask::default()),
+                    drag_motion(preview, KeyButMask::BUTTON3),
+                ] {
+                    handle_event(events, event).unwrap();
+                }
+                let Event::ButtonPress(mut chord) =
+                    pointer_event(preview, 1, true, KeyButMask::BUTTON3)
+                else {
+                    unreachable!()
+                };
+                (chord.root_x, chord.root_y) = (310, 330);
+                handle_event(events, Event::ButtonPress(chord)).unwrap();
+                assert!(events.group_drag_state.is_active());
+                assert_eq!(positions(events, sources), [(300, 320), (500, 100)]);
+                test(events, rx, sources, preview);
+            });
+        });
+    }
+
+    fn positions(events: &EventContext<'_, '_>, sources: [Window; 2]) -> [(i16, i16); 2] {
+        sources.map(|source| events.eve_clients[&source].current_position.as_tuple())
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn a_drag_that_became_a_group_drag_saves_all_of_its_movement_once() {
+        for released_first in [1, 3] {
+            // How far the group moved after the second button.
+            for moved in [0, 40, -200] {
+                with_promoted_drag(|events, rx, sources, preview| {
+                    if moved != 0 {
+                        let Event::MotionNotify(mut motion) =
+                            drag_motion(preview, KeyButMask::BUTTON1 | KeyButMask::BUTTON3)
+                        else {
+                            unreachable!()
+                        };
+                        motion.root_x += moved;
+                        handle_event(events, Event::MotionNotify(motion)).unwrap();
+                    }
+                    for button in [released_first, 4 - released_first] {
+                        let held = KeyButMask::BUTTON1 | KeyButMask::BUTTON3;
+                        handle_event(events, pointer_event(preview, button, false, held)).unwrap();
+                    }
+                    let mut saved: Vec<_> = published_updates(rx)
+                        .iter()
+                        .map(|update| (update.source.name.clone(), update.position.as_tuple()))
+                        .collect();
+                    saved.sort();
+                    let mut expected = vec![("A".to_string(), (300 + moved, 320))];
+                    if moved != 0 {
+                        expected.push(("B".to_string(), (500 + moved, 100)));
+                    }
+                    assert_eq!(saved, expected, "moved {moved}, {released_first} first");
+                    let recorded = &events.daemon_config.character_thumbnails["A"];
+                    assert_eq!((recorded.x, recorded.y), (300 + moved, 320));
+                    assert_eq!(positions(events, sources)[0], (300 + moved, 320));
+                    assert!(activation_requests(events.app_ctx).is_empty());
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn cancelling_a_drag_that_became_a_group_drag_undoes_all_of_it() {
+        with_promoted_drag(|events, rx, sources, _| {
+            // Focus hides the dragged preview, which ends the drag.
+            focus_window(events, sources[0]);
+            assert!(!events.group_drag_state.is_active());
+            assert_eq!(positions(events, sources), [(100, 100), (500, 100)]);
+            assert!(published_updates(rx).is_empty());
+        });
+    }
+
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn dragging_one_preview_of_a_shared_alias_leaves_its_peer_in_place() {

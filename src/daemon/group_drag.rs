@@ -8,7 +8,11 @@ use crate::common::types::Position;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct GroupDragMember {
     pub source_window: Window,
+    /// Where the preview was when the group drag started, which its moves are relative to.
     pub start_position: Position,
+    /// Where the preview was before the whole gesture. Differs from `start_position` for a
+    /// preview that a right-drag had already moved when the second button went down.
+    pub settled_position: Position,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,10 +268,12 @@ mod tests {
             GroupDragMember {
                 source_window: 1,
                 start_position: Position::new(10, 20),
+                settled_position: Position::new(10, 20),
             },
             GroupDragMember {
                 source_window: 2,
                 start_position: Position::new(70, 95),
+                settled_position: Position::new(70, 95),
             },
         ];
         let delta = shared_delta(&members, pointer_start, pointer_now);
@@ -286,10 +292,12 @@ mod tests {
             GroupDragMember {
                 source_window: 1,
                 start_position: Position::new(i16::MAX - 10, 0),
+                settled_position: Position::new(i16::MAX - 10, 0),
             },
             GroupDragMember {
                 source_window: 2,
                 start_position: Position::new(i16::MAX - 20, 100),
+                settled_position: Position::new(i16::MAX - 20, 100),
             },
         ];
         let delta = shared_delta(&members, Position::new(0, 0), Position::new(100, 100));
@@ -405,10 +413,12 @@ mod tests {
                 GroupDragMember {
                     source_window: 1,
                     start_position: Position::new(0, 0),
+                    settled_position: Position::new(0, 0),
                 },
                 GroupDragMember {
                     source_window: 2,
                     start_position: Position::new(100, 100),
+                    settled_position: Position::new(100, 100),
                 },
             ],
         };
