@@ -3,7 +3,6 @@
 //! Loads the selected profile and global settings at startup,
 //! then maintains source positions synchronized with the config file.
 
-use anyhow::Result;
 use std::collections::HashMap;
 
 use tracing::{error, info};
@@ -261,7 +260,7 @@ impl DaemonConfig {
     }
 
     /// Handle character name change (login/logout)
-    /// Returns new position if the new character has a saved position
+    /// Returns the new character's settings if it has any
     pub fn handle_character_change(
         &mut self,
         old_name: &str,
@@ -269,7 +268,7 @@ impl DaemonConfig {
         current_position: Position,
         current_width: u16,
         current_height: u16,
-    ) -> Result<Option<CharacterSettings>> {
+    ) -> Option<CharacterSettings> {
         info!(old = %old_name, new = %new_name, "Character change");
 
         if !old_name.is_empty() {
@@ -296,39 +295,6 @@ impl DaemonConfig {
                 .insert(old_name.to_string(), settings);
         }
 
-        // NOTE: Refresh overrides from disk to respect external Manager changes (e.g. static mode).
-        // Memory holds the authoritative window position, but disk holds the authoritative user config.
-        if !new_name.is_empty()
-            && let Ok(disk_config) = crate::config::profile::Config::read()
-        {
-            let pd_name = &self.profile.profile_name;
-            if let Some(disk_profile) = disk_config
-                .profiles
-                .iter()
-                .find(|p| &p.profile_name == pd_name)
-                && let Some(disk_settings) = disk_profile.character_thumbnails.get(new_name)
-            {
-                self.character_thumbnails
-                    .entry(new_name.to_string())
-                    .and_modify(|mem_settings| {
-                        mem_settings.preview_mode = disk_settings.preview_mode.clone();
-                        mem_settings.alias = disk_settings.alias.clone();
-                        mem_settings.notes = disk_settings.notes.clone();
-                        mem_settings.override_active_border_color =
-                            disk_settings.override_active_border_color.clone();
-                        mem_settings.override_inactive_border_color =
-                            disk_settings.override_inactive_border_color.clone();
-                        mem_settings.override_active_border_size =
-                            disk_settings.override_active_border_size;
-                        mem_settings.override_inactive_border_size =
-                            disk_settings.override_inactive_border_size;
-                        mem_settings.override_text_color =
-                            disk_settings.override_text_color.clone();
-                    })
-                    .or_insert_with(|| disk_settings.clone());
-            }
-        }
-
         if !new_name.is_empty()
             && let Some(settings) = self.character_thumbnails.get(new_name)
         {
@@ -340,10 +306,10 @@ impl DaemonConfig {
                 height = settings.dimensions.height,
                 "Moving and resizing to saved settings for character"
             );
-            return Ok(Some(settings.clone()));
+            return Some(settings.clone());
         }
 
-        Ok(None)
+        None
     }
 }
 
@@ -524,14 +490,29 @@ mod tests {
         assert_eq!(old_settings.dimensions.width, 480);
         assert_eq!(old_settings.dimensions.height, 270);
 
-        if let Ok(Some(new_pos)) = result {
-            assert_eq!(new_pos.x, 500);
-            assert_eq!(new_pos.y, 600);
-        }
+        assert_eq!(result.unwrap().position(), Position::new(500, 600));
 
         let new_settings = state.character_thumbnails.get("NewChar").unwrap();
         assert_eq!(new_settings.x, 500);
         assert_eq!(new_settings.y, 600);
+    }
+
+    /// The configuration file can hold older settings, such as before a tray Refresh that applied
+    /// unsaved edits.
+    #[test]
+    fn a_swap_keeps_the_settings_the_manager_sent() {
+        let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
+        let mut sent = CharacterSettings::new(500, 600, 240, 135);
+        sent.override_text_color = Some("#FF112233".into());
+        state
+            .character_thumbnails
+            .insert("NewChar".into(), sent.clone());
+
+        let shown = state
+            .handle_character_change("OldChar", "NewChar", Position::new(1, 2), 480, 270)
+            .unwrap();
+
+        assert_eq!(shown.override_text_color, sent.override_text_color);
     }
 
     #[test]
@@ -547,9 +528,7 @@ mod tests {
         assert_eq!(settings.dimensions.width, 480);
         assert_eq!(settings.dimensions.height, 270);
 
-        if let Ok(new_pos) = result {
-            assert_eq!(new_pos, None);
-        }
+        assert_eq!(result, None);
     }
 
     #[test]
@@ -559,9 +538,7 @@ mod tests {
         let current_pos = Position::new(700, 800);
         let result = state.handle_character_change("", "BrandNewChar", current_pos, 480, 270);
 
-        if let Ok(new_pos) = result {
-            assert_eq!(new_pos, None);
-        }
+        assert_eq!(result, None);
     }
 
     #[test]

@@ -979,12 +979,8 @@ impl Config {
         }
     }
 
-    /// Read existing configuration without creating or replacing any files.
-    pub fn read() -> Result<Self> {
-        Self::read_from(&Self::path())
-    }
-
-    /// Read existing configuration at a specific path, including on reload.
+    /// Read existing configuration at a specific path, including on reload, without creating or
+    /// replacing any files.
     /// Fails with [`UnusableConfig`] when the file parses but no profile can be run from it.
     pub fn read_from(config_path: &std::path::Path) -> Result<Self> {
         let config = Self::parse_file(config_path)?;

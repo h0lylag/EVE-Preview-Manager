@@ -832,23 +832,17 @@ fn apply_eve_rename(
         ))?;
     let current_pos = Position::new(geom.x, geom.y);
 
-    let new_settings = ctx
-        .daemon_config
-        .handle_character_change(
-            if thumbnail.has_mixed_geometry() {
-                ""
-            } else {
-                &old_name
-            },
-            new_character_name,
-            current_pos,
-            thumbnail.dimensions.width,
-            thumbnail.dimensions.height,
-        )
-        .context(format!(
-            "Failed to handle character change from '{}' to '{}'",
-            old_name, new_character_name
-        ))?;
+    let new_settings = ctx.daemon_config.handle_character_change(
+        if thumbnail.has_mixed_geometry() {
+            ""
+        } else {
+            &old_name
+        },
+        new_character_name,
+        current_pos,
+        thumbnail.dimensions.width,
+        thumbnail.dimensions.height,
+    );
 
     if !new_character_name.is_empty() {
         let mut settings = if let Some(settings) = new_settings {
