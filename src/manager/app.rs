@@ -295,6 +295,7 @@ impl ManagerApp {
                     ctx,
                     is_flatpak,
                     show_window_signal,
+                    last_menu: Mutex::default(),
                 };
 
                 let result = if is_flatpak {
@@ -374,15 +375,21 @@ impl ManagerApp {
 }
 
 impl ManagerApp {
+    /// Cancel what the editors had pending for profiles that were replaced. Returns whether
+    /// they were.
     fn reset_profile_editors(
         pending: &mut bool,
         characters: &mut components::characters::CharactersState,
         hotkeys: &mut components::hotkey_settings::HotkeySettingsState,
-    ) {
-        if std::mem::take(pending) {
+        visuals: &mut components::visual_settings::VisualSettingsState,
+    ) -> bool {
+        let replaced = std::mem::take(pending);
+        if replaced {
             characters.reset();
             hotkeys.cancel_capture();
+            visuals.cancel_pending();
         }
+        replaced
     }
 
     fn reload_restored_config(
@@ -553,11 +560,16 @@ impl eframe::App for ManagerApp {
         }
 
         // Cancel old profile targets before any tab can consume them, including hotkey captures.
-        Self::reset_profile_editors(
+        if Self::reset_profile_editors(
             &mut state.profile_editors_reload_pending,
             &mut self.characters_state,
             &mut self.hotkey_settings_state,
-        );
+            &mut self.visual_settings_state,
+        ) {
+            // Discard and restore can replace the names without moving the selection.
+            #[cfg(target_os = "linux")]
+            self.update_signal.notify_one();
+        }
 
         // Main Content Body
         egui::CentralPanel::default().show(root_ui, |ui| {
@@ -1345,14 +1357,16 @@ mod tests {
                 components::hotkey_settings::HotkeySettingsState::pending_capture_for_test(
                     custom_rule,
                 );
+            let mut visuals = components::visual_settings::VisualSettingsState::default();
             assert!(hotkeys.is_dialog_open());
             std::fs::write(&path, b"{broken").unwrap();
             assert!(ProfileSelector::new().reload_config(&mut state).is_err());
-            ManagerApp::reset_profile_editors(
+            assert!(!ManagerApp::reset_profile_editors(
                 &mut state.profile_editors_reload_pending,
                 &mut characters,
                 &mut hotkeys,
-            );
+                &mut visuals,
+            ));
             assert!(
                 hotkeys.is_dialog_open(),
                 "failed reload must retain the pending capture"
@@ -1360,14 +1374,62 @@ mod tests {
             assert!(cancelled.try_recv().is_err());
             state.config.save_to(&path).unwrap();
             ProfileSelector::new().reload_config(&mut state).unwrap();
-            ManagerApp::reset_profile_editors(
+            assert!(ManagerApp::reset_profile_editors(
                 &mut state.profile_editors_reload_pending,
                 &mut characters,
                 &mut hotkeys,
-            );
+                &mut visuals,
+            ));
             assert!(!hotkeys.is_dialog_open());
             assert!(cancelled.try_recv().is_ok());
             assert!(!state.profile_editors_reload_pending);
+        }
+    }
+
+    #[test]
+    fn replaced_profiles_cancel_pending_appearance_changes() {
+        use crate::common::types::{CharacterSettings, Position};
+        use components::visual_settings::{self, VisualSettingsState};
+        let labels = ["Yes, Resize All", "Yes, Reset Locations"];
+        for replaced in [false, true] {
+            let mut profile = Profile::default_with_name("New".into(), String::new());
+            profile
+                .character_thumbnails
+                .insert("Alice".into(), CharacterSettings::new(10, 20, 300, 200));
+            let (mut visuals, picked, cancelled) = VisualSettingsState::pending_for_test();
+            let mut pending = replaced;
+            assert_eq!(
+                ManagerApp::reset_profile_editors(
+                    &mut pending,
+                    &mut components::characters::CharactersState::new(),
+                    &mut components::hotkey_settings::HotkeySettingsState::new(),
+                    &mut visuals,
+                ),
+                replaced
+            );
+            assert_eq!(cancelled.try_recv().is_ok(), replaced);
+            // The click can already be on its way when the profile changes.
+            let result =
+                crate::manager::key_capture::PositionPickResult::Picked(Position::new(7, 8));
+            assert_eq!(picked.send(result).is_err(), replaced);
+
+            let before = profile.clone();
+            let ctx = egui::Context::default();
+            // A window only measures itself in its first frame.
+            let [_, output] = [(); 2].map(|()| {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    visual_settings::ui(ui, &mut profile, &mut visuals);
+                });
+                output.textures_delta.clear();
+                output
+            });
+            assert_eq!(profile == before, replaced);
+            for label in labels {
+                let shown = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == label)
+                });
+                assert_eq!(shown, !replaced, "{label}");
+            }
         }
     }
 
@@ -1401,6 +1463,7 @@ mod tests {
                 &mut shared.profile_editors_reload_pending,
                 &mut editor,
                 &mut hotkeys,
+                &mut components::visual_settings::VisualSettingsState::default(),
             );
             let ctx = egui::Context::default();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

@@ -16,10 +16,26 @@ pub struct AppTray {
     pub ctx: egui::Context,
     pub is_flatpak: bool,
     pub(crate) show_window_signal: ShowWindowSignal,
+    /// The profile names in the last menu, and whether it had the hidden row.
+    pub(crate) last_menu: Mutex<(Vec<String>, bool)>,
 }
 
 #[cfg(target_os = "linux")]
 impl AppTray {
+    /// Whether the menu that names these profiles has a hidden row at the end.
+    ///
+    /// ksni compares each new menu with the previous one, and gives the rows new ids only if
+    /// their number changed. With the old ids, a click on a menu the desktop has not redrawn yet
+    /// would act on the new profile in that place. Adding or removing a hidden row whenever the
+    /// names change makes ksni ignore such a click.
+    fn hidden_row(&self, profile_names: &[String]) -> bool {
+        let mut last = self.last_menu.lock().unwrap_or_else(|e| e.into_inner());
+        if last.0 != profile_names {
+            *last = (profile_names.to_vec(), !last.1);
+        }
+        last.1
+    }
+
     fn request_show_window(&self) {
         self.show_window_signal.request();
         self.ctx.request_repaint();
@@ -77,7 +93,9 @@ impl ksni::Tray for AppTray {
             }
         };
 
-        vec![
+        let hidden_row = self.hidden_row(&profile_names);
+
+        let mut menu = vec![
             // Show Window item
             StandardItem {
                 label: "Show Window".into(),
@@ -106,11 +124,22 @@ impl ksni::Tray for AppTray {
             // Profile selector (radio group)
             RadioGroup {
                 selected: current_profile_idx,
-                select: Box::new(|this: &mut AppTray, idx| {
-                    if let Ok(mut state) = this.state.lock() {
-                        state.switch_profile(idx);
+                // The desktop may still show this menu after the profiles were replaced, so
+                // the click means the name on its row, not the row's number.
+                select: Box::new({
+                    let names = profile_names.clone();
+                    move |this: &mut AppTray, row| {
+                        if let (Some(name), Ok(mut state)) = (names.get(row), this.state.lock()) {
+                            let profiles = &state.config.profiles;
+                            match profiles.iter().position(|p| p.profile_name == *name) {
+                                Some(idx) => {
+                                    state.switch_profile(idx);
+                                }
+                                None => tracing::warn!(%name, "Tray menu named a removed profile"),
+                            }
+                        }
+                        this.ctx.request_repaint();
                     }
-                    this.ctx.request_repaint();
                 }),
                 options: profile_names
                     .iter()
@@ -150,6 +179,113 @@ impl ksni::Tray for AppTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ];
+        if hidden_row {
+            menu.push(
+                StandardItem {
+                    visible: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        menu
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::config::profile::{Config, Profile};
+    use ksni::Tray as _;
+
+    fn config(names: &[&str]) -> Config {
+        let mut config = Config {
+            profiles: names
+                .iter()
+                .map(|name| Profile::default_with_name((*name).into(), String::new()))
+                .collect(),
+            ..Config::default()
+        };
+        config.global.selected_profile = names[0].into();
+        config
+    }
+
+    fn profile_menu(tray: &AppTray) -> ksni::menu::RadioGroup<AppTray> {
+        let group = tray.menu().into_iter().find_map(|item| match item {
+            ksni::MenuItem::RadioGroup(group) => Some(group),
+            _ => None,
+        });
+        group.expect("the menu should list the profiles")
+    }
+
+    /// The desktop keeps showing the old menu until it fetches a new one.
+    #[test]
+    fn an_outdated_menu_selects_the_profile_it_names_or_nothing() {
+        for (replacement, clicked, expected) in [
+            (&["A", "C"][..], "B", "A"),
+            (&["A", "New", "B"][..], "B", "B"),
+            (&["B"][..], "A", "B"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let old = config(&["A", "B"]);
+            old.save_to(&path).unwrap();
+            let state = Arc::new(Mutex::new(SharedState::at_path(old, &path)));
+            let mut tray = AppTray {
+                state: state.clone(),
+                ctx: egui::Context::default(),
+                is_flatpak: false,
+                show_window_signal: ShowWindowSignal::default(),
+                last_menu: Mutex::default(),
+            };
+            let menu = profile_menu(&tray);
+            let labels: Vec<_> = menu.options.iter().map(|item| item.label.clone()).collect();
+            assert_eq!((menu.selected, labels), (0, vec!["A".into(), "B".into()]));
+            let row = menu.options.iter().position(|item| item.label == clicked);
+
+            config(replacement).save_to(&path).unwrap();
+            state.lock().unwrap().discard_changes().unwrap();
+            (menu.select)(&mut tray, row.unwrap());
+
+            let mut state = state.lock().unwrap();
+            assert_eq!(state.config.global.selected_profile, expected);
+            assert_eq!(
+                state.config.profiles[state.selected_profile_idx].profile_name,
+                expected
+            );
+            state.stop_daemon().unwrap();
+            drop(state);
+            let current = profile_menu(&tray);
+            assert_eq!(current.options[current.selected].label, expected);
+        }
+    }
+
+    /// ksni gives its rows new ids, so clicks on an older menu go nowhere, only when the number
+    /// of rows changes. Otherwise a click lands on whatever now has that row.
+    #[test]
+    fn a_menu_naming_other_profiles_has_another_number_of_rows() {
+        let state = Arc::new(Mutex::new(SharedState::new(config(&["A", "B"]), false)));
+        let tray = AppTray {
+            state: state.clone(),
+            ctx: egui::Context::default(),
+            is_flatpak: false,
+            show_window_signal: ShowWindowSignal::default(),
+            last_menu: Mutex::default(),
+        };
+        let mut rows = tray.menu().len();
+        for (names, renewed) in [
+            (&["A", "B"][..], false),
+            (&["A", "C"][..], true),
+            (&["C", "A"][..], true),
+            (&["C", "A"][..], false),
+            (&["A", "B"][..], true),
+        ] {
+            state.lock().unwrap().config = config(names);
+            let previous = std::mem::replace(&mut rows, tray.menu().len());
+            assert_eq!(rows != previous, renewed, "{names:?}");
+        }
+        state.lock().unwrap().selected_profile_idx = 1;
+        assert_eq!(tray.menu().len(), rows);
     }
 }

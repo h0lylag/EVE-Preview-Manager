@@ -50,6 +50,37 @@ impl VisualSettingsState {
         }
     }
 
+    /// Drop everything that was meant for the previous profile. The font list stays.
+    pub fn cancel_pending(&mut self) {
+        if let Some(cancel_tx) = self.position_pick_cancel_tx.take() {
+            let _ = cancel_tx.send(());
+        }
+        self.clear_position_picker();
+        self.position_pick_status = None;
+        self.show_resize_confirmation = false;
+        self.pending_resize_all = None;
+        self.show_position_apply_confirmation = false;
+        self.pending_position_all = None;
+        // Makes the size sliders read the selected character's size from the new profile.
+        self.last_target = "---".to_string();
+    }
+
+    /// Both confirmations are open and the picker waits for a click.
+    #[cfg(test)]
+    pub(crate) fn pending_for_test() -> (Self, Sender<PositionPickResult>, Receiver<()>) {
+        let mut state = Self::new();
+        state.show_resize_confirmation = true;
+        state.pending_resize_all = Some(Dimensions::new(640, 360));
+        state.show_position_apply_confirmation = true;
+        state.pending_position_all = Some(Position::new(1, 2));
+        state.last_target = "Alice".into();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        state.position_pick_rx = Some(result_rx);
+        state.position_pick_cancel_tx = Some(cancel_tx);
+        (state, result_tx, cancel_rx)
+    }
+
     fn is_position_picking(&self) -> bool {
         self.position_pick_rx.is_some()
     }
@@ -1042,5 +1073,13 @@ mod tests {
         let custom_source = profile.custom_source_thumbnails.get("Browser").unwrap();
         assert_eq!(custom_source.position(), Position::new(10, 20));
         assert_eq!(custom_source.dimensions, Dimensions::new(640, 360));
+    }
+
+    #[test]
+    fn a_new_profile_reloads_the_size_shown_for_the_selected_character() {
+        let (mut state, _, _) = VisualSettingsState::pending_for_test();
+        assert_eq!(state.last_target, "Alice");
+        state.cancel_pending();
+        assert_eq!(state.last_target, "---");
     }
 }

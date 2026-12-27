@@ -631,6 +631,8 @@ impl SourcesTab {
                 if let Some(idx) = remove_idx {
                     profile.remove_custom_source_rule(idx);
                     self.expanded_rows.remove(&idx);
+                    // The rules after it move up, so a pending capture could bind another.
+                    hotkey_state.cancel_capture();
                     changed = true;
                 }
             });

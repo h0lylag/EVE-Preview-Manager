@@ -1,7 +1,7 @@
 use super::CharactersState;
 use crate::common::constants::manager_ui::*;
 use crate::config::profile::Profile;
-use crate::manager::components::hotkey_settings::HotkeySettingsState;
+use crate::manager::components::hotkey_settings::{GroupHotkey, HotkeySettingsState};
 use eframe::egui;
 
 pub fn render_cycle_group_column(
@@ -129,6 +129,8 @@ pub fn render_cycle_group_column(
                         profile
                             .cycle_groups
                             .remove(state.selected_cycle_group_index);
+                        // The groups after it move up, so a pending capture could bind another.
+                        hotkey_state.cancel_capture();
                         if state.selected_cycle_group_index >= profile.cycle_groups.len() {
                             state.selected_cycle_group_index =
                                 profile.cycle_groups.len().saturating_sub(1);
@@ -163,15 +165,20 @@ pub fn render_cycle_group_column(
                 ui.label(egui::RichText::new("Not set").weak());
             }
 
-            let id_str_fwd = format!("GROUP:{}:FWD", state.selected_cycle_group_index);
-            let bind_text_fwd = if hotkey_state.is_capturing_for(&id_str_fwd) {
-                "Capturing..."
-            } else {
-                "⌨ Bind"
-            };
+            let group_idx = state.selected_cycle_group_index;
+            let bind_text_fwd =
+                if hotkey_state.is_capturing_for_group(group_idx, GroupHotkey::Forward) {
+                    "Capturing..."
+                } else {
+                    "⌨ Bind"
+                };
 
             if ui.button(bind_text_fwd).clicked() {
-                hotkey_state.start_key_capture_for_character(id_str_fwd, profile.hotkey_backend);
+                hotkey_state.start_key_capture_for_group(
+                    group_idx,
+                    GroupHotkey::Forward,
+                    profile.hotkey_backend,
+                );
             }
 
             if current_group.hotkey_forward.is_some() && ui.small_button("✖").clicked() {
@@ -190,15 +197,19 @@ pub fn render_cycle_group_column(
                 ui.label(egui::RichText::new("Not set").weak());
             }
 
-            let id_str_bwd = format!("GROUP:{}:BWD", state.selected_cycle_group_index);
-            let bind_text_bwd = if hotkey_state.is_capturing_for(&id_str_bwd) {
-                "Capturing..."
-            } else {
-                "⌨ Bind"
-            };
+            let bind_text_bwd =
+                if hotkey_state.is_capturing_for_group(group_idx, GroupHotkey::Backward) {
+                    "Capturing..."
+                } else {
+                    "⌨ Bind"
+                };
 
             if ui.button(bind_text_bwd).clicked() {
-                hotkey_state.start_key_capture_for_character(id_str_bwd, profile.hotkey_backend);
+                hotkey_state.start_key_capture_for_group(
+                    group_idx,
+                    GroupHotkey::Backward,
+                    profile.hotkey_backend,
+                );
             }
 
             if current_group.hotkey_backward.is_some() && ui.small_button("✖").clicked() {
@@ -360,6 +371,17 @@ mod tests {
         state: &mut CharactersState,
         events: Vec<egui::Event>,
     ) -> (bool, egui::FullOutput) {
+        let mut hotkeys = HotkeySettingsState::new();
+        frame_with(ctx, profile, state, &mut hotkeys, events)
+    }
+
+    fn frame_with(
+        ctx: &egui::Context,
+        profile: &mut Profile,
+        state: &mut CharactersState,
+        hotkeys: &mut HotkeySettingsState,
+        events: Vec<egui::Event>,
+    ) -> (bool, egui::FullOutput) {
         let mut changed = false;
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -367,13 +389,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_cycle_group_column(
-                    ui,
-                    profile,
-                    state,
-                    &mut HotkeySettingsState::new(),
-                    &mut changed,
-                );
+                render_cycle_group_column(ui, profile, state, hotkeys, &mut changed);
             },
         );
         output.textures_delta.clear();
@@ -396,6 +412,16 @@ mod tests {
         state: &mut CharactersState,
         label: &str,
     ) -> bool {
+        click_with(ctx, profile, state, &mut HotkeySettingsState::new(), label)
+    }
+
+    fn click_with(
+        ctx: &egui::Context,
+        profile: &mut Profile,
+        state: &mut CharactersState,
+        hotkeys: &mut HotkeySettingsState,
+        label: &str,
+    ) -> bool {
         frame(ctx, profile, state, vec![]);
         let (_, output) = frame(ctx, profile, state, vec![]);
         let pos = output
@@ -408,10 +434,11 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing button {label}"));
-        frame(
+        frame_with(
             ctx,
             profile,
             state,
+            hotkeys,
             vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -469,6 +496,29 @@ mod tests {
         });
         assert!(click(&ctx, &mut profile, &mut state, "➕ New"));
         assert_eq!(profile.cycle_groups.last().unwrap().name, "New Group 2");
+    }
+
+    #[test]
+    fn deleting_a_group_cancels_a_pending_group_hotkey() {
+        let ctx = egui::Context::default();
+        let mut profile = Profile::default();
+        profile.cycle_groups.push(CycleGroup {
+            name: "Other".into(),
+            ..CycleGroup::default_group()
+        });
+        let mut state = CharactersState::new();
+        // A captured key for the first group is waiting for Accept.
+        let (mut hotkeys, cancelled) = HotkeySettingsState::pending_capture_for_test(false);
+        assert!(click_with(
+            &ctx,
+            &mut profile,
+            &mut state,
+            &mut hotkeys,
+            "🗑 Delete"
+        ));
+        assert_eq!(profile.cycle_groups.len(), 1);
+        assert_eq!(profile.cycle_groups[0].name, "Other");
+        assert!(!hotkeys.is_dialog_open() && cancelled.try_recv().is_ok());
     }
 
     #[test]

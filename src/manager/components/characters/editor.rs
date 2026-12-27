@@ -193,6 +193,9 @@ pub fn render_character_editor_column(
                 // Perform deferred deletion
                 for char_to_delete in to_delete {
                     profile.remove_character(&char_to_delete);
+                    if hotkey_state.is_capturing_for(&char_to_delete) {
+                        hotkey_state.cancel_capture();
+                    }
                 }
 
                 if profile.character_thumbnails.is_empty() {
