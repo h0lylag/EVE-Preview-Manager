@@ -49,8 +49,8 @@ impl BackupManager {
 
     /// Create a new backup containing one canonical `config.json` entry.
     ///
-    /// Existing archive paths are never overwritten, and incomplete output is
-    /// removed if tar or gzip finalization fails.
+    /// The archive gets its name only once it is complete and on disk. An existing
+    /// archive is never overwritten.
     pub fn create_backup(is_manual: bool, config_path_override: Option<&Path>) -> Result<PathBuf> {
         let config_file_path = config_path_override
             .map(|p| p.to_path_buf())
@@ -87,7 +87,7 @@ impl BackupManager {
             );
         }
 
-        Self::write_new_file_or_remove(&backup_path, |tar_gz| {
+        Self::publish_new_file(&backup_path, |tar_gz| {
             let enc = GzEncoder::new(tar_gz, Compression::default());
             let mut tar = tar::Builder::new(enc);
 
@@ -107,29 +107,29 @@ impl BackupManager {
         Ok(backup_path)
     }
 
-    /// Create `path` without overwriting an existing file, pass it to `write`,
-    /// and remove the incomplete output if writing fails.
-    fn write_new_file_or_remove(
+    /// Let `write` fill a temporary file, then give it the name `path`, which must not exist.
+    /// A failure removes the temporary file. A killed process can leave it behind, but its
+    /// name keeps it out of the backup list.
+    fn publish_new_file(
         path: &Path,
-        write: impl FnOnce(fs::File) -> Result<()>,
+        write: impl FnOnce(&mut fs::File) -> Result<()>,
     ) -> Result<()> {
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+        let dir = path.parent().context("Backup path has no directory")?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".backup-")
+            .suffix(".partial")
+            .tempfile_in(dir)
             .context("Failed to create backup file")?;
-
-        if let Err(write_error) = write(file) {
-            if let Err(cleanup_error) = fs::remove_file(path) {
-                error!(
-                    path = ?path,
-                    error = %cleanup_error,
-                    "Failed to remove incomplete backup"
-                );
-            }
-            return Err(write_error);
-        }
-        Ok(())
+        write(temp.as_file_mut())?;
+        temp.as_file()
+            .sync_all()
+            .context("Failed to sync backup file")?;
+        temp.persist_noclobber(path)
+            .map_err(|error| error.error)
+            .context("Failed to name the finished backup file")?;
+        fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .context("Failed to sync backup directory")
     }
 
     /// List regular `.tar.gz` backup candidates, sorted newest first.
@@ -374,16 +374,36 @@ impl BackupManager {
         Ok(())
     }
 
+    /// Whether [`Self::restore_backup`] would accept the archive. Versions that wrote archives under their final name
+    /// could leave incomplete ones behind.
+    fn is_restorable(backup: &BackupEntry) -> bool {
+        Self::validate_backup_filename(&backup.filename).is_ok()
+            && Self::read_config_from_backup(&backup.path).is_ok()
+    }
+
     /// Prune old backups based on retention count
     /// Only affects auto-backups (not manual ones)
+    ///
+    /// If none of the newest `retention_count` archives would restore, the newest one that
+    /// would is kept as well.
     pub fn prune_backups(retention_count: u32, config_path_override: Option<&Path>) -> Result<()> {
         let backups = Self::list_backups(config_path_override)?;
 
         let auto_backups: Vec<&BackupEntry> = backups.iter().filter(|b| !b.is_manual).collect();
 
         if auto_backups.len() > retention_count as usize {
-            let to_remove = &auto_backups[retention_count as usize..];
+            let (kept, to_remove) = auto_backups.split_at(retention_count as usize);
+            let spared = if kept.is_empty() || kept.iter().any(|b| Self::is_restorable(b)) {
+                None
+            } else {
+                let newest = to_remove.iter().find(|b| Self::is_restorable(b));
+                newest.map(|backup| &backup.path)
+            };
             for backup in to_remove {
+                if spared == Some(&backup.path) {
+                    info!("Keeping {:?}: no newer backup is complete", backup.filename);
+                    continue;
+                }
                 if let Err(e) = fs::remove_file(&backup.path) {
                     error!("Failed to prune backup {:?}: {}", backup.path, e);
                 } else {
@@ -406,7 +426,9 @@ impl BackupManager {
             Err(_) => return true,
         };
 
-        let newest_auto = backups.iter().find(|b| !b.is_manual);
+        let newest_auto = backups
+            .iter()
+            .find(|backup| !backup.is_manual && Self::is_restorable(backup));
 
         match newest_auto {
             Some(backup) => {
@@ -824,19 +846,94 @@ mod tests {
         assert!(backups.is_empty());
     }
 
+    /// A process killed while writing leaves only what `write` could see here.
     #[test]
-    fn write_new_file_or_remove_deletes_incomplete_output_after_write_failure() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("manual_backup_partial.tar.gz");
+    fn a_backup_appears_only_once_it_is_complete() {
+        let (_temp_dir, config_path) = setup_config(b"{}");
+        let backup_dir = BackupManager::backup_dir(Some(&config_path));
+        fs::create_dir(&backup_dir).unwrap();
+        let path = backup_dir.join("auto_backup_20260101_000000.tar.gz");
+        let listed = || {
+            BackupManager::list_backups(Some(&config_path))
+                .unwrap()
+                .len()
+        };
+        let files = || fs::read_dir(&backup_dir).unwrap().count();
 
-        let err = BackupManager::write_new_file_or_remove(&path, |mut file| {
-            file.write_all(b"partial archive").unwrap();
-            anyhow::bail!("simulated archive failure")
+        let error = BackupManager::publish_new_file(&path, |file| {
+            file.write_all(b"partial")?;
+            assert!(!path.exists());
+            assert_eq!((listed(), files()), (0, 1));
+            anyhow::bail!("disk full")
         })
         .unwrap_err();
+        assert!(error.to_string().contains("disk full"));
+        assert_eq!(files(), 0, "a failed write must clean up");
 
-        assert!(err.to_string().contains("simulated archive failure"));
-        assert!(!path.exists());
+        BackupManager::publish_new_file(&path, |file| Ok(file.write_all(b"first")?)).unwrap();
+        // A second backup within the same second keeps the first one.
+        assert!(
+            BackupManager::publish_new_file(&path, |file| Ok(file.write_all(b"second")?)).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!((listed(), files()), (1, 1));
+    }
+
+    #[test]
+    fn an_incomplete_archive_neither_counts_as_a_backup_nor_displaces_a_good_one() {
+        let config = serde_json::to_vec(&Config::default()).unwrap();
+        for retention in [1, 30] {
+            let (_temp_dir, config_path) = setup_config(&config);
+            let entries = [("config.json", config.as_slice())];
+            let archive = |name: &str, age_in_days: u64, complete: bool| {
+                let path = write_backup_archive(&config_path, name, &entries);
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                if !complete {
+                    file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+                }
+                let age = std::time::Duration::from_secs(age_in_days * 86400);
+                file.set_modified(SystemTime::now() - age).unwrap();
+            };
+            archive("auto_backup_oldest.tar.gz", 5, true);
+            archive("auto_backup_good.tar.gz", 3, true);
+            archive("auto_backup_partial.tar.gz", 0, false);
+            // Complete, but restore refuses the name.
+            archive("auto_backup_bad\\name.tar.gz", 1, true);
+            archive("manual_backup_kept.tar.gz", 9, true);
+            let names = || {
+                let mut names: Vec<_> = BackupManager::list_backups(Some(&config_path))
+                    .unwrap()
+                    .into_iter()
+                    .map(|backup| backup.filename)
+                    .collect();
+                names.sort();
+                names
+            };
+
+            assert!(BackupManager::should_run_auto_backup(1, Some(&config_path)));
+            assert!(!BackupManager::should_run_auto_backup(
+                4,
+                Some(&config_path)
+            ));
+
+            BackupManager::prune_backups(retention, Some(&config_path)).unwrap();
+            assert!(names().contains(&"auto_backup_good.tar.gz".to_string()));
+            assert!(names().contains(&"manual_backup_kept.tar.gz".to_string()));
+            assert_eq!(names().len(), if retention == 1 { 3 } else { 5 });
+            BackupManager::restore_backup("auto_backup_good.tar.gz", Some(&config_path)).unwrap();
+
+            // The next complete backup takes over, and the leftovers go.
+            archive("auto_backup_newest.tar.gz", 0, true);
+            BackupManager::prune_backups(1, Some(&config_path)).unwrap();
+            assert_eq!(
+                names(),
+                ["auto_backup_newest.tar.gz", "manual_backup_kept.tar.gz"]
+            );
+            assert!(!BackupManager::should_run_auto_backup(
+                1,
+                Some(&config_path)
+            ));
+        }
     }
 
     #[test]
