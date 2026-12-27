@@ -72,27 +72,31 @@ fn restore_interrupted_group_drag(
     }
 }
 
-fn tracked_source_window_for_window(
+/// The tracked source with the keyboard focus, decided once for each shortcut: it tells whether
+/// the shortcut applies at all, and which client one for the current client acts on.
+///
+/// The real focus decides, as it does for switching clients and for the X11 shortcut listener.
+/// `_NET_ACTIVE_WINDOW` can lag behind it, so that only counts while no window has the focus or
+/// it can't be read.
+fn focused_source(
     ctx: &AppContext<'_>,
     thumbnails: &HashMap<Window, Thumbnail<'_>>,
-    sources: Option<&SourceRegistry>,
-    window: Window,
+    sources: &SourceRegistry,
 ) -> Option<Window> {
-    super::focus::resolve_window(ctx, thumbnails, sources, window)
-        .ok()
-        .and_then(super::focus::FocusOwner::source)
-}
+    use super::focus::FocusOwner;
 
-fn active_tracked_source_window(
-    ctx: &AppContext<'_>,
-    thumbnails: &HashMap<Window, Thumbnail<'_>>,
-    sources: Option<&SourceRegistry>,
-) -> Option<Window> {
+    match super::focus::observe(ctx, thumbnails, sources).map(|observation| observation.owner) {
+        Ok(FocusOwner::Root | FocusOwner::None) => {}
+        Ok(owner) => return owner.source(),
+        Err(error) => debug!(%error, "Focus unresolved for a shortcut; using the active window"),
+    }
     let active_window = crate::x11::get_active_window(ctx.conn, ctx.screen, ctx.atoms)
+        .inspect_err(|error| error!(%error, "Failed to check the active window"))
         .ok()
         .flatten()?;
-
-    tracked_source_window_for_window(ctx, thumbnails, sources, active_window)
+    super::focus::resolve_window(ctx, thumbnails, Some(sources), active_window)
+        .ok()
+        .and_then(FocusOwner::source)
 }
 
 enum DaemonControlMessage {
@@ -708,35 +712,10 @@ async fn run_event_loop(
 
                 // NOTE: Logic gates hotkeys to only function when a tracked window has focus.
                 // This prevents hotkeys from firing while typing in other applications (e.g. Discord).
-                let should_process = if resources.config.profile.hotkey_require_eve_focus {
-                    match crate::x11::get_active_window(ctx.conn, ctx.screen, ctx.atoms) {
-                        Ok(Some(active_window)) => {
-                            if tracked_source_window_for_window(
-                                &ctx,
-                                &resources.eve_clients,
-                                Some(&resources.sources),
-                                active_window,
-                            )
-                            .is_some()
-                            {
-                                true
-                            } else {
-                                debug!(
-                                    active_window = active_window,
-                                    "Hotkey ignored: Focused window is not a tracked source or descendant"
-                                );
-                                false
-                            }
-                        }
-                        Ok(None) => false,
-                        Err(e) => {
-                            error!(error = %e, "Failed to check focused window");
-                            false
-                        }
-                    }
-                } else {
-                    true
-                };
+                let focused =
+                    focused_source(&ctx, &resources.eve_clients, &resources.sources);
+                let should_process =
+                    focused.is_some() || !resources.config.profile.hotkey_require_eve_focus;
 
                 if should_process {
                     debug!(command = ?command, "Received hotkey command");
@@ -754,7 +733,7 @@ async fn run_event_loop(
                         );
                     }
 
-                    if let Some((window, source_identity)) = handle_cycle_command(&command, &mut resources, &ctx, &font_renderer, &status_tx, &hotkey_groups) {
+                    if let Some((window, source_identity)) = handle_cycle_command(&command, focused, &mut resources, &ctx, &font_renderer, &status_tx, &hotkey_groups) {
                         let display_name = source_identity
                             .as_ref()
                             .map(|identity| identity.name.as_str())
@@ -975,6 +954,7 @@ async fn run_connected(
 
 fn handle_cycle_command<'a>(
     command: &CycleCommand,
+    focused: Option<Window>,
     resources: &mut DaemonResources<'a>,
     ctx: &AppContext<'a>,
     font_renderer: &crate::daemon::font::FontRenderer,
@@ -1071,9 +1051,7 @@ fn handle_cycle_command<'a>(
             None
         }
         CycleCommand::ToggleSkip => {
-            let Some(window) =
-                active_tracked_source_window(ctx, &resources.eve_clients, Some(&resources.sources))
-            else {
+            let Some(window) = activation::current_client(&resources.session, focused) else {
                 warn!("Cannot toggle skip: No tracked window focused");
                 return None;
             };
@@ -1384,7 +1362,7 @@ mod tests {
                     let keys = HashMap::new();
                     let mut run = |command| {
                         let target =
-                            handle_cycle_command(&command, resources, ctx, font, tx, &keys);
+                            handle_cycle_command(&command, None, resources, ctx, font, tx, &keys);
                         if let Some((window, identity)) = &target {
                             // The main loop records the current window after activation.
                             assert!(resources.cycle.set_current_by_window_with_identity(
@@ -1427,7 +1405,7 @@ mod tests {
                             Some((10, Some(alice.clone())))
                         };
                         assert_eq!(
-                            handle_cycle_command(&command, resources, ctx, font, tx, &keys),
+                            handle_cycle_command(&command, None, resources, ctx, font, tx, &keys),
                             expected
                         );
                     }
@@ -1670,9 +1648,11 @@ mod tests {
         font: &FontRenderer,
         tx: &IpcSender<DaemonMessage>,
     ) {
+        let focused = focused_source(ctx, &resources.eve_clients, &resources.sources);
         assert_eq!(
             handle_cycle_command(
                 &CycleCommand::ToggleSkip,
+                focused,
                 resources,
                 ctx,
                 font,
@@ -1772,6 +1752,146 @@ mod tests {
                         .is_skipped(Some(&SourceIdentity::eve(String::new())))
                 );
             })
+        });
+    }
+
+    /// Runs `test` with clients of Alice, Bob and Charlie that have no previews.
+    fn with_pilots<'a>(
+        ctx: &AppContext<'a>,
+        test: impl FnOnce(
+            &mut DaemonResources<'a>,
+            &FontRenderer,
+            &IpcSender<DaemonMessage>,
+            [Window; 3],
+        ),
+    ) {
+        with_daemon(ctx, |resources, font, tx| {
+            let clients = PILOTS.map(|name| {
+                let client = window(ctx, ctx.screen.root);
+                resources.sources.register(client, TrackedSource::eve(name));
+                client
+            });
+            test(resources, font, tx, clients);
+        });
+    }
+
+    const PILOTS: [&str; 3] = ["Alice", "Bob", "Charlie"];
+
+    fn set_input_focus(ctx: &AppContext<'_>, window: Window) {
+        ctx.conn
+            .set_input_focus(InputFocus::PARENT, window, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    /// Presses the skip shortcut twice and returns the pilot it acted on.
+    fn skipped_pilot<'a>(
+        ctx: &AppContext<'a>,
+        resources: &mut DaemonResources<'a>,
+        font: &FontRenderer,
+        tx: &IpcSender<DaemonMessage>,
+    ) -> Option<&'static str> {
+        toggle(ctx, resources, font, tx);
+        let mut skipped = PILOTS.into_iter().filter(|name| {
+            resources
+                .cycle
+                .is_skipped(Some(&SourceIdentity::eve(*name)))
+        });
+        let pilot = skipped.next();
+        assert_eq!(skipped.next(), None);
+        toggle(ctx, resources, font, tx);
+        pilot
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn toggle_skip_acts_on_the_client_with_the_keyboard_focus() {
+        with_x11(|ctx| {
+            with_pilots(ctx, |resources, font, tx, [alice, bob, _]| {
+                let outside = window(ctx, ctx.screen.root);
+                let nested = window(ctx, window(ctx, window(ctx, bob)));
+                let root = ctx.screen.root;
+                for (focused, active, expected) in [
+                    // `_NET_ACTIVE_WINDOW` lags behind the focus, or names another program.
+                    (bob, Some(alice), Some("Bob")),
+                    (bob, Some(outside), Some("Bob")),
+                    (bob, None, Some("Bob")),
+                    (nested, Some(alice), Some("Bob")),
+                    (outside, Some(alice), None),
+                    // Without a focused window it is all there is to go by.
+                    (root, Some(alice), Some("Alice")),
+                    (x11rb::NONE, Some(alice), Some("Alice")),
+                    (
+                        u32::from(InputFocus::POINTER_ROOT),
+                        Some(alice),
+                        Some("Alice"),
+                    ),
+                    (root, Some(outside), None),
+                ] {
+                    set_input_focus(ctx, focused);
+                    focus(ctx, active);
+                    assert_eq!(
+                        skipped_pilot(ctx, resources, font, tx),
+                        expected,
+                        "focus {focused:#x}, active window {active:?}, Bob is {bob:#x}"
+                    );
+                }
+
+                // In PointerRoot mode the window under the pointer gets the keys.
+                set_input_focus(ctx, u32::from(InputFocus::POINTER_ROOT));
+                focus(ctx, Some(alice));
+                for (under_pointer, expected) in [(bob, Some("Bob")), (outside, None)] {
+                    let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+                    ctx.conn.configure_window(under_pointer, &above).unwrap();
+                    ctx.conn
+                        .warp_pointer(x11rb::NONE, under_pointer, 0, 0, 0, 0, 10, 10)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                    assert_eq!(skipped_pilot(ctx, resources, font, tx), expected);
+                }
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn toggle_skip_right_after_a_switch_acts_on_the_requested_client() {
+        with_x11(|ctx| {
+            with_pilots(ctx, |resources, font, tx, [alice, bob, charlie]| {
+                let (group_drag, display) = (
+                    &mut GroupDragState::default(),
+                    resources.config.build_display_config(),
+                );
+                set_input_focus(ctx, alice);
+                activation::begin(
+                    &mut EventContext {
+                        app_ctx: ctx,
+                        daemon_config: &mut resources.config,
+                        eve_clients: &mut resources.eve_clients,
+                        session_state: &mut resources.session,
+                        cycle_state: &mut resources.cycle,
+                        sources: &mut resources.sources,
+                        group_drag_state: group_drag,
+                        status_tx: tx,
+                        font_renderer: font,
+                        display_config: &display,
+                    },
+                    bob,
+                    Some(&SourceIdentity::eve("Bob")),
+                    0,
+                    ActivationOrigin::Hotkey,
+                );
+                // Bob's client is slow to take the focus. The window manager may be ahead of it.
+                for active in [alice, bob] {
+                    focus(ctx, Some(active));
+                    assert_eq!(skipped_pilot(ctx, resources, font, tx), Some("Bob"));
+                }
+                // The user went somewhere else in the meantime.
+                set_input_focus(ctx, charlie);
+                assert_eq!(skipped_pilot(ctx, resources, font, tx), Some("Charlie"));
+            });
         });
     }
 
@@ -2450,6 +2570,7 @@ mod tests {
                 );
                 handle_cycle_command(
                     &CycleCommand::TogglePreviews,
+                    None,
                     resources,
                     ctx,
                     font,

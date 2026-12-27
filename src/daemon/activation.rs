@@ -151,6 +151,22 @@ pub(super) fn next_deadline(session: &SessionState) -> Option<Instant> {
     .min()
 }
 
+/// The client a shortcut for the current client acts on, given the one that has the focus.
+///
+/// A requested switch counts before it is confirmed: its client is already marked as current,
+/// and can take a while to accept the focus. A third client the user went to since counts more.
+pub(super) fn current_client(session: &SessionState, focused: Option<Window>) -> Option<Window> {
+    session
+        .focus
+        .pending
+        .as_ref()
+        .filter(|pending| {
+            focused.is_none() || focused == pending.origin.and_then(|origin| origin.owner.source())
+        })
+        .map(|pending| pending.target)
+        .or(focused)
+}
+
 /// Record the requested cursor independently of whatever currently owns X focus.
 pub(super) fn begin(
     ctx: &mut EventContext<'_, '_>,
