@@ -26,9 +26,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::common::ipc::DaemonMessage;
 use crate::config::HotkeyBinding;
-use crate::input::backend::{
-    AllowedWindows, BackendCapabilities, HotkeyBackend, HotkeyConfiguration,
-};
+use crate::input::backend::{AllowedWindows, HotkeyBackend, HotkeyConfiguration};
 use crate::input::listener::{CycleCommand, TimestampedCommand, report_input_problem};
 
 pub struct X11Backend;
@@ -81,19 +79,6 @@ impl HotkeyBackend for X11Backend {
     fn is_available() -> bool {
         // Check if we can connect to X11
         x11rb::connect(None).is_ok()
-    }
-
-    fn name() -> &'static str {
-        "X11"
-    }
-
-    fn capabilities() -> BackendCapabilities {
-        BackendCapabilities {
-            supports_cross_device_modifiers: false,
-            supports_device_filtering: false,
-            requires_permissions: false,
-            permission_description: None,
-        }
     }
 }
 

@@ -26,9 +26,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::common::constants::{input, paths, permissions};
 use crate::common::ipc::DaemonMessage;
-use crate::input::backend::{
-    AllowedWindows, BackendCapabilities, HotkeyBackend, HotkeyConfiguration,
-};
+use crate::input::backend::{AllowedWindows, HotkeyBackend, HotkeyConfiguration};
 use crate::input::device_detection;
 use crate::input::listener::{CycleCommand, TimestampedCommand};
 
@@ -128,23 +126,6 @@ impl HotkeyBackend for EvdevBackend {
 
     fn is_available() -> bool {
         check_permissions()
-    }
-
-    fn name() -> &'static str {
-        "evdev"
-    }
-
-    fn capabilities() -> BackendCapabilities {
-        BackendCapabilities {
-            supports_cross_device_modifiers: true,
-            supports_device_filtering: true,
-            requires_permissions: true,
-            permission_description: Some(format!(
-                "Requires '{}' group membership. Run: {}",
-                permissions::INPUT_GROUP,
-                permissions::ADD_TO_INPUT_GROUP
-            )),
-        }
     }
 }
 

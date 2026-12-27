@@ -927,26 +927,6 @@ fn apply_eve_rename(
     Ok(())
 }
 
-/// Handle ConfigureNotify events - update cached source dimensions
-#[tracing::instrument(skip(ctx), fields(window = event.window))]
-pub fn handle_configure_notify(ctx: &mut EventContext, event: ConfigureNotifyEvent) -> Result<()> {
-    if let Some(thumbnail) = ctx.eve_clients.get_mut(&event.window) {
-        // NOTE: This call is effectively a no-op.
-        // We stopped caching source dimensions here to fix a race condition where
-        // the event loop sees valid dimensions but the X server sees 1x1/unmapped.
-        // Geometry is now queried freshly in `renderer::capture()`.
-        thumbnail.update_source_dimensions(event.width, event.height);
-
-        tracing::debug!(
-            window = event.window,
-            width = event.width,
-            height = event.height,
-            "Updated source dimensions from ConfigureNotify"
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

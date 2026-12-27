@@ -757,8 +757,6 @@ async fn run_event_loop(
                             font_renderer: &font_renderer,
                             display_config: &display_config,
                         }, window, source_identity.as_ref(), timestamp, ActivationOrigin::Hotkey);
-                    } else {
-                        warn!("No window to activate via hotkey");
                     }
                 } else {
                     info!(hotkey_require_eve_focus = resources.config.profile.hotkey_require_eve_focus, "Hotkey ignored, tracked source window not focused (hotkey_require_eve_focus enabled)");
@@ -972,7 +970,8 @@ fn handle_cycle_command<'a>(
         .hotkey_logged_out_unidentified_cycle_mode
         == LoggedOutUnidentifiedCycleMode::AppendToGroups;
 
-    match command {
+    // Commands that do not switch windows return early, so None means that a switch found none.
+    let target = match command {
         CycleCommand::Forward(group) => {
             if append_unidentified {
                 resources.cycle.cycle_forward_with_unidentified(
@@ -1048,7 +1047,7 @@ fn handle_cycle_command<'a>(
                     error!(error = %e, "Failed to send profile switch request to Manager");
                 }
             }
-            None
+            return None;
         }
         CycleCommand::ToggleSkip => {
             let Some(window) = activation::current_client(&resources.session, focused) else {
@@ -1076,7 +1075,7 @@ fn handle_cycle_command<'a>(
                     warn!(identity = ?identity, error = %e, "Failed to update border after toggle skip");
                 }
             }
-            None
+            return None;
         }
         CycleCommand::TogglePreviews => {
             restore_interrupted_group_drag(ctx.conn, resources, "preview visibility toggle");
@@ -1093,9 +1092,13 @@ fn handle_cycle_command<'a>(
                 font_renderer,
                 display_config: &display_config,
             });
-            None
+            return None;
         }
+    };
+    if target.is_none() {
+        warn!("No window to activate via hotkey");
     }
+    target
 }
 
 #[cfg(test)]
@@ -1661,6 +1664,42 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// These come up when reading a user's log.
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn only_a_switch_without_a_target_logs_that_there_is_no_window() {
+        with_x11(|ctx| {
+            with_daemon(ctx, |resources, font, tx| {
+                let alice = window(ctx, ctx.screen.root);
+                resources
+                    .sources
+                    .register(alice, TrackedSource::from(SourceIdentity::eve("Alice")));
+                let binding = crate::config::HotkeyBinding::new(59, false, false, false, false);
+                resources
+                    .config
+                    .profile_hotkeys
+                    .insert(binding.clone(), "Mining".into());
+                let mut warns = |command| {
+                    let file = tempfile::NamedTempFile::new().unwrap();
+                    let subscriber = tracing_subscriber::fmt()
+                        .with_writer(Arc::new(file.reopen().unwrap()))
+                        .finish();
+                    let keys = HashMap::new();
+                    tracing::subscriber::with_default(subscriber, || {
+                        let focused = Some(alice);
+                        handle_cycle_command(&command, focused, resources, ctx, font, tx, &keys);
+                    });
+                    let log = std::fs::read_to_string(file.path()).unwrap();
+                    log.contains("No window to activate")
+                };
+                assert!(warns(CycleCommand::Forward("no such group".into())));
+                assert!(!warns(CycleCommand::ToggleSkip));
+                assert!(!warns(CycleCommand::TogglePreviews));
+                assert!(!warns(CycleCommand::ProfileHotkey(binding)));
+            });
+        });
     }
 
     #[test]

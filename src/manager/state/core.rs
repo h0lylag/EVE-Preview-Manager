@@ -76,7 +76,6 @@ pub struct SharedState {
     // IPC health monitoring
     pub ipc_healthy: bool,
     pub last_heartbeat: Instant,
-    pub missed_heartbeats: u32,
 }
 
 /// A profile whose unsaved moves the daemon that is starting doesn't show.
@@ -196,7 +195,6 @@ impl SharedState {
 
             ipc_healthy: false,
             last_heartbeat: Instant::now(),
-            missed_heartbeats: 0,
         }
     }
 
@@ -751,7 +749,6 @@ mod tests {
 
         // Verify default health state
         assert!(!state.ipc_healthy);
-        assert_eq!(state.missed_heartbeats, 0);
         assert_eq!(state.selected_profile_idx, 0);
         assert!(state.daemon.is_none());
         assert!(!state.settings_changed);
@@ -971,7 +968,6 @@ mod tests {
 
         // Simulate a state where we haven't heard from daemon in a while
         state.ipc_healthy = false;
-        state.missed_heartbeats = 5;
         state.last_heartbeat = Instant::now() - Duration::from_secs(20);
 
         // Inject a channel to simulate daemon messages
@@ -988,10 +984,6 @@ mod tests {
         assert!(
             state.ipc_healthy,
             "Heartbeat should set ipc_healthy to true"
-        );
-        assert_eq!(
-            state.missed_heartbeats, 0,
-            "Heartbeat should reset missed count"
         );
         assert!(
             state.last_heartbeat.elapsed() < Duration::from_secs(1),

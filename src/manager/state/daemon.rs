@@ -91,7 +91,6 @@ impl SharedState {
         self.applied_config = None;
         self.dropped_moves.clear();
         self.ipc_healthy = false;
-        self.missed_heartbeats = 0;
     }
 
     pub fn start_daemon(&mut self) -> Result<()> {
@@ -353,7 +352,6 @@ impl SharedState {
                 Ok(()) => {
                     self.ipc_healthy = true;
                     self.last_heartbeat = Instant::now();
-                    self.missed_heartbeats = 0;
                     self.status_message = None;
                 }
                 Err(err) => {
@@ -471,7 +469,6 @@ impl SharedState {
                     }
                     self.ipc_healthy = true;
                     self.last_heartbeat = Instant::now();
-                    self.missed_heartbeats = 0;
                 }
             }
         }
@@ -492,28 +489,19 @@ impl SharedState {
         self.flush_pending_position_save();
 
         // IPC Health Check
-        // If connected but no heartbeat for 15s (5s grace * 3), assume hung process
+        // If connected but no heartbeat for 15s, assume hung process
         if self.daemon.is_some()
             && self.ipc_healthy
-            && self.last_heartbeat.elapsed() > Duration::from_secs(5)
-        {
-            // Only count missed beats if we are expecting them
-            if matches!(
+            && matches!(
                 self.daemon_status,
                 DaemonStatus::Running | DaemonStatus::Starting
-            ) {
-                self.missed_heartbeats += 1;
-
-                // We poll roughly every DAEMON_CHECK_INTERVAL_MS (500ms).
-                // So wait 30 ticks (15s) or just use time elapsed.
-                // Actually, simpler to just check total elapsed time since last beat.
-                if self.last_heartbeat.elapsed() > Duration::from_secs(15) {
-                    warn!("IPC appears unhealthy (no heartbeat for 15s), restarting daemon");
-                    self.ipc_healthy = false;
-                    self.restart_daemon();
-                    return; // Restart will reset everything
-                }
-            }
+            )
+            && self.last_heartbeat.elapsed() > Duration::from_secs(15)
+        {
+            warn!("IPC appears unhealthy (no heartbeat for 15s), restarting daemon");
+            self.ipc_healthy = false;
+            self.restart_daemon();
+            return; // Restart will reset everything
         }
 
         if self.last_health_check.elapsed() < Duration::from_millis(DAEMON_CHECK_INTERVAL_MS) {
@@ -780,7 +768,6 @@ mod tests {
     fn successful_bootstrap_sends_initial_config_and_marks_daemon_running() {
         let mut state = SharedState::new(Config::default(), false);
         state.daemon_status = DaemonStatus::Starting;
-        state.missed_heartbeats = 3;
         state.status_message = Some(crate::manager::state::StatusMessage {
             text: "Initial config failed: previous attempt".to_string(),
             color: STATUS_STOPPED,
@@ -800,7 +787,6 @@ mod tests {
         ));
         assert_eq!(state.daemon_status, DaemonStatus::Starting);
         assert!(state.ipc_healthy);
-        assert_eq!(state.missed_heartbeats, 0);
         assert!(state.status_message.is_none());
 
         // What it reports while starting does not mean that it is ready.
@@ -842,7 +828,6 @@ mod tests {
         state.daemon = Some(spawn_shell("exit 0"));
         state.daemon_status = DaemonStatus::Starting;
         state.ipc_healthy = true;
-        state.missed_heartbeats = 3;
 
         let (config_sender, config_receiver) =
             ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
@@ -859,7 +844,6 @@ mod tests {
         assert_eq!(state.daemon_status, DaemonStatus::Stopped);
         assert!(state.daemon.is_none());
         assert!(!state.ipc_healthy);
-        assert_eq!(state.missed_heartbeats, 0);
         assert!(state.ipc_config_tx.is_none());
         assert!(state.ipc_status_rx.is_none());
         assert!(state.pending_launch.is_none());

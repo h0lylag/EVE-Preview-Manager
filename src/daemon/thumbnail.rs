@@ -344,18 +344,6 @@ impl<'a> Thumbnail<'a> {
         Ok(())
     }
 
-    /// Update the cached source dimensions (e.g. on ConfigureNotify)
-    ///
-    /// # NOTE
-    /// This is currently a **no-op**. We intentionally do NOT cache dimensions here.
-    /// Relying on `ConfigureNotify` for dimensions introduced race conditions with Steam/Xwayland
-    /// windows, where the event loop would see valid dimensions but the server would see 1x1.
-    ///
-    /// Geometry is now queried freshly in `renderer::capture()`.
-    pub fn update_source_dimensions(&mut self, _width: u16, _height: u16) {
-        // No-op
-    }
-
     /// Moves the thumbnail to a new position and updates the cached state.
     pub fn reposition(&mut self, x: i16, y: i16) -> Result<()> {
         self.renderer.reposition(x, y)?;

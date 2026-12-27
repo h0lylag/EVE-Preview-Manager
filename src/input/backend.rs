@@ -14,24 +14,6 @@ use crate::common::ipc::DaemonMessage;
 use crate::config::HotkeyBinding;
 use crate::input::listener::TimestampedCommand;
 
-/// Capabilities and limitations of a hotkey backend
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct BackendCapabilities {
-    /// Can detect modifiers from different physical devices
-    /// (e.g., Shift on keyboard + Mouse4 on mouse)
-    pub supports_cross_device_modifiers: bool,
-
-    /// Can filter to specific input devices
-    pub supports_device_filtering: bool,
-
-    /// Requires special system permissions
-    pub requires_permissions: bool,
-
-    /// Human-readable description of permission requirements
-    pub permission_description: Option<String>,
-}
-
 /// Configuration for hotkey bindings
 #[derive(Debug, Clone)]
 pub struct HotkeyConfiguration {
@@ -71,12 +53,4 @@ pub trait HotkeyBackend: Sized {
 
     /// Check if this backend is available on the current system
     fn is_available() -> bool;
-
-    /// Get human-readable backend name
-    #[allow(dead_code)]
-    fn name() -> &'static str;
-
-    /// Get backend capabilities and limitations
-    #[allow(dead_code)]
-    fn capabilities() -> BackendCapabilities;
 }
