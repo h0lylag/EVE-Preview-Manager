@@ -76,6 +76,8 @@ impl SharedState {
     }
 
     pub fn validate_config(&self) -> Result<()> {
+        self.config.validate_structure()?;
+
         self.config
             .validate_profile_names()
             .map_err(|err| anyhow::anyhow!(err))
@@ -151,7 +153,7 @@ impl SharedState {
             .config
             .get_active_profile()
             .cloned()
-            .unwrap_or_default();
+            .context("The selected profile no longer exists")?;
 
         // Restore saved geometry when auto-save is disabled, keeping current customizations
         // and identities. Refresh and profile switching must not revive stale settings.

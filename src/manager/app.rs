@@ -15,7 +15,7 @@ use ksni::TrayMethods;
 use super::components;
 use crate::common::constants::manager_ui::*;
 use crate::config::backup::BackupManager;
-use crate::config::profile::Config;
+use crate::config::profile::{Config, UnusableConfig};
 use crate::manager::components::profile_selector::{ProfileAction, ProfileSelector};
 #[cfg(target_os = "linux")]
 use crate::manager::components::tray::AppTray;
@@ -50,33 +50,86 @@ enum Application {
     Recovery {
         path: std::path::PathBuf,
         error: String,
+        /// Profiles to choose from when the file is fine except for its selection.
+        choices: Vec<String>,
         debug_mode: bool,
     },
     Running(Box<ManagerApp>),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryAction {
+    None,
+    Retry,
+    UseProfile(String),
+}
+
+fn profile_choices(error: &anyhow::Error) -> Vec<String> {
+    match error.downcast_ref() {
+        Some(UnusableConfig::MissingSelection { available, .. }) => available.clone(),
+        Some(UnusableConfig::NoProfiles) | None => Vec::new(),
+    }
+}
+
 impl Application {
-    fn recovery_ui(&mut self, ui: &mut egui::Ui) -> bool {
-        let Self::Recovery { path, error, .. } = self else {
-            return false;
+    fn recovery_ui(&mut self, ui: &mut egui::Ui) -> RecoveryAction {
+        let Self::Recovery {
+            path,
+            error,
+            choices,
+            ..
+        } = self
+        else {
+            return RecoveryAction::None;
         };
-        let mut retry = false;
+        let mut action = RecoveryAction::None;
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Unable to load configuration");
-            ui.label("Repair or restore the configuration file, then click Retry. No settings will be saved while this window is open.");
+            ui.label("Repair or restore the configuration file, then click Retry. No settings will be saved while this window is open, unless you choose a profile below.");
             ui.add_space(10.0);
             ui.add(egui::Label::new(path.display().to_string()).selectable(true).wrap());
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 ui.add(egui::Label::new(error.as_str()).selectable(true).wrap());
             });
+            if !choices.is_empty() {
+                ui.label("Choose the profile to use. This updates the configuration file:");
+                ui.horizontal_wrapped(|ui| {
+                    for name in choices.iter() {
+                        if ui.button(name).clicked() {
+                            action = RecoveryAction::UseProfile(name.clone());
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
             ui.horizontal(|ui| {
-                retry = ui.button("Retry").clicked();
+                if ui.button("Retry").clicked() {
+                    action = RecoveryAction::Retry;
+                }
                 if ui.button("Quit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
         });
-        retry
+        action
+    }
+
+    /// Record the chosen profile in the file, then load it as Retry does.
+    fn use_profile_with(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        create_manager: impl FnOnce(&egui::Context, Config, bool) -> ManagerApp,
+    ) {
+        let Self::Recovery { path, error, .. } = self else {
+            return;
+        };
+        if let Err(err) = Config::select_profile_in(path, name) {
+            *error = format!("{err:#}");
+            error!(error = %error, "Failed to record the chosen profile");
+            return;
+        }
+        self.retry_with(ctx, create_manager);
     }
 
     fn start_with(
@@ -90,6 +143,7 @@ impl Application {
             Ok(config) => Self::Running(Box::new(create_manager(ctx, config, debug_mode))),
             Err(error) => Self::Recovery {
                 path,
+                choices: profile_choices(&error),
                 error: format!("{error:#}"),
                 debug_mode,
             },
@@ -104,6 +158,7 @@ impl Application {
         let Self::Recovery {
             path,
             error,
+            choices,
             debug_mode,
         } = self
         else {
@@ -122,6 +177,7 @@ impl Application {
                 ctx.request_repaint();
             }
             Err(err) => {
+                *choices = profile_choices(&err);
                 *error = format!("{err:#}");
                 error!(error = %error, "Configuration retry failed");
             }
@@ -139,11 +195,13 @@ impl eframe::App for Application {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         match self {
             Self::Running(manager) => manager.ui(ui, frame),
-            Self::Recovery { .. } => {
-                if self.recovery_ui(ui) {
-                    self.retry_with(ui.ctx(), ManagerApp::new);
+            Self::Recovery { .. } => match self.recovery_ui(ui) {
+                RecoveryAction::None => {}
+                RecoveryAction::Retry => self.retry_with(ui.ctx(), ManagerApp::new),
+                RecoveryAction::UseProfile(name) => {
+                    self.use_profile_with(ui.ctx(), &name, ManagerApp::new);
                 }
-            }
+            },
         }
     }
 
@@ -715,6 +773,7 @@ pub fn run_manager(debug_mode: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::profile::Profile;
     use eframe::App as _;
 
     #[test]
@@ -741,7 +800,7 @@ mod tests {
                     panic!("failed retry must not initialize Manager")
                 });
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    assert!(!app.recovery_ui(ui));
+                    assert_eq!(app.recovery_ui(ui), RecoveryAction::None);
                 });
                 output.textures_delta.clear();
                 assert!(!output.shapes.is_empty());
@@ -769,6 +828,105 @@ mod tests {
         app.on_exit(None);
         assert!(!path.exists());
         assert_eq!(std::fs::read(&backup).unwrap(), b"backup");
+    }
+
+    /// Readable JSON that cannot run: no profile to show, or a selection naming none of them.
+    /// The last three hold one profile called "old".
+    fn unusable_configs() -> [String; 4] {
+        let old = Profile::default_with_name("old".into(), String::new());
+        [
+            serde_json::json!({ "profiles": [] }),
+            serde_json::json!({ "profiles": [old] }),
+            serde_json::json!({ "global": { "selected_profile": "missing" }, "profiles": [old] }),
+            serde_json::json!({ "global": { "selected_profile": "OLD" }, "profiles": [old] }),
+        ]
+        .map(|json| json.to_string())
+    }
+
+    #[test]
+    fn unusable_configs_enter_recovery_and_block_reload_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let ctx = egui::Context::default();
+        for json in unusable_configs() {
+            std::fs::write(&path, &json).unwrap();
+            let refuse = |_: &egui::Context, _, _| panic!("must not start the Manager: {json}");
+            let mut app = Application::start_with(
+                &ctx,
+                Config::load_from(&path),
+                path.clone(),
+                false,
+                refuse,
+            );
+            app.retry_with(&ctx, refuse);
+            assert!(matches!(app, Application::Recovery { .. }), "{json}");
+            app.on_exit(None);
+
+            // A running Manager keeps its own configuration when the file becomes unusable.
+            let mut state = SharedState::at_path(Config::default(), &path);
+            assert!(state.discard_changes().is_err(), "{json}");
+            assert!(state.save_config(SaveMode::Explicit).is_err(), "{json}");
+            assert_eq!(state.config.profiles.len(), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), json.as_bytes());
+
+            let unusable: Config = serde_json::from_str(&json).unwrap();
+            assert!(unusable.save_to(&dir.path().join("other.json")).is_err());
+        }
+
+        // Omitted fields keep their defaults, and a matching selection loads.
+        let [a, b] = ["a", "b"].map(|name| Profile::default_with_name(name.into(), String::new()));
+        for json in [
+            serde_json::json!({}),
+            serde_json::json!({ "global": { "selected_profile": "b" }, "profiles": [a, b] }),
+        ] {
+            std::fs::write(&path, json.to_string()).unwrap();
+            let config = Config::load_from(&path).unwrap();
+            let state = SharedState::at_path(config, &path);
+            assert_eq!(
+                state.config.get_active_profile().unwrap().profile_name,
+                state.config.profiles[state.selected_profile_idx].profile_name
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_offers_profiles_only_for_a_dangling_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let ctx = egui::Context::default();
+        let recover = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            Application::start_with(
+                &ctx,
+                Config::load_from(&path),
+                path.clone(),
+                false,
+                |_, _, _| panic!("must enter recovery"),
+            )
+        };
+        let offered = |app: &Application| match app {
+            Application::Recovery { choices, .. } => choices.clone(),
+            Application::Running(_) => panic!("expected recovery"),
+        };
+        let [empty, _, dangling, _] = unusable_configs();
+        assert!(offered(&recover("{broken")).is_empty());
+        assert!(offered(&recover(&empty)).is_empty());
+
+        let mut app = recover(&dangling);
+        assert_eq!(offered(&app), ["old"]);
+        // A profile that vanished before the click is refused and leaves the file alone.
+        app.use_profile_with(&ctx, "gone", |_, _, _| panic!("must stay in recovery"));
+        assert_eq!(std::fs::read(&path).unwrap(), dangling.as_bytes());
+
+        app.use_profile_with(&ctx, "old", |_, config, _| {
+            assert_eq!(config.global.selected_profile, "old");
+            test_app(config)
+        });
+        assert!(matches!(app, Application::Running(_)));
+        assert_eq!(
+            Config::read_from(&path).unwrap().global.selected_profile,
+            "old"
+        );
     }
 
     #[test]

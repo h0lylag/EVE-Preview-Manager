@@ -175,6 +175,30 @@ pub struct Config {
     pub profiles: Vec<Profile>,
 }
 
+/// Why a configuration that parses still cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnusableConfig {
+    NoProfiles,
+    /// The selection names none of the profiles, so nothing says which one to run.
+    MissingSelection {
+        selected: String,
+        available: Vec<String>,
+    },
+}
+
+impl std::fmt::Display for UnusableConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoProfiles => f.write_str("Configuration does not contain any profiles"),
+            Self::MissingSelection { selected, .. } => {
+                write!(f, "The selected profile '{selected}' does not exist")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UnusableConfig {}
+
 /// Global application settings (applies to all profiles)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalSettings {
@@ -768,6 +792,25 @@ impl Config {
         Ok(trimmed.to_string())
     }
 
+    /// Check that the Manager and daemon can agree on one existing profile. Names that are
+    /// merely invalid pass, because the editors can repair those in place.
+    pub fn validate_structure(&self) -> std::result::Result<(), UnusableConfig> {
+        if self.profiles.is_empty() {
+            return Err(UnusableConfig::NoProfiles);
+        }
+        if self.get_active_profile().is_none() {
+            return Err(UnusableConfig::MissingSelection {
+                selected: self.global.selected_profile.clone(),
+                available: self
+                    .profiles
+                    .iter()
+                    .map(|profile| profile.profile_name.clone())
+                    .collect(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn validate_profile_names(&self) -> std::result::Result<(), String> {
         let mut seen: HashMap<String, String> = HashMap::new();
 
@@ -848,15 +891,30 @@ impl Config {
     }
 
     /// Read existing configuration at a specific path, including on reload.
+    /// Fails with [`UnusableConfig`] when the file parses but no profile can be run from it.
     pub fn read_from(config_path: &std::path::Path) -> Result<Self> {
-        let contents = fs::read_to_string(config_path)
-            .with_context(|| format!("Failed to read config from {:?}", config_path))?;
-
-        let config: Config = serde_json::from_str(&contents)
-            .with_context(|| format!("Failed to parse JSON from {:?}", config_path))?;
+        let config = Self::parse_file(config_path)?;
+        config
+            .validate_structure()
+            .with_context(|| format!("Cannot use the configuration in {:?}", config_path))?;
 
         info!(path = ?config_path, profile_count = config.profiles.len(), "Loaded config");
         Ok(config)
+    }
+
+    /// Repair a dangling selection in the file by choosing one of its profiles.
+    pub fn select_profile_in(config_path: &std::path::Path, profile_name: &str) -> Result<()> {
+        let mut config = Self::parse_file(config_path)?;
+        config.global.selected_profile = profile_name.to_string();
+        config.save_to(config_path)
+    }
+
+    fn parse_file(config_path: &std::path::Path) -> Result<Self> {
+        let contents = fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config from {:?}", config_path))?;
+
+        serde_json::from_str(&contents)
+            .with_context(|| format!("Failed to parse JSON from {:?}", config_path))
     }
 
     pub fn get_active_profile(&self) -> Option<&Profile> {
@@ -874,6 +932,8 @@ impl Config {
     /// Atomically save configuration to a specific path.
     /// Structural changes take effect when the Manager restarts the daemon.
     pub fn save_to(&self, config_path: &std::path::Path) -> Result<()> {
+        self.validate_structure()?;
+
         self.validate_profile_names()
             .map_err(|err| anyhow::anyhow!(err))
             .context("Configuration has invalid profile names")?;
@@ -1741,6 +1801,7 @@ mod tests {
 
         let mut config = Config::default();
         config.global.selected_profile = "filesystem_test".to_string();
+        config.profiles[0].profile_name = "filesystem_test".to_string();
 
         // Save to isolated path
         config
@@ -1779,12 +1840,14 @@ mod tests {
 
         let mut old_config = Config::default();
         old_config.global.selected_profile = "old".to_string();
+        old_config.profiles[0].profile_name = "old".to_string();
         old_config.save_to(&config_path).unwrap();
         let old_contents = fs::read(&config_path).unwrap();
         let mut old_handle = fs::File::open(&config_path).unwrap();
 
         let mut new_config = old_config;
         new_config.global.selected_profile = "new".to_string();
+        new_config.profiles[0].profile_name = "new".to_string();
         new_config.save_to(&config_path).unwrap();
 
         old_handle.rewind().unwrap();
