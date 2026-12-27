@@ -561,6 +561,41 @@ impl Profile {
             )
     }
 
+    pub(crate) fn thumbnail_settings(&self, source: &SourceIdentity) -> Option<&CharacterSettings> {
+        let map = if source.kind.is_custom() {
+            &self.custom_source_thumbnails
+        } else {
+            &self.character_thumbnails
+        };
+        map.get(&source.name)
+    }
+
+    /// Take over the geometry the daemon reports for a preview that it had as `shown` before.
+    /// Reports always carry both position and size, so one that the daemon didn't change leaves
+    /// an unsaved edit of it alone. Returns true if anything changed here.
+    pub(crate) fn take_reported_thumbnail_spatial(
+        &mut self,
+        source: &SourceIdentity,
+        shown: Option<&CharacterSettings>,
+        mut position: Position,
+        mut dimensions: Dimensions,
+    ) -> bool {
+        if let Some(current) = self.thumbnail_settings(source) {
+            if shown.is_some_and(|shown| shown.position() == position) {
+                position = current.position();
+            }
+            let kept = match shown.map(|shown| shown.dimensions) {
+                Some(size) if !size.is_automatic() => size == dimensions,
+                // The daemon filled in an automatic size, which isn't a resize.
+                _ => !current.dimensions.is_automatic(),
+            };
+            if kept {
+                dimensions = current.dimensions;
+            }
+        }
+        self.update_thumbnail_spatial(source, position, dimensions)
+    }
+
     /// Update thumbnail position/dimensions if changed.
     /// Returns true if the configuration was modified, false otherwise.
     pub fn update_thumbnail_spatial(

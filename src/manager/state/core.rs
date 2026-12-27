@@ -399,9 +399,19 @@ impl SharedState {
                             profile.profile_name
                         )
                     })?;
+                // Automatic saves store what is on the screen. Geometry edited here waits for an
+                // explicit save, so it can still be discarded.
+                let layout = match mode {
+                    SaveMode::AutoPositions => self
+                        .synced_profiles
+                        .iter()
+                        .find(|synced| synced.profile_name == profile.profile_name)
+                        .unwrap_or(profile),
+                    _ => profile,
+                };
                 for (custom, thumbnails) in [
-                    (false, &profile.character_thumbnails),
-                    (true, &profile.custom_source_thumbnails),
+                    (false, &layout.character_thumbnails),
+                    (true, &layout.custom_source_thumbnails),
                 ] {
                     for (name, settings) in thumbnails {
                         if custom
@@ -448,7 +458,9 @@ impl SharedState {
                 self.dropped_moves
                     .retain(|dropped| dropped.before.profile_name != name);
                 let named = |profile: &&Profile| profile.profile_name == name;
-                if let Some(saved) = self.config.profiles.iter().find(named) {
+                if mode == SaveMode::Positions
+                    && let Some(saved) = self.config.profiles.iter().find(named)
+                {
                     self.synced_profiles.retain(|synced| !named(&synced));
                     self.synced_profiles.push(saved.clone());
                 }
@@ -1097,6 +1109,7 @@ mod tests {
                 .character_thumbnails
                 .insert("Character".into(), CharacterSettings::new(10, 20, 30, 40));
         }
+        state.synced_profiles.clone_from(&state.config.profiles);
         state
             .spatial_dirty_profiles
             .extend(["First".into(), "Second".into()]);
@@ -1194,6 +1207,7 @@ mod tests {
             state.config.profiles[0]
                 .character_thumbnails
                 .insert("Character".into(), CharacterSettings::new(10, 20, 30, 40));
+            state.synced_profiles.clone_from(&state.config.profiles);
             state
                 .spatial_dirty_profiles
                 .insert(state.config.global.selected_profile.clone());

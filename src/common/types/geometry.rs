@@ -58,6 +58,11 @@ impl Dimensions {
         Self { width, height }
     }
 
+    /// Whether a saved size stands for the profile's default size, as a side of 0 does.
+    pub fn is_automatic(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
     /// Calculate aspect ratio (width / height)
     pub fn aspect_ratio(&self) -> f32 {
         if self.height == 0 {

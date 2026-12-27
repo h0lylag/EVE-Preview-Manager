@@ -245,8 +245,13 @@ impl SharedState {
                 self.discovered_sources
                     .insert((profile.profile_name.clone(), update.source.clone()));
             }
-            changed |= profile.update_thumbnail_spatial(
+            let shown = self
+                .applied_config
+                .as_ref()
+                .and_then(|applied| applied.profile.thumbnail_settings(&update.source));
+            changed |= profile.take_reported_thumbnail_spatial(
                 &update.source,
+                shown,
                 update.position,
                 update.dimensions,
             );
@@ -255,7 +260,13 @@ impl SharedState {
                 .iter_mut()
                 .find(|synced| synced.profile_name == profile.profile_name);
             if let Some(synced) = synced {
-                synced.update_thumbnail_spatial(&update.source, update.position, update.dimensions);
+                // The editor can already have these coordinates, but they still have to be saved.
+                changed |= synced.take_reported_thumbnail_spatial(
+                    &update.source,
+                    shown,
+                    update.position,
+                    update.dimensions,
+                );
             }
             // Recorded even when the editor already has these coordinates.
             if let Some(applied) = &mut self.applied_config {
@@ -1582,6 +1593,123 @@ mod tests {
         state.reload_daemon_config();
         apply_config(&mut state);
         assert_eq!(alice(&state.config), (5, 640));
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn moving_a_preview_keeps_a_size_edited_before_the_move() {
+        for auto_save in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let mut state = running_state(&two_profiles(auto_save), &path);
+            resize_alice(&mut state, 640);
+            move_both(&mut state, 777);
+            assert_eq!(alice(&state.config), (777, 640));
+            assert_eq!(layout_x(&state.config), [777; 2]);
+            flush_positions(&mut state);
+
+            // Only the move is saved by itself; the size still waits for Save & Apply.
+            let saved_x = if auto_save { 777 } else { 10 };
+            assert_eq!(alice(&Config::read_from(&path).unwrap()), (saved_x, 300));
+            move_both(&mut state, 555);
+            assert_eq!(alice(&state.config), (555, 640));
+            state.save_config(SaveMode::Explicit).unwrap();
+            assert_eq!(alice(&Config::read_from(&path).unwrap()), (555, 640));
+            state.stop_daemon().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_size_saved_with_the_positions_stays_saved_when_the_preview_is_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut state = running_state(&two_profiles(true), &path);
+        resize_alice(&mut state, 640);
+        state.save_thumbnail_positions().unwrap();
+        move_both(&mut state, 777);
+        flush_positions(&mut state);
+        assert_eq!(alice(&Config::read_from(&path).unwrap()), (777, 640));
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn discarding_a_size_undoes_it_after_the_preview_was_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut state = running_state(&two_profiles(true), &path);
+        let running = pid(&state);
+        resize_alice(&mut state, 640);
+        move_both(&mut state, 777);
+        flush_positions(&mut state);
+        assert!(state.has_unsaved_changes());
+        state.discard_changes().unwrap();
+        assert_eq!(alice(&state.config), (777, 300));
+        assert_eq!(pid(&state), running, "nothing to restart for");
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn a_size_edited_from_automatic_can_be_discarded_after_a_refresh_and_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = two_profiles(true);
+        let settings = config.profiles[0].character_thumbnails.get_mut("Alice");
+        settings.unwrap().dimensions = Dimensions::new(0, 0);
+        let mut state = running_state(&config, &path);
+        resize_alice(&mut state, 640);
+        state.reload_daemon_config();
+        apply_config(&mut state);
+        let mut update = spatial(SourceIdentity::eve("Alice"), 777);
+        update.dimensions = Dimensions::new(640, 360);
+        deliver_positions(&mut state, vec![update]);
+        flush_positions(&mut state);
+        assert_eq!(alice(&state.config), (777, 640));
+        assert_eq!(alice(&Config::read_from(&path).unwrap()), (777, 0));
+        state.discard_changes().unwrap();
+        assert_eq!(alice(&state.config), (777, 0));
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn a_move_to_where_the_editor_already_has_the_preview_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut state = running_state(&two_profiles(true), &path);
+        resize_alice(&mut state, 640);
+        let edited = &mut state.config.profiles[0].character_thumbnails;
+        edited.get_mut("Alice").unwrap().x = 777;
+        let update = spatial(SourceIdentity::eve("Alice"), 777);
+        deliver_positions(&mut state, vec![update]);
+        flush_positions(&mut state);
+        assert_eq!(alice(&state.config), (777, 640));
+        assert_eq!(alice(&Config::read_from(&path).unwrap()), (777, 300));
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn reports_that_move_nothing_keep_edited_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = two_profiles(false);
+        let sizes = &mut config.profiles[0].character_thumbnails;
+        let automatic = crate::common::types::CharacterSettings::new(10, 20, 0, 0);
+        sizes.insert("Automatic".into(), automatic.clone());
+        sizes.insert("Sized".into(), automatic);
+        let mut state = running_state(&config, &path);
+        resize_alice(&mut state, 640);
+        let edited = &mut state.config.profiles[0].character_thumbnails;
+        edited.get_mut("Alice").unwrap().x = 5;
+        edited.get_mut("Sized").unwrap().dimensions = Dimensions::new(640, 360);
+
+        // A client that starts reports the settings its preview was created with.
+        let names = ["Alice", "Automatic", "Sized"];
+        let updates = names.map(|name| spatial(SourceIdentity::eve(name), 10));
+        deliver_positions(&mut state, updates.to_vec());
+        assert_eq!(alice(&state.config), (5, 640));
+        let thumbnails = &state.config.profiles[0].character_thumbnails;
+        assert_eq!(thumbnails["Sized"].dimensions.width, 640);
+        // An automatic size is filled in once it is known.
+        assert_eq!(thumbnails["Automatic"].dimensions.width, 300);
         state.stop_daemon().unwrap();
     }
 
