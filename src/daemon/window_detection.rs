@@ -402,13 +402,8 @@ pub fn check_and_create_window<'a>(
         // Use saved settings, but let Custom Rule override dimensions if present
         let dims = if let Some(rule) = &identity.rule {
             Dimensions::new(rule.default_width, rule.default_height)
-        } else if settings.dimensions.width == 0 || settings.dimensions.height == 0 {
-            // Auto-detect EVE default if saved dims are invalid
-            let (w, h) = daemon_config
-                .default_thumbnail_size(ctx.screen.width_in_pixels, ctx.screen.height_in_pixels);
-            Dimensions::new(w, h)
         } else {
-            settings.dimensions
+            daemon_config.resolve_thumbnail_size(settings.dimensions)
         };
         // Use rule preview_mode if set, otherwise fallback to saved setting
         let mode = if let Some(rule) = &identity.rule
@@ -428,11 +423,8 @@ pub fn check_and_create_window<'a>(
                 rule.preview_mode.clone().unwrap_or_default(),
             )
         } else {
-            // Auto-detect EVE default
-            let (w, h) = daemon_config
-                .default_thumbnail_size(ctx.screen.width_in_pixels, ctx.screen.height_in_pixels);
             (
-                Dimensions::new(w, h),
+                daemon_config.default_thumbnail_size(),
                 crate::common::types::PreviewMode::default(),
             )
         }
@@ -5899,6 +5891,133 @@ mod tests {
                 );
             });
         });
+    }
+
+    /// Previews at 160x100 for Alice, and a saved Bob whose size is `bob` with zeros for automatic.
+    fn automatic_size_config(bob: (u16, u16), bob_shown: Option<bool>) -> DaemonConfig {
+        use crate::common::types::CharacterSettings;
+        let mut config = hiding_config(false, false);
+        config.profile.thumbnail_default_width = 320;
+        config.profile.thumbnail_default_height = 180;
+        let thumbnails = &mut config.profile.character_thumbnails;
+        thumbnails.insert("Alice".into(), CharacterSettings::new(10, 20, 160, 100));
+        let bob = CharacterSettings {
+            override_render_preview: bob_shown,
+            ..CharacterSettings::new(700, 50, bob.0, bob.1)
+        };
+        thumbnails.insert("Bob".into(), bob);
+        config.character_thumbnails = thumbnails.clone();
+        config
+    }
+
+    fn assert_preview_shows(
+        ctx: &AppContext<'_>,
+        events: &EventContext<'_, '_>,
+        source: Window,
+        (name, x, width): (&str, i16, u16),
+    ) {
+        let preview = &events.eve_clients[&source];
+        let geometry = ctx.conn.get_geometry(preview.window()).unwrap();
+        let geometry = geometry.reply().unwrap();
+        assert_eq!((geometry.x, geometry.width), (x, width), "{name}");
+        assert_eq!(preview.dimensions.width, width, "{name}");
+        let title = crate::x11::get_window_title(ctx.conn, preview.window(), ctx.atoms).unwrap();
+        assert!(title.ends_with(name), "{title} does not name {name}");
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn a_swap_to_a_pilot_with_an_automatic_size_matches_a_cold_start() {
+        for size in [(0, 0), (0, 200), (300, 0)] {
+            for shown in [None, Some(false)] {
+                with_x11(|ctx| {
+                    with_config(ctx, automatic_size_config(size, shown), |events, _| {
+                        let swapped = window(ctx, "EVE - Alice", "eve");
+                        handle_event(events, create_event(ctx, swapped)).unwrap();
+                        swap_character(ctx, events, swapped, "Bob");
+                        assert_preview_shows(ctx, events, swapped, ("Bob", 700, 320));
+                        assert_visible(ctx, events, swapped, shown.is_none());
+
+                        let started = window(ctx, "EVE - Bob", "eve");
+                        handle_event(events, create_event(ctx, started)).unwrap();
+                        assert_preview_shows(ctx, events, started, ("Bob", 700, 320));
+                        assert_visible(ctx, events, started, shown.is_none());
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn a_rename_that_failed_part_way_is_finished_by_the_next_observation() {
+        type Retry = fn(&AppContext<'_>, &mut EventContext<'_, '_>, Window);
+        let retitle: Retry = |ctx, events, source| {
+            handle_event(events, property_event(source, ctx.atoms.wm_name)).unwrap();
+        };
+        let remap: Retry =
+            |ctx, events, source| handle_event(events, map_event(ctx, source)).unwrap();
+        let cases = [
+            (retitle, "Bob", false),
+            (remap, "Bob", false),
+            (retitle, "Alice", false),
+            (retitle, "Bob", true),
+            (retitle, "Alice", true),
+        ];
+        for (retry, next, logged_out) in cases {
+            with_x11(|ctx| {
+                let config = automatic_size_config((0, 0), None);
+                with_config(ctx, config, |events, rx| {
+                    let source = window(ctx, "EVE - Alice", "eve");
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    // Without a usable default size the preview moves but can't be resized.
+                    let width =
+                        std::mem::take(&mut events.daemon_config.profile.thumbnail_default_width);
+                    set_title(ctx, source, "EVE - Bob");
+                    let failed = handle_event(events, property_event(source, ctx.atoms.wm_name));
+                    assert!(failed.is_err());
+                    assert_eq!(events.sources.get(source), Some(&TrackedSource::eve("Bob")));
+                    // Bob isn't given what the preview still has from Alice, not even after
+                    // a logout that succeeds.
+                    if logged_out {
+                        set_title(ctx, source, "EVE");
+                        retitle(ctx, events, source);
+                        assert_eq!(
+                            events.eve_clients[&source].effective_character_name(),
+                            "Bob"
+                        );
+                    }
+                    let _ = handle_event(events, map_event(ctx, source));
+                    let preview = events.eve_clients[&source].window();
+                    for event in [
+                        pointer_event(preview, 3, true, KeyButMask::default()),
+                        drag_motion(preview, KeyButMask::BUTTON3),
+                        pointer_event(preview, 3, false, KeyButMask::BUTTON3),
+                    ] {
+                        handle_event(events, event).unwrap();
+                    }
+                    let updates = published_updates(rx);
+                    assert!(updates.iter().all(|update| update.source.name != "Bob"));
+
+                    events.daemon_config.profile.thumbnail_default_width = width;
+                    set_title(ctx, source, &format!("EVE - {next}"));
+                    retry(ctx, events, source);
+                    let expected = if next == "Bob" {
+                        ("Bob", 700, 320)
+                    } else {
+                        ("Alice", 10, 160)
+                    };
+                    assert_preview_shows(ctx, events, source, expected);
+                    assert_visible(ctx, events, source, true);
+                    let saved = &events.daemon_config.character_thumbnails;
+                    assert_eq!(
+                        (saved["Alice"].x, saved["Alice"].dimensions.width),
+                        (10, 160)
+                    );
+                    assert_ne!(saved["Bob"].dimensions.width, 160);
+                });
+            });
+        }
     }
 
     /// Accept a source rename that the preview cannot follow: its window is gone, so the

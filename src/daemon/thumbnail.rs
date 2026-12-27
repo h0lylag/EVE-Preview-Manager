@@ -80,6 +80,11 @@ pub struct Thumbnail<'a> {
     source_kind: SourceKind,
     pub character_name: String,
     remembered_character_name: Option<String>,
+    /// A rename took the new name but not yet all of its position, size, title and visibility.
+    rename_pending: bool,
+    /// The position or size of a new pilot could not be set, so the preview has some of each
+    /// pilot's. A logout keeps it that way; the next login ends it.
+    mixed_geometry: bool,
     pub state: ThumbnailState,
     hidden: bool,            // Cached X11 mapping state.
     externally_hidden: bool, // Combined manual, focus, population, and active-preview block.
@@ -189,6 +194,8 @@ impl<'a> Thumbnail<'a> {
             source_kind,
             character_name,
             remembered_character_name,
+            rename_pending: false,
+            mixed_geometry: false,
             state: ThumbnailState::default(),
             hidden: true,
             externally_hidden,
@@ -224,6 +231,16 @@ impl<'a> Thumbnail<'a> {
     /// Returns the remembered session identity synchronized from the source registry.
     pub fn remembered_character_name(&self) -> Option<&str> {
         self.remembered_character_name.as_deref()
+    }
+
+    /// Whether the last [`Self::set_character_name`] failed part way and has to be repeated.
+    pub fn rename_pending(&self) -> bool {
+        self.rename_pending
+    }
+
+    /// Whether the position and size don't belong to one pilot, so neither may keep them.
+    pub fn has_mixed_geometry(&self) -> bool {
+        self.mixed_geometry
     }
 
     /// Update the cached remembered identity from the source registry.
@@ -600,12 +617,14 @@ impl<'a> Thumbnail<'a> {
         display_config: &DisplayConfig,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
+        self.rename_pending = true;
         self.character_name = new_name;
         self.sync_remembered_character_name(remembered_character_name);
 
         // Resizing regenerates the overlay pixmap, so rebuild the overlay afterwards.
 
         if let Some(settings) = new_settings {
+            self.mixed_geometry = true;
             self.reposition(settings.x, settings.y).context(format!(
                 "Failed to reposition after character change to '{}'",
                 self.character_name
@@ -616,6 +635,7 @@ impl<'a> Thumbnail<'a> {
                     "Failed to resize after character change to '{}'",
                     self.character_name
                 ))?;
+            self.mixed_geometry = false;
 
             self.preview_mode = settings.preview_mode;
         }
@@ -631,6 +651,7 @@ impl<'a> Thumbnail<'a> {
         )
         .context("Failed to repaint after character change")?;
 
+        self.rename_pending = false;
         Ok(())
     }
 

@@ -527,7 +527,8 @@ fn refresh_tracked_window(
         }
 
         let effective_character_name = thumbnail.effective_character_name().to_string();
-        if !effective_character_name.is_empty() {
+        // After a rename that failed part way, the geometry may not be this pilot's.
+        if !effective_character_name.is_empty() && !thumbnail.has_mixed_geometry() {
             let mut settings = if identity.is_eve() {
                 ctx.daemon_config
                     .character_thumbnails
@@ -790,9 +791,10 @@ fn apply_eve_rename(
         .expect("Checked contains_key");
     thumbnail.sync_remembered_character_name(remembered.clone());
     let old_name = thumbnail.character_name.clone();
+    let retrying = thumbnail.rename_pending();
 
     // Repeated property notifications must not interrupt a click or drag.
-    if old_name == new_character_name {
+    if old_name == new_character_name && !retrying {
         return Ok(());
     }
     // Restore the old identity's layout before capturing geometry or applying the
@@ -822,7 +824,11 @@ fn apply_eve_rename(
     let new_settings = ctx
         .daemon_config
         .handle_character_change(
-            &old_name,
+            if thumbnail.has_mixed_geometry() {
+                ""
+            } else {
+                &old_name
+            },
             new_character_name,
             current_pos,
             thumbnail.dimensions.width,
@@ -834,8 +840,8 @@ fn apply_eve_rename(
         ))?;
 
     if !new_character_name.is_empty() {
-        let final_settings = if let Some(settings) = new_settings {
-            Some(settings)
+        let mut settings = if let Some(settings) = new_settings {
+            settings
         } else {
             let session_position = ctx
                 .daemon_config
@@ -876,19 +882,19 @@ fn apply_eve_rename(
                 updates: vec![update],
             });
 
-            Some(settings)
+            settings
         };
-
-        if let Some(ref settings) = final_settings {
-            ctx.session_state
-                .update_window_position(window, settings.x, settings.y);
-        }
+        settings.dimensions = ctx
+            .daemon_config
+            .resolve_thumbnail_size(settings.dimensions);
+        ctx.session_state
+            .update_window_position(window, settings.x, settings.y);
 
         thumbnail
             .set_character_name(
                 new_character_name.to_string(),
                 remembered,
-                final_settings,
+                Some(settings),
                 skipped,
                 ctx.display_config,
                 ctx.font_renderer,

@@ -91,11 +91,20 @@ impl DaemonConfig {
     }
 
     /// Get default thumbnail dimensions from profile settings
-    pub fn default_thumbnail_size(&self, _screen_width: u16, _screen_height: u16) -> (u16, u16) {
-        (
+    pub fn default_thumbnail_size(&self) -> Dimensions {
+        Dimensions::new(
             self.profile.thumbnail_default_width,
             self.profile.thumbnail_default_height,
         )
+    }
+
+    /// The size to show a preview at whose settings say `saved`.
+    pub fn resolve_thumbnail_size(&self, saved: Dimensions) -> Dimensions {
+        if saved.is_automatic() {
+            self.default_thumbnail_size()
+        } else {
+            saved
+        }
     }
 
     /// Get the configured fallback position for a new preview with no saved/session position.
