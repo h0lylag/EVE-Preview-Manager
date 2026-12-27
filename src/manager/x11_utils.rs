@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, Window};
 
+use crate::x11::{CachedAtoms, get_window_class, get_window_title};
+
 #[derive(Clone, Debug)]
 pub struct WindowInfo {
     #[allow(dead_code)]
@@ -14,31 +16,14 @@ pub fn get_running_applications() -> Result<Vec<WindowInfo>> {
     let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
     let screen = &conn.setup().roots[screen_num];
 
-    // Get _NET_CLIENT_LIST atom
-    let net_client_list = conn
-        .intern_atom(false, b"_NET_CLIENT_LIST")?
-        .reply()
-        .context("Failed to intern _NET_CLIENT_LIST")?
-        .atom;
-
-    let utf8_string = conn
-        .intern_atom(false, b"UTF8_STRING")?
-        .reply()
-        .context("Failed to intern UTF8_STRING")?
-        .atom;
-
-    let wm_name = conn
-        .intern_atom(false, b"_NET_WM_NAME")?
-        .reply()
-        .context("Failed to intern _NET_WM_NAME")?
-        .atom;
+    let atoms = CachedAtoms::new(&conn).context("Failed to intern X11 atoms")?;
 
     // Get list of windows
     let reply = conn
         .get_property(
             false,
             screen.root,
-            net_client_list,
+            atoms.net_client_list,
             AtomEnum::WINDOW,
             0,
             1024, // Expect reasonable number of windows
@@ -50,47 +35,13 @@ pub fn get_running_applications() -> Result<Vec<WindowInfo>> {
 
     if let Some(values) = reply.value32() {
         for window in values {
-            // Get WM_CLASS
-            let class_reply = conn
-                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 1024)?
-                .reply();
-
-            // Get Title (_NET_WM_NAME or WM_NAME)
-            let title_reply = conn
-                .get_property(false, window, wm_name, utf8_string, 0, 1024)?
-                .reply();
-
-            let class = if let Ok(reply) = class_reply {
-                // WM_CLASS contains two null-terminated strings: instance and class. We usually want the second (class).
-                // But sometimes they are same. Let's parse.
-                // "firefox\0Firefox\0"
-                let val = reply.value;
-                let s = String::from_utf8_lossy(&val);
-                let parts: Vec<&str> = s.split('\0').collect();
-                if parts.len() >= 2 && !parts[1].is_empty() {
-                    parts[1].to_string() // Class name (capitalized usually)
-                } else if !parts.is_empty() && !parts[0].is_empty() {
-                    parts[0].to_string()
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
-
-            let title = if let Ok(reply) = title_reply {
-                String::from_utf8_lossy(&reply.value).to_string()
-            } else {
-                // Fallback to WM_NAME
-                if let Ok(reply) = conn
-                    .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)?
-                    .reply()
-                {
-                    String::from_utf8_lossy(&reply.value).to_string()
-                } else {
-                    String::new()
-                }
-            };
+            // The daemon matches rules against the same class and title. A window that closes
+            // while the list is read has neither.
+            let class = get_window_class(&conn, window, &atoms)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let title = get_window_title(&conn, window, &atoms).unwrap_or_default();
 
             // Basic filtering
             if !class.is_empty() && !title.is_empty() {

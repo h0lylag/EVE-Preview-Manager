@@ -14,7 +14,9 @@ use crate::common::types::{Dimensions, Position, SourceIdentity, SourceKind};
 use crate::config::DaemonConfig;
 use crate::config::DisplayConfig;
 use crate::config::profile::CustomWindowRule;
-use crate::x11::{AppContext, get_window_class, is_window_eve, is_window_minimized};
+use crate::x11::{
+    AppContext, get_window_class, get_window_title, is_window_eve, is_window_minimized,
+};
 use std::collections::HashMap;
 
 use super::preview_visibility::VisibilityContext;
@@ -204,75 +206,14 @@ pub(super) fn match_custom_rule(
     window: Window,
     custom_rules: &[CustomWindowRule],
 ) -> Result<Option<WindowIdentity>> {
-    // Read title and class for custom-rule matching.
-    let wm_name_cookie =
-        ctx.conn
-            .get_property(false, window, ctx.atoms.wm_name, AtomEnum::STRING, 0, 1024)?;
-
+    if custom_rules.is_empty() {
+        return Ok(None);
+    }
+    let wm_name = get_window_title(ctx.conn, window, ctx.atoms)?;
     let wm_class = get_window_class(ctx.conn, window, ctx.atoms)
         .ok()
         .flatten()
         .unwrap_or_default();
-
-    // Get WM_NAME (Legacy)
-    let wm_name_legacy = if let Ok(reply) = wm_name_cookie.reply() {
-        String::from_utf8_lossy(&reply.value).to_string()
-    } else {
-        String::new()
-    };
-
-    // NOTE: Robust Title Fetching Strategy
-    // Steam/Proton games often set title properties inconsistently or use non-UTF8 encodings.
-    // To ensure reliable detection (especially at startup), we must check the full fallback chain:
-    // 1. WM_NAME (Legacy X11)
-    // 2. _NET_WM_NAME (Modern EWMH)
-    // 3. _NET_WM_VISIBLE_NAME (Fallback for some compositors/toolkits)
-    //
-    // SAFETY: We use AtomEnum::ANY to accept any property type (UTF8_STRING, STRING, COMPOUND_TEXT).
-    // Restricting to UTF8_STRING caused false negatives for valid windows.
-    let wm_name = if !wm_name_legacy.is_empty() {
-        wm_name_legacy.clone()
-    } else {
-        // Try _NET_WM_NAME (Any Type)
-        let net_name = if let Ok(cookie) = ctx.conn.get_property(
-            false,
-            window,
-            ctx.atoms.net_wm_name,
-            AtomEnum::ANY, // Accept any type (UTF8_STRING, STRING, COMPOUND_TEXT)
-            0,
-            1024,
-        ) {
-            cookie
-                .reply()
-                .ok()
-                .map(|r| String::from_utf8_lossy(&r.value).to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        if !net_name.is_empty() {
-            net_name
-        } else {
-            // Try _NET_WM_VISIBLE_NAME (Any Type)
-            if let Ok(cookie) = ctx.conn.get_property(
-                false,
-                window,
-                ctx.atoms.net_wm_visible_name,
-                AtomEnum::ANY,
-                0,
-                1024,
-            ) {
-                cookie
-                    .reply()
-                    .ok()
-                    .map(|r| String::from_utf8_lossy(&r.value).to_string())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            }
-        }
-    };
 
     for rule in custom_rules {
         // Validation: If a pattern (title/class) is defined in the rule,
@@ -365,54 +306,7 @@ pub fn check_and_create_window<'a>(
             height = geom.height;
         }
 
-        let mut title = String::new();
-        // Try WM_NAME (Legacy) first
-        if let Ok(cookie) =
-            ctx.conn
-                .get_property(false, window, ctx.atoms.wm_name, AtomEnum::STRING, 0, 1024)
-            && let Ok(reply) = cookie.reply()
-        {
-            title = String::from_utf8_lossy(&reply.value).to_string();
-        }
-
-        // Fallback 1: _NET_WM_NAME (Any Type)
-        if title.is_empty()
-            && let Some(reply) = ctx
-                .conn
-                .get_property(
-                    false,
-                    window,
-                    ctx.atoms.net_wm_name,
-                    AtomEnum::ANY, // Accept any type
-                    0,
-                    1024,
-                )
-                .ok()
-                .and_then(|c| c.reply().ok())
-        {
-            let val = String::from_utf8_lossy(&reply.value).to_string();
-            if !val.is_empty() {
-                title = val;
-            }
-        }
-
-        // Fallback 2: _NET_WM_VISIBLE_NAME (Any Type)
-        if title.is_empty()
-            && let Some(reply) = ctx
-                .conn
-                .get_property(
-                    false,
-                    window,
-                    ctx.atoms.net_wm_visible_name,
-                    AtomEnum::ANY, // Accept any type
-                    0,
-                    1024,
-                )
-                .ok()
-                .and_then(|c| c.reply().ok())
-        {
-            title = String::from_utf8_lossy(&reply.value).to_string();
-        }
+        let title = get_window_title(ctx.conn, window, ctx.atoms).unwrap_or_default();
 
         debug!(
             window = window,
@@ -5546,6 +5440,99 @@ mod tests {
                 assert!(events.sources.is_empty());
                 assert_eq!(events.cycle_state.get_current_window(), None);
             });
+        });
+    }
+
+    fn set_modern_title(ctx: &AppContext<'_>, window: Window, atom: Atom, title: &str) {
+        let utf8 = ctx.conn.intern_atom(false, b"UTF8_STRING").unwrap();
+        let utf8 = utf8.reply().unwrap().atom;
+        ctx.conn
+            .change_property8(PropMode::REPLACE, window, atom, utf8, title.as_bytes())
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn a_late_modern_title_admits_a_custom_source() {
+        with_x11(|ctx| {
+            for atom in [ctx.atoms.net_wm_name, ctx.atoms.net_wm_visible_name] {
+                with_sources(ctx, |events, _| {
+                    let source = window(ctx, "", "browser");
+                    let named = window(ctx, "Named", "browser");
+                    let eve = window(ctx, "EVE - Pilot", "eve");
+                    for window in [source, named, eve] {
+                        handle_event(events, create_event(ctx, window)).unwrap();
+                        assert_eq!(events.sources.contains(window), window == eve);
+                    }
+                    pump(events);
+                    for window in [source, named, eve] {
+                        set_modern_title(ctx, window, atom, "YouTube");
+                    }
+                    pump(events);
+                    let youtube = TrackedSource::custom("YouTube");
+                    assert_eq!(events.sources.get(source), Some(&youtube));
+                    assert!(events.eve_clients.contains_key(&source));
+                    // WM_NAME goes first where a window has both, and alone decides about EVE.
+                    assert!(!events.sources.contains(named));
+                    let pilot = TrackedSource::eve("Pilot");
+                    assert_eq!(events.sources.get(eve), Some(&pilot));
+
+                    set_modern_title(ctx, source, atom, "EVE - Impostor");
+                    pump(events);
+                    assert_eq!(events.sources.get(source), Some(&youtube));
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn the_window_picker_lists_the_titles_rules_are_matched_against() {
+        with_x11(|ctx| {
+            let legacy = window(ctx, "Legacy only", "legacy");
+            let modern = window(ctx, "", "modern");
+            set_modern_title(ctx, modern, ctx.atoms.net_wm_name, "Modern only");
+            let both = window(ctx, "Caf\u{e9}", "both");
+            set_modern_title(ctx, both, ctx.atoms.net_wm_name, "Something else");
+            // STRING is Latin-1, though many programs put UTF-8 in it.
+            let latin = window(ctx, "", "latin");
+            ctx.conn
+                .change_property8(
+                    PropMode::REPLACE,
+                    latin,
+                    ctx.atoms.wm_name,
+                    AtomEnum::STRING,
+                    b"Caf\xe9",
+                )
+                .unwrap();
+            let untitled = window(ctx, "", "untitled");
+            ctx.conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    ctx.screen.root,
+                    ctx.atoms.net_client_list,
+                    AtomEnum::WINDOW,
+                    &[legacy, modern, both, latin, untitled],
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            let listed = crate::manager::x11_utils::get_running_applications().unwrap();
+            let listed: Vec<_> = listed
+                .iter()
+                .map(|app| (app.class.as_str(), app.title.as_str()))
+                .collect();
+            assert_eq!(
+                listed,
+                [
+                    ("both", "Caf\u{e9}"),
+                    ("latin", "Caf\u{e9}"),
+                    ("legacy", "Legacy only"),
+                    ("modern", "Modern only"),
+                ]
+            );
         });
     }
 

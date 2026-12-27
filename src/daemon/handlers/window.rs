@@ -676,7 +676,18 @@ pub fn handle_identity_update(ctx: &mut EventContext, window: Window) -> Result<
     observe_source(ctx, window, false)
 }
 
-/// Apply an identity observation from CreateNotify, MapNotify, or a WM_NAME/WM_CLASS change.
+/// Handle PropertyNotify for `_NET_WM_NAME` and `_NET_WM_VISIBLE_NAME`. Only custom rules read
+/// these: `WM_NAME` alone tells what an EVE client is and who is logged in.
+pub fn handle_modern_title_update(ctx: &mut EventContext, window: Window) -> Result<()> {
+    if ctx.daemon_config.profile.custom_windows.is_empty()
+        || matches!(ctx.sources.get(window), Some(TrackedSource::Eve(_)))
+    {
+        return Ok(());
+    }
+    observe_source(ctx, window, false)
+}
+
+/// Apply an identity observation from CreateNotify, MapNotify, or a title or WM_CLASS change.
 ///
 /// Unregistered windows go through full detection. A registered window keeps the kind, and a
 /// custom source its alias, from admission until removal; only an EVE client's character name

@@ -63,6 +63,10 @@ pub(super) fn handle_event(ctx: &mut EventContext, event: Event) -> Result<()> {
         PropertyNotify(event) => {
             if event.atom == ctx.app_ctx.atoms.wm_name || event.atom == ctx.app_ctx.atoms.wm_class {
                 handlers::window::handle_identity_update(ctx, event.window)
+            } else if event.atom == ctx.app_ctx.atoms.net_wm_name
+                || event.atom == ctx.app_ctx.atoms.net_wm_visible_name
+            {
+                handlers::window::handle_modern_title_update(ctx, event.window)
             } else if event.atom == ctx.app_ctx.atoms.net_wm_state
                 || event.atom == ctx.app_ctx.atoms.wm_state
             {
