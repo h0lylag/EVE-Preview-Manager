@@ -47,6 +47,9 @@ rustPlatform.buildRustPackage rec {
     install -Dm644 assets/com.evepreview.manager.desktop $out/share/applications/eve-preview-manager.desktop
     install -Dm644 assets/com.evepreview.manager.svg $out/share/icons/hicolor/scalable/apps/com.evepreview.manager.svg
     install -Dm644 assets/com.evepreview.manager.metainfo.xml $out/share/metainfo/com.evepreview.manager.metainfo.xml
+    # The launcher keeps its name here so that existing favorites still work.
+    substituteInPlace $out/share/metainfo/com.evepreview.manager.metainfo.xml \
+      --replace-fail com.evepreview.manager.desktop eve-preview-manager.desktop
   '';
 
   # Expose runtimeLibs for shell.nix to reuse
