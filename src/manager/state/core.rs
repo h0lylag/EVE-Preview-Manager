@@ -10,7 +10,7 @@ use crate::common::constants::manager_ui::*;
 use crate::common::ipc::{ConfigMessage, DaemonMessage};
 use crate::common::types::{Position, SourceIdentity};
 use crate::config::DaemonConfig;
-use crate::config::profile::Config;
+use crate::config::profile::{Config, Profile};
 use ipc_channel::ipc::{IpcReceiver, IpcSender};
 
 use super::daemon::PendingLaunch;
@@ -24,7 +24,8 @@ pub enum SaveMode {
     Explicit,
     /// Implicit save (e.g. Exit, Settings Change).
     /// Saves settings but REVERTS window positions to their last saved state
-    /// if "Auto-Save" is disabled for the profile.
+    /// if "Auto-Save" is disabled for the profile. Positions and sizes set in the editor are
+    /// settings, and are saved.
     /// New or renamed identities without a saved match retain their current geometry.
     Implicit,
     /// Save only spatial fields for profiles with pending automatic position saves.
@@ -59,6 +60,12 @@ pub struct SharedState {
     /// What the running daemon was started with, plus the moves it has reported since.
     /// `None` until a child has received its configuration, and again once it is gone.
     pub(super) applied_config: Option<DaemonConfig>,
+    /// The profiles as last loaded, saved or reported by a daemon. Only their positions and
+    /// sizes are used: where `config` has another one, it was set in the editor since.
+    pub(super) synced_profiles: Vec<Profile>,
+    /// What to forget once the daemon that is starting is up. Decided when it gets its settings,
+    /// because the profiles and the file can change before that.
+    pub(super) dropped_moves: Vec<DroppedMoves>,
 
     // IPC
     pub ipc_config_tx: Option<IpcSender<ConfigMessage>>,
@@ -70,6 +77,15 @@ pub struct SharedState {
     pub ipc_healthy: bool,
     pub last_heartbeat: Instant,
     pub missed_heartbeats: u32,
+}
+
+/// A profile whose unsaved moves the daemon that is starting doesn't show.
+pub(super) struct DroppedMoves {
+    /// Its geometry when the daemon got its settings. What still has it was not edited, saved or
+    /// reported since.
+    before: Profile,
+    /// The same profile in the file at that time.
+    saved: Profile,
 }
 
 /// Build what a daemon started now would receive. With automatic position saving off, geometry
@@ -152,6 +168,8 @@ impl SharedState {
             .unwrap_or(0);
 
         Self {
+            synced_profiles: config.profiles.clone(),
+            dropped_moves: Vec::new(),
             config,
             config_load_error: None,
             config_path: Config::path(),
@@ -194,11 +212,12 @@ impl SharedState {
             .context("Daemon IPC command channel is unavailable")?;
         // Refresh and profile switching must not revive stale settings, so only geometry
         // comes from disk. An unreadable file leaves the geometry in memory.
-        let disk = self
-            .config
-            .get_active_profile()
-            .filter(|profile| !profile.thumbnail_auto_save_position)
-            .and_then(|_| Config::read_from(&self.config_path).ok());
+        let manual_positions = |profile: &&Profile| !profile.thumbnail_auto_save_position;
+        let disk = if self.config.profiles.iter().any(|p| manual_positions(&p)) {
+            Config::read_from(&self.config_path).ok()
+        } else {
+            None
+        };
         let daemon_config = startup_config(&self.config, disk.as_ref())?;
 
         if let Err(e) = tx.send(ConfigMessage::InitialConfig(Box::new(
@@ -211,9 +230,47 @@ impl SharedState {
             ));
         }
         self.applied_config = Some(daemon_config);
+        let saved_profiles = disk.map(|disk| disk.profiles).unwrap_or_default();
+        self.dropped_moves = self
+            .config
+            .profiles
+            .iter()
+            .filter(manual_positions)
+            .filter_map(|profile| {
+                let named = |other: &&Profile| other.profile_name == profile.profile_name;
+                Some(DroppedMoves {
+                    before: self.synced_profiles.iter().find(named)?.clone(),
+                    saved: saved_profiles.iter().find(named)?.clone(),
+                })
+            })
+            .collect();
 
         debug!("Sent initial config to daemon");
         Ok(())
+    }
+
+    /// A new daemon is up, so moves made under earlier ones and never saved are off the screen.
+    /// Forget them here too, or a later save would bring them back.
+    pub(super) fn forget_dropped_moves(&mut self) {
+        let applied = self.applied_config.as_ref().map(|config| &config.profile);
+        for DroppedMoves { before, saved } in std::mem::take(&mut self.dropped_moves) {
+            let named = |other: &&mut Profile| other.profile_name == before.profile_name;
+            let (Some(profile), Some(synced)) = (
+                self.config.profiles.iter_mut().find(named),
+                self.synced_profiles.iter_mut().find(named),
+            ) else {
+                continue;
+            };
+            // On screen is what the daemon was given and has reported since.
+            let shown = applied
+                .filter(|applied| applied.profile_name == before.profile_name)
+                .unwrap_or(&saved);
+            profile.restore_unedited_thumbnail_spatial(shown, &before);
+            synced.restore_unedited_thumbnail_spatial(shown, &before);
+            if profile.thumbnail_spatial_matches(&saved) {
+                self.spatial_dirty_profiles.remove(&profile.profile_name);
+            }
+        }
     }
 
     pub fn save_config(&mut self, mode: SaveMode) -> Result<()> {
@@ -386,6 +443,14 @@ impl SharedState {
                 .retain(|(profile, _)| !saved_profiles.contains(profile));
             for name in saved_profiles {
                 self.spatial_dirty_profiles.remove(&name);
+                // These moves are saved now, so there is nothing left to forget.
+                self.dropped_moves
+                    .retain(|dropped| dropped.before.profile_name != name);
+                let named = |profile: &&Profile| profile.profile_name == name;
+                if let Some(saved) = self.config.profiles.iter().find(named) {
+                    self.synced_profiles.retain(|synced| !named(&synced));
+                    self.synced_profiles.push(saved.clone());
+                }
             }
             self.pending_position_save = self.has_automatic_position_changes();
             return Ok(());
@@ -400,19 +465,22 @@ impl SharedState {
         if mode == SaveMode::Implicit {
             // Restore last explicitly saved positions from disk to prevent persistence of transient moves.
             for profile in config_to_save.profiles.iter_mut() {
+                let named = |other: &&Profile| other.profile_name == profile.profile_name;
                 if !profile.thumbnail_auto_save_position
-                    && let Some(disk_profile) = disk_config
-                        .profiles
-                        .iter()
-                        .find(|p| p.profile_name == profile.profile_name)
+                    && let Some(disk_profile) = disk_config.profiles.iter().find(named)
+                    && let Some(synced) = self.synced_profiles.iter().find(named)
                 {
-                    profile.restore_saved_thumbnail_spatial(disk_profile);
+                    profile.restore_unedited_thumbnail_spatial(disk_profile, synced);
                 }
             }
         }
 
         // Write current state to disk. The Manager applies settings by restarting the daemon.
         config_to_save.save_to(&self.config_path)?;
+        self.synced_profiles.clone_from(&self.config.profiles);
+        if mode == SaveMode::Explicit {
+            self.dropped_moves.clear();
+        }
 
         // Keep the selected index aligned with the in-memory selected profile name.
         self.selected_profile_idx = self
@@ -543,6 +611,8 @@ impl SharedState {
     /// picks up the reloaded configuration when it connects.
     pub fn discard_changes(&mut self) -> Result<()> {
         let config = self.read_config_for_reload()?;
+        self.synced_profiles.clone_from(&config.profiles);
+        self.dropped_moves.clear();
         self.config = config;
         self.profile_editors_reload_pending = true;
         self.config_load_error = None;

@@ -514,6 +514,53 @@ impl Profile {
         }
     }
 
+    /// Go back to the geometry in `saved`, except for positions and sizes that differ from
+    /// `synced`: those were set in the editor. The two are judged separately, because one
+    /// preview can be moved on screen and resized in the editor.
+    pub(crate) fn restore_unedited_thumbnail_spatial(&mut self, saved: &Self, synced: &Self) {
+        for (current, saved, synced) in [
+            (
+                &mut self.character_thumbnails,
+                &saved.character_thumbnails,
+                &synced.character_thumbnails,
+            ),
+            (
+                &mut self.custom_source_thumbnails,
+                &saved.custom_source_thumbnails,
+                &synced.custom_source_thumbnails,
+            ),
+        ] {
+            for (name, settings) in current {
+                let (Some(saved), Some(synced)) = (saved.get(name), synced.get(name)) else {
+                    continue;
+                };
+                if settings.position() == synced.position() {
+                    (settings.x, settings.y) = (saved.x, saved.y);
+                }
+                if settings.dimensions == synced.dimensions {
+                    settings.dimensions = saved.dimensions;
+                }
+            }
+        }
+    }
+
+    /// Whether every preview has the position and size it has in `saved`.
+    pub(crate) fn thumbnail_spatial_matches(&self, saved: &Self) -> bool {
+        let matches = |ours: &HashMap<String, CharacterSettings>,
+                       saved: &HashMap<String, CharacterSettings>| {
+            ours.iter().all(|(name, ours)| {
+                saved.get(name).is_some_and(|saved| {
+                    ours.position() == saved.position() && ours.dimensions == saved.dimensions
+                })
+            })
+        };
+        matches(&self.character_thumbnails, &saved.character_thumbnails)
+            && matches(
+                &self.custom_source_thumbnails,
+                &saved.custom_source_thumbnails,
+            )
+    }
+
     /// Update thumbnail position/dimensions if changed.
     /// Returns true if the configuration was modified, false otherwise.
     pub fn update_thumbnail_spatial(

@@ -186,7 +186,7 @@ fn behavior_settings(
         ui,
         &mut profile.thumbnail_auto_save_position,
         "Automatically save thumbnail positions",
-        "When disabled, positions are only saved when you use 'Save Thumbnail Positions' from the system tray menu",
+        "When disabled, moved previews are saved only by Save & Apply or by 'Save Thumbnail Positions' in the system tray menu. Unsaved moves are lost when the daemon restarts or you switch profiles.",
         action,
     );
 

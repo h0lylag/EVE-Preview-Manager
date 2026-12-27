@@ -89,6 +89,7 @@ impl SharedState {
         self.pending_launch = None;
         self.daemon_status_rx = None;
         self.applied_config = None;
+        self.dropped_moves.clear();
         self.ipc_healthy = false;
         self.missed_heartbeats = 0;
     }
@@ -249,6 +250,13 @@ impl SharedState {
                 update.position,
                 update.dimensions,
             );
+            let synced = self
+                .synced_profiles
+                .iter_mut()
+                .find(|synced| synced.profile_name == profile.profile_name);
+            if let Some(synced) = synced {
+                synced.update_thumbnail_spatial(&update.source, update.position, update.dimensions);
+            }
             // Recorded even when the editor already has these coordinates.
             if let Some(applied) = &mut self.applied_config {
                 applied.record_spatial(&update.source, update.position, update.dimensions);
@@ -264,7 +272,8 @@ impl SharedState {
 
     fn flush_pending_position_save(&mut self) {
         self.pending_position_save = self.has_automatic_position_changes();
-        if !self.position_save_due() {
+        // Automatic saving can be turned on while a daemon starts. Moves it doesn't show go first.
+        if !self.position_save_due() || !self.dropped_moves.is_empty() {
             return;
         }
 
@@ -310,6 +319,7 @@ impl SharedState {
             match self.send_initial_config_to_daemon() {
                 Ok(()) => {
                     self.daemon_status = DaemonStatus::Running;
+                    self.forget_dropped_moves();
                     self.ipc_healthy = true;
                     self.last_heartbeat = Instant::now();
                     self.missed_heartbeats = 0;
@@ -1109,6 +1119,7 @@ mod tests {
         // Stopping a child without a command channel kills it at once.
         state.ipc_config_tx = None;
         state.daemon_status = DaemonStatus::Running;
+        state.forget_dropped_moves();
     }
 
     fn pid(state: &SharedState) -> Option<u32> {
@@ -1335,6 +1346,180 @@ mod tests {
         delete_active(&mut state);
         state.commit_profile_change(config, 0).unwrap();
         assert_eq!(Config::read_from(&path).unwrap().profiles.len(), 1);
+        state.stop_daemon().unwrap();
+    }
+
+    /// The pilot's and the custom source's horizontal position in profile A.
+    fn layout_x(config: &Config) -> [i16; 2] {
+        let profile = &config.profiles[0];
+        [
+            profile.character_thumbnails["Alice"].x,
+            profile.custom_source_thumbnails["Browser"].x,
+        ]
+    }
+
+    fn move_both(state: &mut SharedState, x: i16) {
+        let sources = [
+            SourceIdentity::eve("Alice"),
+            SourceIdentity::custom("Browser"),
+        ];
+        deliver_positions(state, sources.map(|source| spatial(source, x)).to_vec());
+    }
+
+    #[test]
+    fn unsaved_moves_the_daemon_dropped_are_not_saved_later() {
+        type Route = fn(&mut SharedState);
+        let refresh: Route = SharedState::reload_daemon_config;
+        let leave: Route = |state| assert!(state.switch_profile(1));
+        let leave_and_return: Route = |state| {
+            assert!(state.switch_profile(1));
+            apply_config(state);
+            assert!(state.switch_profile(0));
+        };
+        for auto_save in [false, true] {
+            for route in [refresh, leave, leave_and_return] {
+                for save in [SaveMode::Positions, SaveMode::Explicit] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("config.json");
+                    let config = two_profiles(auto_save);
+                    let mut state = running_state(&config, &path);
+                    move_both(&mut state, 777);
+                    assert_eq!(layout_x(&state.config), [777; 2]);
+
+                    route(&mut state);
+                    apply_config(&mut state);
+
+                    let expected = if auto_save { [777; 2] } else { [10; 2] };
+                    assert_eq!(layout_x(&state.config), expected);
+                    if !auto_save {
+                        assert!(!state.has_unsaved_changes());
+                    }
+                    state.persist_config(save).unwrap();
+                    let disk = Config::read_from(&path).unwrap();
+                    assert_eq!(layout_x(&disk), expected);
+
+                    // The new layout can still be moved and saved.
+                    if state.selected_profile_idx == 0 {
+                        move_both(&mut state, 555);
+                        state.persist_config(save).unwrap();
+                        let disk = Config::read_from(&path).unwrap();
+                        assert_eq!(layout_x(&disk), [555; 2]);
+                    }
+                    state.stop_daemon().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_drops_only_moves_and_keeps_unsaved_edits_and_new_pilots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = two_profiles(false);
+        config.profiles[0].character_thumbnails.insert(
+            "Resized".into(),
+            crate::common::types::CharacterSettings::new(1, 2, 300, 200),
+        );
+        let mut state = running_state(&config, &path);
+        move_both(&mut state, 777);
+        deliver_positions(&mut state, vec![spatial(SourceIdentity::eve("New"), 888)]);
+        let profile = &mut state.config.profiles[0];
+        profile.thumbnail_opacity = 42;
+        let resized = profile.character_thumbnails.get_mut("Resized").unwrap();
+        resized.dimensions = Dimensions::new(640, 360);
+        state.settings_changed = true;
+
+        // A start that fails keeps everything as it was.
+        let before = state.config.clone();
+        state.stop_daemon().unwrap();
+        state.start_daemon().unwrap();
+        let (tx, rx) = ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
+        drop(rx);
+        state.ipc_config_tx = Some(tx);
+        assert!(state.send_initial_config_to_daemon().is_err());
+        assert_eq!(state.config.profiles, before.profiles);
+        state.ipc_config_tx = None;
+        state.stop_daemon().unwrap();
+
+        state.start_daemon().unwrap();
+        apply_config(&mut state);
+
+        let mut expected = before.profiles.clone();
+        expected[0].restore_saved_thumbnail_spatial(&{
+            let mut saved = config.profiles[0].clone();
+            saved.character_thumbnails.remove("Resized");
+            saved
+        });
+        assert_eq!(state.config.profiles, expected);
+        assert!(state.settings_changed && !state.spatial_dirty_profiles.is_empty());
+
+        // Without a readable file the daemon keeps the layout in memory, and so do we.
+        move_both(&mut state, 999);
+        std::fs::write(&path, b"{broken").unwrap();
+        state.replace_daemon();
+        apply_config(&mut state);
+        assert_eq!(layout_x(&state.config), [999; 2]);
+        state.stop_daemon().unwrap();
+    }
+
+    fn alice(config: &Config) -> (i16, u16) {
+        let settings = &config.profiles[0].character_thumbnails["Alice"];
+        (settings.x, settings.dimensions.width)
+    }
+
+    fn resize_alice(state: &mut SharedState, width: u16) {
+        let profile = &mut state.config.profiles[0];
+        let settings = profile.character_thumbnails.get_mut("Alice").unwrap();
+        settings.dimensions = Dimensions::new(width, 360);
+        state.settings_changed = true;
+    }
+
+    #[test]
+    fn a_preview_moved_on_screen_and_resized_in_the_editor_keeps_only_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut state = running_state(&two_profiles(false), &path);
+        move_both(&mut state, 777);
+        resize_alice(&mut state, 640);
+        state.reload_daemon_config();
+        apply_config(&mut state);
+        assert_eq!(alice(&state.config), (10, 640));
+        state.save_thumbnail_positions().unwrap();
+        assert_eq!(alice(&Config::read_from(&path).unwrap()), (10, 640));
+
+        // The reverse: resized on screen, and its position reset in the editor.
+        let mut update = spatial(SourceIdentity::eve("Alice"), 10);
+        update.dimensions = Dimensions::new(500, 300);
+        deliver_positions(&mut state, vec![update]);
+        let profile = &mut state.config.profiles[0];
+        profile.character_thumbnails.get_mut("Alice").unwrap().x = 5;
+        state.settings_changed = true;
+        state.reload_daemon_config();
+        apply_config(&mut state);
+        assert_eq!(alice(&state.config), (5, 640));
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn sizes_set_in_the_editor_are_saved_when_the_profile_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut state = running_state(&two_profiles(false), &path);
+        move_both(&mut state, 777);
+        resize_alice(&mut state, 640);
+        for profile in [1, 0] {
+            assert!(state.switch_profile(profile));
+            apply_config(&mut state);
+            assert_eq!(alice(&Config::read_from(&path).unwrap()), (10, 640));
+            assert_eq!(alice(&state.config), (10, 640));
+        }
+
+        // Going back to the size the running daemon shows is an edit too.
+        resize_alice(&mut state, 480);
+        state.save_config(SaveMode::Implicit).unwrap();
+        resize_alice(&mut state, 640);
+        state.save_config(SaveMode::Implicit).unwrap();
+        assert_eq!(alice(&Config::read_from(&path).unwrap()), (10, 640));
         state.stop_daemon().unwrap();
     }
 }
