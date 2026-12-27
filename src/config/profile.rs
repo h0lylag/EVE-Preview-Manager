@@ -733,6 +733,18 @@ impl Profile {
         Ok(true)
     }
 
+    /// Forget a pilot's settings, hotkey and cycle slots. A custom source with the same name
+    /// is a different source and keeps its slots.
+    pub fn remove_character(&mut self, name: &str) {
+        self.character_thumbnails.remove(name);
+        self.character_hotkeys.remove(name);
+        for group in &mut self.cycle_groups {
+            group
+                .cycle_list
+                .retain(|slot| !matches!(slot, CycleSlot::Eve(pilot) if pilot == name));
+        }
+    }
+
     pub fn remove_custom_source_rule(&mut self, rule_idx: usize) -> bool {
         if rule_idx >= self.custom_windows.len() {
             return false;
@@ -1364,6 +1376,86 @@ mod tests {
             profile.custom_source_thumbnails.get("New"),
             profile.custom_source_thumbnails.get("Old")
         );
+    }
+
+    #[test]
+    fn a_pilot_and_a_custom_source_with_one_name_are_deleted_independently() {
+        let pilot = || CycleSlot::Eve("Shared".into());
+        let source = || CycleSlot::Source("Shared".into());
+        let other = || CycleSlot::Eve("Other".into());
+        let mut profile = Profile::default_with_name("Test".into(), String::new());
+        profile.custom_windows.push(test_custom_rule("Shared"));
+        let settings = CharacterSettings::new(10, 20, 300, 200);
+        profile
+            .custom_source_thumbnails
+            .insert("Shared".into(), settings.clone());
+        profile
+            .character_thumbnails
+            .insert("Shared".into(), settings);
+        profile.character_hotkeys.insert(
+            "Shared".into(),
+            crate::config::HotkeyBinding::new(59, true, false, false, false),
+        );
+        profile.cycle_groups = [
+            vec![pilot(), other(), source()],
+            vec![source(), pilot()],
+            vec![other()],
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, cycle_list)| CycleGroup {
+            name: format!("Group {index}"),
+            cycle_list,
+            ..CycleGroup::default_group()
+        })
+        .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let reloaded = |profile: Profile| {
+            let mut config = Config {
+                profiles: vec![profile],
+                ..Config::default()
+            };
+            config.global.selected_profile = "Test".into();
+            config.save_to(&path).unwrap();
+            Config::read_from(&path).unwrap().profiles.remove(0)
+        };
+        let slots = |profile: &Profile| -> Vec<Vec<CycleSlot>> {
+            profile
+                .cycle_groups
+                .iter()
+                .map(|group| group.cycle_list.clone())
+                .collect()
+        };
+
+        let mut without_pilot = profile.clone();
+        without_pilot.remove_character("Shared");
+        let without_pilot = reloaded(without_pilot);
+        assert_eq!(
+            slots(&without_pilot),
+            [vec![other(), source()], vec![source()], vec![other()]]
+        );
+        assert!(!without_pilot.character_thumbnails.contains_key("Shared"));
+        assert!(!without_pilot.character_hotkeys.contains_key("Shared"));
+        assert_eq!(without_pilot.custom_windows, profile.custom_windows);
+        assert_eq!(
+            without_pilot.custom_source_thumbnails,
+            profile.custom_source_thumbnails
+        );
+
+        let mut without_source = profile.clone();
+        assert!(without_source.remove_custom_source_rule(0));
+        let without_source = reloaded(without_source);
+        assert_eq!(
+            slots(&without_source),
+            [vec![pilot(), other()], vec![pilot()], vec![other()]]
+        );
+        assert!(without_source.custom_source_thumbnails.is_empty());
+        assert_eq!(
+            without_source.character_thumbnails,
+            profile.character_thumbnails
+        );
+        assert_eq!(without_source.character_hotkeys, profile.character_hotkeys);
     }
 
     #[test]
