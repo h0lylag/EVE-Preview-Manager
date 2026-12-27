@@ -7,12 +7,13 @@ use anyhow::{Context, Result};
 use tracing::{debug, error, info, warn};
 
 use crate::common::constants::manager_ui::*;
-use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage};
+use crate::common::ipc::{ConfigMessage, DaemonMessage};
 use crate::common::types::{Position, SourceIdentity};
 use crate::config::DaemonConfig;
 use crate::config::profile::Config;
 use ipc_channel::ipc::{IpcReceiver, IpcSender};
 
+use super::daemon::PendingLaunch;
 use super::{DaemonStatus, StatusMessage};
 
 /// Determines the behavior of `save_config`.
@@ -62,7 +63,7 @@ pub struct SharedState {
     // IPC
     pub ipc_config_tx: Option<IpcSender<ConfigMessage>>,
     pub ipc_status_rx: Option<IpcReceiver<DaemonMessage>>,
-    pub bootstrap_rx: Option<Receiver<BootstrapMessage>>,
+    pub(super) pending_launch: Option<PendingLaunch>,
     pub daemon_status_rx: Option<Receiver<DaemonMessage>>,
 
     // IPC health monitoring
@@ -172,7 +173,7 @@ impl SharedState {
 
             ipc_config_tx: None,
             ipc_status_rx: None,
-            bootstrap_rx: None,
+            pending_launch: None,
             daemon_status_rx: None,
 
             ipc_healthy: false,

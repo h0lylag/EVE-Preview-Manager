@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use ipc_channel::ipc::IpcOneShotServer;
+use ipc_channel::IpcError;
+use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -16,6 +17,50 @@ use super::SharedState;
 
 const GRACEFUL_DAEMON_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// The daemon connects once it has set up X11, which normally takes milliseconds.
+const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A launched child that has not connected yet, and the thread waiting for it to.
+///
+/// Dropping this ends the wait. The thread blocks until something connects, so without that a
+/// child that never does would leave behind the thread, its socket and its temporary directory.
+pub(super) struct PendingLaunch {
+    connected: mpsc::Receiver<BootstrapMessage>,
+    endpoint: String,
+    started: Instant,
+}
+
+impl PendingLaunch {
+    fn listen() -> Result<Self> {
+        let (server, endpoint) =
+            IpcOneShotServer::<BootstrapMessage>::new().context("Failed to create IPC server")?;
+        let (tx, connected) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("daemon-connect".into())
+            .spawn(move || match server.accept() {
+                Ok((_, channels)) => {
+                    info!("Daemon connected via IPC");
+                    let _ = tx.send(channels);
+                }
+                Err(IpcError::Disconnected) => debug!("Launch ended before the daemon connected"),
+                Err(error) => error!(%error, "Failed to accept IPC connection"),
+            })
+            .context("Failed to start the thread that waits for the daemon")?;
+        Ok(Self {
+            connected,
+            endpoint,
+            started: Instant::now(),
+        })
+    }
+}
+
+impl Drop for PendingLaunch {
+    fn drop(&mut self) {
+        // The thread takes one connection and sees this one close without a message. Once a
+        // daemon has connected, the endpoint is gone and this fails without effect.
+        let _ = IpcSender::<BootstrapMessage>::connect(std::mem::take(&mut self.endpoint));
+    }
+}
 
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
     let deadline = Instant::now() + timeout;
@@ -41,7 +86,7 @@ impl SharedState {
     fn clear_daemon_ipc_state(&mut self) {
         self.ipc_config_tx = None;
         self.ipc_status_rx = None;
-        self.bootstrap_rx = None;
+        self.pending_launch = None;
         self.daemon_status_rx = None;
         self.applied_config = None;
         self.ipc_healthy = false;
@@ -68,32 +113,12 @@ impl SharedState {
             return Ok(());
         }
 
-        // 1. Create IPC OneShot Server
-        let (server, server_name) =
-            IpcOneShotServer::<BootstrapMessage>::new().context("Failed to create IPC server")?;
+        // Listen first, so the child has something to connect to. A failed spawn drops this.
+        let launch = PendingLaunch::listen()?;
+        let child = spawn_daemon(&launch.endpoint, self.debug_mode)?;
+        debug!(pid = child.id(), server_name = %launch.endpoint, "Started daemon process");
 
-        // 2. Spawn Daemon with server name
-        let child = spawn_daemon(&server_name, self.debug_mode)?;
-        let pid = child.id();
-        debug!(pid, server_name = %server_name, "Started daemon process");
-
-        // 3. Spawn thread to wait for connection (avoid blocking Manager)
-        let (tx, rx) = mpsc::channel();
-        self.bootstrap_rx = Some(rx);
-
-        std::thread::spawn(move || {
-            debug!("Waiting for daemon IPC connection...");
-            match server.accept() {
-                Ok((_, bootstrap_msg)) => {
-                    info!("Daemon connected via IPC");
-                    let _ = tx.send(bootstrap_msg);
-                }
-                Err(e) => {
-                    error!(error = %e, "Failed to accept IPC connection");
-                }
-            }
-        });
-
+        self.pending_launch = Some(launch);
         self.daemon = Some(child);
         self.daemon_status = DaemonStatus::Starting;
         Ok(())
@@ -259,8 +284,8 @@ impl SharedState {
 
     pub fn poll_daemon(&mut self) {
         // 1. Check for Bootstrap handshake
-        if let Some(ref rx) = self.bootstrap_rx
-            && let Ok(msg) = rx.try_recv()
+        if let Some(launch) = &self.pending_launch
+            && let Ok(msg) = launch.connected.try_recv()
         {
             debug!("Received IPC channels from daemon");
             let (config_tx, status_rx) = msg;
@@ -278,7 +303,7 @@ impl SharedState {
                 }
             });
 
-            self.bootstrap_rx = None; // Done
+            self.pending_launch = None;
 
             // InitialConfig transmission completes the bootstrap contract. Do not report the
             // daemon as running until the required startup snapshot has been sent.
@@ -312,6 +337,23 @@ impl SharedState {
                     return;
                 }
             }
+        }
+
+        if self
+            .pending_launch
+            .as_ref()
+            .is_some_and(|launch| launch.started.elapsed() > DAEMON_CONNECT_TIMEOUT)
+        {
+            let seconds = DAEMON_CONNECT_TIMEOUT.as_secs();
+            warn!(seconds, "Daemon did not connect in time; stopping it");
+            if let Err(err) = self.stop_daemon() {
+                error!(error = ?err, "Failed to stop a daemon that never connected");
+            }
+            self.status_message = Some(super::types::StatusMessage {
+                text: format!("The daemon did not respond within {seconds} seconds of starting"),
+                color: STATUS_STOPPED,
+            });
+            return;
         }
 
         // 2. Poll Status Messages
@@ -538,11 +580,102 @@ mod tests {
     }
 
     fn queue_bootstrap(state: &mut SharedState, bootstrap: BootstrapMessage) {
-        let (sender, receiver) = mpsc::channel();
-        state.bootstrap_rx = Some(receiver);
+        let (sender, connected) = mpsc::channel();
+        state.pending_launch = Some(PendingLaunch {
+            connected,
+            endpoint: String::new(),
+            started: Instant::now(),
+        });
         sender
             .send(bootstrap)
             .expect("bootstrap message should enter the Manager queue");
+    }
+
+    /// The endpoint's directory exists exactly as long as the waiting thread holds the socket.
+    fn assert_wait_ends(endpoint: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::path::Path::new(endpoint).exists() {
+            assert!(Instant::now() < deadline, "still waiting on {endpoint}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The stand-in child never connects.
+    fn unconnected_launch(state: &mut SharedState) -> String {
+        state.start_daemon().unwrap();
+        let endpoint = state.pending_launch.as_ref().unwrap().endpoint.clone();
+        assert!(std::path::Path::new(&endpoint).exists());
+        endpoint
+    }
+
+    #[test]
+    fn launches_that_never_connect_leave_nothing_behind() {
+        let mut state = SharedState::new(Config::default(), false);
+        for cancelled in [true, false] {
+            for _ in 0..50 {
+                let endpoint = unconnected_launch(&mut state);
+                if cancelled {
+                    state.stop_daemon().unwrap();
+                } else {
+                    // The child fails by itself, and the health check finds out.
+                    state.daemon.as_mut().unwrap().kill().unwrap();
+                    state.daemon.as_mut().unwrap().wait().unwrap();
+                    state.last_health_check -= Duration::from_secs(1);
+                    state.poll_daemon();
+                }
+                assert!(state.daemon.is_none() && state.pending_launch.is_none());
+                assert_eq!(state.daemon_status, DaemonStatus::Crashed(None));
+                assert_wait_ends(&endpoint);
+            }
+        }
+    }
+
+    #[test]
+    fn a_child_that_connects_too_late_cannot_reach_the_next_launch() {
+        let mut state = SharedState::new(Config::default(), false);
+        let old = unconnected_launch(&mut state);
+        state.restart_daemon();
+        assert_wait_ends(&old);
+        assert!(IpcSender::<BootstrapMessage>::connect(old).is_err());
+        state.poll_daemon();
+        assert_eq!(state.daemon_status, DaemonStatus::Starting);
+
+        // The new launch still accepts its own child.
+        let endpoint = state.pending_launch.as_ref().unwrap().endpoint.clone();
+        let (config_tx, config_rx) = ipc_channel::ipc::channel().unwrap();
+        let (_status_tx, status_rx) = ipc_channel::ipc::channel().unwrap();
+        let bootstrap = IpcSender::<BootstrapMessage>::connect(endpoint.clone()).unwrap();
+        bootstrap.send((config_tx, status_rx)).unwrap();
+        assert_wait_ends(&endpoint);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.daemon_status == DaemonStatus::Starting && Instant::now() < deadline {
+            state.poll_daemon();
+        }
+        assert_eq!(state.daemon_status, DaemonStatus::Running);
+        assert!(matches!(
+            config_rx.recv().unwrap(),
+            ConfigMessage::InitialConfig(_)
+        ));
+        state.ipc_config_tx = None;
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn a_launch_that_never_connects_is_stopped_after_the_time_limit() {
+        let mut state = SharedState::new(Config::default(), false);
+        let endpoint = unconnected_launch(&mut state);
+        state.poll_daemon();
+        assert_eq!(state.daemon_status, DaemonStatus::Starting);
+
+        state.pending_launch.as_mut().unwrap().started -=
+            DAEMON_CONNECT_TIMEOUT + Duration::from_secs(1);
+        state.poll_daemon();
+
+        assert_eq!(state.daemon_status, DaemonStatus::Crashed(None));
+        assert!(state.daemon.is_none());
+        assert_wait_ends(&endpoint);
+        let status = state.status_message.expect("the timeout should be shown");
+        assert!(status.text.contains("did not respond"), "{}", status.text);
     }
 
     #[test]
@@ -594,7 +727,7 @@ mod tests {
         assert!(state.ipc_healthy);
         assert_eq!(state.missed_heartbeats, 0);
         assert!(state.status_message.is_none());
-        assert!(state.bootstrap_rx.is_none());
+        assert!(state.pending_launch.is_none());
         assert!(state.ipc_config_tx.is_some());
         assert!(state.daemon_status_rx.is_some());
 
@@ -627,7 +760,7 @@ mod tests {
         assert_eq!(state.missed_heartbeats, 0);
         assert!(state.ipc_config_tx.is_none());
         assert!(state.ipc_status_rx.is_none());
-        assert!(state.bootstrap_rx.is_none());
+        assert!(state.pending_launch.is_none());
         assert!(state.daemon_status_rx.is_none());
         assert!(
             state
@@ -970,7 +1103,7 @@ mod tests {
     /// Finish the startup handshake for the current child.
     fn apply_config(state: &mut SharedState) {
         let (tx, _rx) = ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
-        state.bootstrap_rx = None;
+        state.pending_launch = None;
         state.ipc_config_tx = Some(tx);
         state.send_initial_config_to_daemon().unwrap();
         // Stopping a child without a command channel kills it at once.
@@ -1144,7 +1277,7 @@ mod tests {
         let before = pid(&state);
         state.discard_changes().unwrap();
         assert_eq!(pid(&state), before);
-        assert!(state.bootstrap_rx.is_some());
+        assert!(state.pending_launch.is_some());
 
         apply_config(&mut state);
         let (sender, receiver) = mpsc::channel();
