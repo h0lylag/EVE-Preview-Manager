@@ -1766,6 +1766,9 @@ mod real_processes {
         manager.wait_for("the pilot that was already open", || {
             desktop.has_saved_pilot("Before")
         });
+        manager.wait_for("the daemon to be ready", || {
+            manager.log().contains("Daemon is ready").then_some(())
+        });
         let after = desktop.eve_client("After");
         desktop.publish_clients(&[before, after]);
         manager.wait_for("the pilot that opened later", || {
@@ -1803,6 +1806,10 @@ mod real_processes {
             let log = manager.log();
             (log.contains("Daemon exited unexpectedly") && log.contains("exit=Some(1)"))
                 .then_some(())
+        });
+        let reason = "Daemon Error: The daemon failed: Failed to get initial list";
+        manager.wait_for("the reason", || {
+            manager.log().contains(reason).then_some(())
         });
         assert!(manager.children().is_empty(), "{}", manager.log());
         assert!(desktop.close(&mut manager).success(), "{}", manager.log());

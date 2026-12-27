@@ -250,7 +250,8 @@ impl SharedState {
     }
 
     /// A new daemon is up, so moves made under earlier ones and never saved are off the screen.
-    /// Forget them here too, or a later save would bring them back.
+    /// Forget them here too, or a later save would bring them back. Until now they were kept,
+    /// because a daemon can still fail after it got its settings.
     pub(super) fn forget_dropped_moves(&mut self) {
         let applied = self.applied_config.as_ref().map(|config| &config.profile);
         for DroppedMoves { before, saved } in std::mem::take(&mut self.dropped_moves) {

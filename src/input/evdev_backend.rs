@@ -115,9 +115,15 @@ impl HotkeyBackend for EvdevBackend {
         selected_device_id: Option<String>,
         require_eve_focus: bool,
         _allowed_windows: AllowedWindows,
-        _status_tx: IpcSender<DaemonMessage>, // Device errors already stop the listener
+        status_tx: IpcSender<DaemonMessage>,
     ) -> Result<Vec<JoinHandle<()>>> {
-        spawn_listener_impl(sender, config, selected_device_id, require_eve_focus)
+        spawn_listener_impl(
+            sender,
+            config,
+            selected_device_id,
+            require_eve_focus,
+            status_tx,
+        )
     }
 
     fn is_available() -> bool {
@@ -148,7 +154,13 @@ fn spawn_listener_impl(
     config: HotkeyConfiguration,
     selected_device_id: Option<String>,
     _require_eve_focus: bool, // Not currently implemented for evdev backend
+    status_tx: IpcSender<DaemonMessage>,
 ) -> Result<Vec<thread::JoinHandle<()>>> {
+    let Some(selected_device_id) = selected_device_id else {
+        info!("No input device selected, hotkey listener disabled");
+        return Ok(Vec::new());
+    };
+
     // We need to detect all devices upfront to support "cross-device" modifiers.
     // For example, a user might hold 'Shift' on their keyboard while pressing a 'Mouse Button'
     // on their mouse. To support this, every listener thread needs access to the current state
@@ -161,17 +173,12 @@ fn spawn_listener_impl(
 
     let mut devices = devices;
 
-    match selected_device_id.as_deref() {
-        None => {
-            // No device selected - hotkeys disabled
-            info!("No input device selected, hotkey listener disabled");
-            return Ok(Vec::new());
-        }
-        Some("all") => {
+    match selected_device_id.as_str() {
+        "all" => {
             // Listen on all devices - no filtering needed
             info!("Listening on all input devices");
         }
-        Some("auto") => {
+        "auto" => {
             // Use devices associated with the configured hotkey bindings
             info!("Auto-detect mode: using devices from hotkey bindings");
 
@@ -211,7 +218,7 @@ fn spawn_listener_impl(
                 }
             }
         }
-        Some(device_id) => {
+        device_id => {
             // Legacy: specific device ID (compatibility for old configs)
             info!(device_id = %device_id, "Filtering to specific input device (legacy)");
 
@@ -279,11 +286,16 @@ fn spawn_listener_impl(
         let sender = sender.clone();
         let config = config.clone();
         let all_device_paths = Arc::clone(&all_device_paths);
+        let status_tx = status_tx.clone();
 
         let handle = thread::spawn(move || {
-            info!(device = ?device.name(), path = %device_path.display(), "Hotkey listener started");
+            let name = device.name().unwrap_or("an input device").to_string();
+            info!(device = %name, path = %device_path.display(), "Hotkey listener started");
             if let Err(e) = listen_for_hotkeys(device, sender, config, all_device_paths) {
-                error!(error = %e, "Hotkey listener error");
+                crate::input::listener::report_input_problem(
+                    &status_tx,
+                    format!("Shortcuts from {name} stopped working: {e:#}"),
+                );
             }
         });
         handles.push(handle);

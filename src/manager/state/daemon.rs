@@ -291,6 +291,28 @@ impl SharedState {
         }
     }
 
+    /// Show the error a daemon sent just before it exited, which can arrive after this poll
+    /// read its messages.
+    fn show_last_words(&mut self) {
+        let Some(messages) = &self.daemon_status_rx else {
+            return;
+        };
+        let mut reason = None;
+        // Ends when the thread that forwards the messages sees the daemon's side close.
+        while let Ok(message) = messages.recv_timeout(Duration::from_millis(100)) {
+            if let DaemonMessage::Error(text) = message {
+                error!("Daemon Error: {text}");
+                reason = Some(text);
+            }
+        }
+        if let Some(text) = reason {
+            self.status_message = Some(super::types::StatusMessage {
+                text,
+                color: STATUS_STOPPED,
+            });
+        }
+    }
+
     pub fn poll_daemon(&mut self) {
         // 1. Check for Bootstrap handshake
         if let Some(launch) = &self.pending_launch
@@ -314,12 +336,10 @@ impl SharedState {
 
             self.pending_launch = None;
 
-            // InitialConfig transmission completes the bootstrap contract. Do not report the
-            // daemon as running until the required startup snapshot has been sent.
+            // The daemon now loads fonts and scans for windows, and can still fail. Its first
+            // heartbeat comes when that is done, so it stays Starting until then.
             match self.send_initial_config_to_daemon() {
                 Ok(()) => {
-                    self.daemon_status = DaemonStatus::Running;
-                    self.forget_dropped_moves();
                     self.ipc_healthy = true;
                     self.last_heartbeat = Instant::now();
                     self.missed_heartbeats = 0;
@@ -433,6 +453,11 @@ impl SharedState {
                     profile_switch_request = Some(name);
                 }
                 DaemonMessage::Heartbeat => {
+                    if self.daemon_status == DaemonStatus::Starting {
+                        info!("Daemon is ready");
+                        self.daemon_status = DaemonStatus::Running;
+                        self.forget_dropped_moves();
+                    }
                     self.ipc_healthy = true;
                     self.last_heartbeat = Instant::now();
                     self.missed_heartbeats = 0;
@@ -462,7 +487,10 @@ impl SharedState {
             && self.last_heartbeat.elapsed() > Duration::from_secs(5)
         {
             // Only count missed beats if we are expecting them
-            if self.daemon_status == DaemonStatus::Running {
+            if matches!(
+                self.daemon_status,
+                DaemonStatus::Running | DaemonStatus::Starting
+            ) {
                 self.missed_heartbeats += 1;
 
                 // We poll roughly every DAEMON_CHECK_INTERVAL_MS (500ms).
@@ -487,6 +515,7 @@ impl SharedState {
                 Ok(Some(status)) => {
                     warn!(pid = child.id(), exit = ?status.code(), "Daemon exited unexpectedly");
                     self.daemon = None;
+                    self.show_last_words();
                     self.daemon_status = if status.success() {
                         DaemonStatus::Stopped
                     } else {
@@ -641,6 +670,30 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_that_fails_while_starting_says_why() {
+        let mut state = SharedState::new(Config::default(), false);
+        let mut child = spawn_shell("exit 1");
+        child.wait().unwrap();
+        state.daemon = Some(child);
+        state.daemon_status = DaemonStatus::Starting;
+        state.last_health_check -= Duration::from_secs(1);
+        // The exit is noticed before the message that explains it.
+        let (sender, receiver) = mpsc::channel();
+        state.daemon_status_rx = Some(receiver);
+        let forwarder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            sender
+                .send(DaemonMessage::Error("The daemon failed: no fonts".into()))
+                .unwrap();
+        });
+        state.poll_daemon();
+        forwarder.join().unwrap();
+        assert_eq!(state.daemon_status, DaemonStatus::Crashed(Some(1)));
+        let status = state.status_message.expect("the reason should be shown");
+        assert_eq!(status.text, "The daemon failed: no fonts");
+    }
+
+    #[test]
     fn a_child_that_connects_too_late_cannot_reach_the_next_launch() {
         let mut state = SharedState::new(Config::default(), false);
         let old = unconnected_launch(&mut state);
@@ -653,7 +706,8 @@ mod tests {
         // The new launch still accepts its own child.
         let endpoint = state.pending_launch.as_ref().unwrap().endpoint.clone();
         let (config_tx, config_rx) = ipc_channel::ipc::channel().unwrap();
-        let (_status_tx, status_rx) = ipc_channel::ipc::channel().unwrap();
+        let (status_tx, status_rx) = ipc_channel::ipc::channel().unwrap();
+        status_tx.send(DaemonMessage::Heartbeat).unwrap();
         let bootstrap = IpcSender::<BootstrapMessage>::connect(endpoint.clone()).unwrap();
         bootstrap.send((config_tx, status_rx)).unwrap();
         assert_wait_ends(&endpoint);
@@ -733,10 +787,37 @@ mod tests {
             config_receiver.recv().unwrap(),
             ConfigMessage::InitialConfig(_)
         ));
-        assert_eq!(state.daemon_status, DaemonStatus::Running);
+        assert_eq!(state.daemon_status, DaemonStatus::Starting);
         assert!(state.ipc_healthy);
         assert_eq!(state.missed_heartbeats, 0);
         assert!(state.status_message.is_none());
+
+        // What it reports while starting does not mean that it is ready.
+        let mut poll_until = |done: fn(&SharedState) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(&state) && Instant::now() < deadline {
+                state.poll_daemon();
+            }
+            (
+                state.daemon_status,
+                state
+                    .status_message
+                    .as_ref()
+                    .map(|message| message.text.clone()),
+            )
+        };
+        status_sender
+            .send(DaemonMessage::Error("F1 is taken".into()))
+            .unwrap();
+        assert_eq!(
+            poll_until(|state| state.status_message.is_some()),
+            (DaemonStatus::Starting, Some("F1 is taken".into()))
+        );
+        status_sender.send(DaemonMessage::Heartbeat).unwrap();
+        assert_eq!(
+            poll_until(|state| state.daemon_status == DaemonStatus::Running),
+            (DaemonStatus::Running, Some("F1 is taken".into()))
+        );
         assert!(state.pending_launch.is_none());
         assert!(state.ipc_config_tx.is_some());
         assert!(state.daemon_status_rx.is_some());
@@ -1110,16 +1191,20 @@ mod tests {
         state
     }
 
-    /// Finish the startup handshake for the current child.
-    fn apply_config(state: &mut SharedState) {
+    /// Send the current child its configuration. It is still starting afterwards.
+    fn send_config(state: &mut SharedState) {
         let (tx, _rx) = ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
         state.pending_launch = None;
         state.ipc_config_tx = Some(tx);
         state.send_initial_config_to_daemon().unwrap();
         // Stopping a child without a command channel kills it at once.
         state.ipc_config_tx = None;
-        state.daemon_status = DaemonStatus::Running;
-        state.forget_dropped_moves();
+    }
+
+    /// Finish starting the current child.
+    fn apply_config(state: &mut SharedState) {
+        send_config(state);
+        heartbeat(state);
     }
 
     fn pid(state: &SharedState) -> Option<u32> {
@@ -1497,6 +1582,118 @@ mod tests {
         state.reload_daemon_config();
         apply_config(&mut state);
         assert_eq!(alice(&state.config), (5, 640));
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn moves_survive_until_a_new_daemon_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut state = running_state(&two_profiles(false), &path);
+        move_both(&mut state, 777);
+        for next_profile in [0, 1] {
+            // This daemon gets its settings and then fails.
+            assert!(state.switch_profile(next_profile));
+            send_config(&mut state);
+            state.stop_daemon().unwrap();
+            assert_eq!(layout_x(&state.config), [777; 2]);
+        }
+        assert!(state.switch_profile(0));
+        send_config(&mut state);
+        assert_eq!(layout_x(&state.config), [777; 2]);
+        // What the new daemon reports before it is up is on screen, so it stays.
+        let mut update = spatial(SourceIdentity::eve("Alice"), 30);
+        update.dimensions = Dimensions::new(320, 180);
+        deliver_positions(&mut state, vec![update]);
+        assert_eq!(layout_x(&state.config), [30, 777]);
+        heartbeat(&mut state);
+        assert_eq!(layout_x(&state.config), [30, 10]);
+        assert_eq!(alice(&state.config), (30, 320));
+
+        // Positions changed in the file by someone else are taken over like any saved ones.
+        let mut disk = Config::read_from(&path).unwrap();
+        for source in [
+            SourceIdentity::eve("Alice"),
+            SourceIdentity::custom("Browser"),
+        ] {
+            let size = Dimensions::new(300, 200);
+            disk.profiles[0].update_thumbnail_spatial(&source, Position::new(50, 20), size);
+        }
+        disk.save_to(&path).unwrap();
+        state.reload_daemon_config();
+        apply_config(&mut state);
+        assert_eq!(layout_x(&state.config), [50; 2]);
+        state.stop_daemon().unwrap();
+    }
+
+    fn heartbeat(state: &mut SharedState) {
+        let (sender, receiver) = mpsc::channel();
+        state.daemon_status_rx = Some(receiver);
+        sender.send(DaemonMessage::Heartbeat).unwrap();
+        state.poll_daemon();
+        assert_eq!(state.daemon_status, DaemonStatus::Running);
+    }
+
+    /// Moves were made under the last daemon, and the next one has its settings but isn't up.
+    fn restarting_state(path: &std::path::Path) -> SharedState {
+        let mut state = running_state(&two_profiles(false), path);
+        move_both(&mut state, 777);
+        state.reload_daemon_config();
+        send_config(&mut state);
+        state
+    }
+
+    #[test]
+    fn positions_saved_while_a_daemon_starts_are_kept() {
+        for save in [SaveMode::Positions, SaveMode::Explicit] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let mut state = restarting_state(&path);
+            resize_alice(&mut state, 640);
+            state.save_config(save).unwrap();
+            heartbeat(&mut state);
+            assert_eq!(alice(&state.config), (777, 640));
+            state.save_config(SaveMode::Explicit).unwrap();
+            let disk = Config::read_from(&path).unwrap();
+            assert_eq!((alice(&disk), layout_x(&disk)), ((777, 640), [777; 2]));
+            state.stop_daemon().unwrap();
+        }
+    }
+
+    #[test]
+    fn moves_are_forgotten_although_the_file_is_unreadable_when_the_daemon_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut state = restarting_state(&path);
+        let aside = dir.path().join("aside.json");
+        std::fs::rename(&path, &aside).unwrap();
+        heartbeat(&mut state);
+        std::fs::rename(&aside, &path).unwrap();
+        assert_eq!(layout_x(&state.config), [10; 2]);
+        state.save_thumbnail_positions().unwrap();
+        assert_eq!(layout_x(&Config::read_from(&path).unwrap()), [10; 2]);
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn moves_are_forgotten_although_auto_save_is_turned_on_while_the_daemon_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut state = restarting_state(&path);
+        state.config.profiles[0].thumbnail_auto_save_position = true;
+        state.settings_changed = true;
+        // Automatic saves wait until the moves are gone.
+        flush_positions(&mut state);
+        assert_eq!(layout_x(&Config::read_from(&path).unwrap()), [10; 2]);
+        heartbeat(&mut state);
+        assert_eq!(layout_x(&state.config), [10; 2]);
+        flush_positions(&mut state);
+        assert_eq!(layout_x(&Config::read_from(&path).unwrap()), [10; 2]);
+
+        // From then on they work.
+        move_both(&mut state, 555);
+        flush_positions(&mut state);
+        assert_eq!(layout_x(&Config::read_from(&path).unwrap()), [555; 2]);
         state.stop_daemon().unwrap();
     }
 

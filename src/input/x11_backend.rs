@@ -29,7 +29,7 @@ use crate::config::HotkeyBinding;
 use crate::input::backend::{
     AllowedWindows, BackendCapabilities, HotkeyBackend, HotkeyConfiguration,
 };
-use crate::input::listener::{CycleCommand, TimestampedCommand};
+use crate::input::listener::{CycleCommand, TimestampedCommand, report_input_problem};
 
 pub struct X11Backend;
 
@@ -62,6 +62,7 @@ impl HotkeyBackend for X11Backend {
             "Starting X11 hotkey listener"
         );
 
+        let report_tx = status_tx.clone();
         let handle = thread::spawn(move || {
             if let Err(e) = run_x11_listener(
                 sender,
@@ -70,7 +71,7 @@ impl HotkeyBackend for X11Backend {
                 allowed_windows,
                 status_tx,
             ) {
-                error!(error = %e, "X11 hotkey listener error");
+                report_input_problem(&report_tx, format!("Shortcuts stopped working: {e:#}"));
             }
         });
 

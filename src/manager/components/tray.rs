@@ -26,12 +26,17 @@ impl AppTray {
     ///
     /// ksni compares each new menu with the previous one, and gives the rows new ids only if
     /// their number changed. With the old ids, a click on a menu the desktop has not redrawn yet
-    /// would act on the new profile in that place. Adding or removing a hidden row whenever the
-    /// names change makes ksni ignore such a click.
+    /// would act on the new profile in that place. When as many profiles have other names, adding
+    /// or removing a hidden row makes ksni ignore such a click.
     fn hidden_row(&self, profile_names: &[String]) -> bool {
         let mut last = self.last_menu.lock().unwrap_or_else(|e| e.into_inner());
         if last.0 != profile_names {
-            *last = (profile_names.to_vec(), !last.1);
+            let hidden_row = if last.0.len() == profile_names.len() {
+                !last.1
+            } else {
+                last.1
+            };
+            *last = (profile_names.to_vec(), hidden_row);
         }
         last.1
     }
@@ -273,19 +278,37 @@ mod tests {
             show_window_signal: ShowWindowSignal::default(),
             last_menu: Mutex::default(),
         };
-        let mut rows = tray.menu().len();
-        for (names, renewed) in [
-            (&["A", "B"][..], false),
-            (&["A", "C"][..], true),
-            (&["C", "A"][..], true),
-            (&["C", "A"][..], false),
-            (&["A", "B"][..], true),
-        ] {
+        // Show these profiles and count the rows. ksni gives each profile its own.
+        let rows = |names: &[&str]| -> usize {
             state.lock().unwrap().config = config(names);
-            let previous = std::mem::replace(&mut rows, tray.menu().len());
-            assert_eq!(rows != previous, renewed, "{names:?}");
+            let rows = tray.menu().into_iter().map(|item| match item {
+                ksni::MenuItem::RadioGroup(group) => group.options.len(),
+                _ => 1,
+            });
+            rows.sum()
+        };
+        let lists: [&[&str]; 7] = [
+            &["A", "B"],
+            &["A", "C"],
+            &["C", "A"],
+            &["A", "B", "C"],
+            &["A", "B", "D"],
+            &["A", "D"],
+            &["D"],
+        ];
+        for from in lists {
+            for to in lists {
+                // Another list of the same length first, so both states of the hidden row occur.
+                for other in [from.to_vec(), vec!["Other"; from.len()]] {
+                    rows(&other);
+                    let before = rows(from);
+                    assert_eq!(rows(to) != before, to != from, "{from:?} to {to:?}");
+                    assert_eq!(rows(to), rows(to));
+                }
+            }
         }
+        let before = rows(&["A", "B"]);
         state.lock().unwrap().selected_profile_idx = 1;
-        assert_eq!(tray.menu().len(), rows);
+        assert_eq!(rows(&["A", "B"]), before);
     }
 }

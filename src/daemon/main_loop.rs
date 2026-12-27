@@ -381,15 +381,25 @@ fn setup_hotkeys(
                         Some(handle)
                     }
                     Err(e) => {
-                        error!(error = %e, backend = "x11", "Failed to start hotkey listener");
+                        listener::report_input_problem(
+                            status_tx,
+                            format!("Shortcuts are not working: {e:#}"),
+                        );
                         None
                     }
                 }
             }
             HotkeyBackendType::Evdev => {
                 info!("Using evdev hotkey backend (requires input group membership)");
-                if !crate::input::evdev_backend::EvdevBackend::is_available() {
+                // Without a device the backend has nothing to read, so access doesn't matter.
+                if daemon_config.profile.hotkey_input_device.is_some()
+                    && !crate::input::evdev_backend::EvdevBackend::is_available()
+                {
                     listener::print_permission_error();
+                    listener::report_input_problem(
+                        status_tx,
+                        "Shortcuts are not working: input devices cannot be read".to_string(),
+                    );
                     None
                 } else {
                     match crate::input::evdev_backend::EvdevBackend::spawn(
@@ -414,8 +424,11 @@ fn setup_hotkeys(
                             Some(handle)
                         }
                         Err(e) => {
-                            error!(error = %e, backend = "evdev", "Failed to start hotkey listener");
                             listener::print_permission_error();
+                            listener::report_input_problem(
+                                status_tx,
+                                format!("Shortcuts are not working: {e:#}"),
+                            );
                             None
                         }
                     }
@@ -823,6 +836,36 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
         .send((config_tx, status_rx))
         .context("Failed to send bootstrap message")?;
 
+    // The Manager can only say that the daemon failed; this tells it why.
+    let failure_tx = status_tx.clone();
+    let result = run_connected(
+        &conn,
+        screen,
+        &atoms,
+        &formats,
+        &compositor,
+        config_rx,
+        status_tx,
+    )
+    .await;
+    if let Err(error) = &result {
+        let _ = failure_tx.send(DaemonMessage::Error(format!(
+            "The daemon failed: {error:#}"
+        )));
+    }
+    result
+}
+
+/// Everything after the Manager has the daemon's channels.
+async fn run_connected(
+    conn: &RustConnection,
+    screen: &Screen,
+    atoms: &CachedAtoms,
+    formats: &crate::x11::CachedFormats,
+    compositor: &crate::x11::CompositorState,
+    config_rx: IpcReceiver<ConfigMessage>,
+    status_tx: IpcSender<DaemonMessage>,
+) -> Result<()> {
     debug!("Waiting for initial configuration...");
     let initial_config = match config_rx.recv() {
         Ok(ConfigMessage::InitialConfig(config)) => *config,
@@ -860,7 +903,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     // 5. Initialize Font Renderer
     // This depends on config so it runs after config load
     let font_renderer = font::FontRenderer::resolve_from_config(
-        &conn,
+        conn,
         &daemon_config.profile.thumbnail_text_font,
         daemon_config.profile.thumbnail_text_size as f32,
     )
@@ -878,11 +921,11 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     let mut eve_clients;
     {
         let ctx = AppContext {
-            conn: &conn,
+            conn,
             screen,
-            atoms: &atoms,
-            formats: &formats,
-            compositor: &compositor,
+            atoms,
+            formats,
+            compositor,
         };
 
         // Initial scan for existing tracked source windows
@@ -912,12 +955,12 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     };
 
     run_event_loop(
-        &conn,
+        conn,
         screen,
         config.clone(),
-        &atoms,
-        &formats,
-        &compositor,
+        atoms,
+        formats,
+        compositor,
         font_renderer,
         resources,
         hotkeys.rx,
@@ -1087,6 +1130,48 @@ mod tests {
     use crate::daemon::source_registry::TrackedSource;
     use crate::x11::CachedFormats;
     use x11rb::wrapper::ConnectionExt as _;
+
+    /// What setting up evdev shortcuts on `device` tells the Manager. The result does not depend
+    /// on whether this machine lets the test read its input devices.
+    fn evdev_setup_error(device: Option<&str>) -> Option<String> {
+        let profile = Profile {
+            hotkey_backend: crate::config::HotkeyBackendType::Evdev,
+            hotkey_input_device: device.map(String::from),
+            hotkey_toggle_skip: Some(crate::config::HotkeyBinding::new(
+                59, false, false, false, false,
+            )),
+            ..Profile::default()
+        };
+        let config = DaemonConfig {
+            character_thumbnails: HashMap::new(),
+            custom_source_thumbnails: HashMap::new(),
+            profile,
+            profile_hotkeys: HashMap::new(),
+            runtime_hidden: false,
+        };
+        let (status_tx, status_rx) = ipc::channel().unwrap();
+        let hotkeys = setup_hotkeys(&config, Default::default(), &status_tx);
+        assert!(hotkeys.handle.is_none_or(|threads| threads.is_empty()));
+        match status_rx.try_recv() {
+            Ok(DaemonMessage::Error(message)) => Some(message),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_input_device_that_is_gone_is_reported_to_the_manager() {
+        let message = evdev_setup_error(Some("no-such-device-event-kbd"))
+            .expect("the Manager should be told");
+        assert!(
+            message.starts_with("Shortcuts are not working: "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn choosing_no_input_device_is_not_reported_as_a_problem() {
+        assert_eq!(evdev_setup_error(None), None);
+    }
 
     #[test]
     fn unidentified_hotkeys_are_registered_in_both_modes() {

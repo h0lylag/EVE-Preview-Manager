@@ -4,7 +4,10 @@
 //! Re-exports shared types and functions from backend-specific modules.
 
 use anyhow::Result;
+use ipc_channel::ipc::IpcSender;
+use tracing::{error, warn};
 
+use crate::common::ipc::DaemonMessage;
 use crate::config::HotkeyBinding;
 use crate::input::evdev_backend;
 
@@ -36,6 +39,15 @@ pub struct TimestampedCommand {
     /// X server time in milliseconds, wrapping at 32 bits; never Unix time.
     /// X11 input uses event time; evdev samples server time when handling the hotkey.
     pub timestamp: u32,
+}
+
+/// Show a shortcut problem in the Manager. The daemon keeps running and sending heartbeats
+/// without its input listeners, so nothing else would reveal it.
+pub fn report_input_problem(status_tx: &IpcSender<DaemonMessage>, message: String) {
+    error!("{message}");
+    if let Err(error) = status_tx.send(DaemonMessage::Error(message)) {
+        warn!(%error, "Failed to report a shortcut problem to the Manager");
+    }
 }
 
 /// Print helpful error message if evdev permissions are missing
