@@ -332,6 +332,8 @@ impl ProfileSelector {
                         let mut new_profile = source.clone();
                         new_profile.profile_name = profile_name;
                         new_profile.profile_description = self.edit_profile_desc.clone();
+                        // Switch keys of all profiles are live at once, so the copy needs its own.
+                        new_profile.hotkey_profile_switch = None;
                         config.profiles.push(new_profile);
 
                         action = ProfileAction::ProfileCreated;
@@ -689,6 +691,52 @@ mod tests {
                 assert!(selector.show_new_dialog);
             }
         }
+    }
+
+    #[test]
+    fn duplicated_profile_leaves_only_the_switch_key_behind() {
+        let key = |code| {
+            Some(crate::config::HotkeyBinding::new(
+                code, true, false, false, false,
+            ))
+        };
+        let ctx = egui::Context::default();
+        let mut config = config_with_names(&["First"]);
+        let source = &mut config.profiles[0];
+        source.hotkey_profile_switch = key(59);
+        source.cycle_groups[0].hotkey_forward = key(60);
+        source.cycle_groups[0].hotkey_backward = key(61);
+        for pilot in ["Alice", "Bob"] {
+            source
+                .character_hotkeys
+                .insert(pilot.into(), key(62).unwrap());
+        }
+        let original = source.clone();
+        let mut selector = ProfileSelector::new();
+        let mut active = 0;
+
+        click(
+            &ctx,
+            &mut selector,
+            &mut config,
+            &mut active,
+            "📋 Duplicate",
+        );
+        assert_eq!(
+            click(&ctx, &mut selector, &mut config, &mut active, "Duplicate"),
+            ProfileAction::ProfileCreated
+        );
+
+        // Every profile's switch key is live, but only the loaded profile's other keys are.
+        let copy = &config.profiles[1];
+        let expected = Profile {
+            profile_name: copy.profile_name.clone(),
+            profile_description: copy.profile_description.clone(),
+            hotkey_profile_switch: None,
+            ..original.clone()
+        };
+        assert_eq!(copy, &expected);
+        assert_eq!(config.profiles[0], original);
     }
 
     #[test]

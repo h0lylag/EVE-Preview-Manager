@@ -111,6 +111,9 @@ pub fn render_cycle_group_column(
                         profile.cycle_groups[state.selected_cycle_group_index].clone();
                     new_group.name = profile
                         .unused_cycle_group_name(&format!("{} (Copy)", new_group.name.trim()));
+                    // Both groups are live at once, so sharing the keys would make them compete.
+                    new_group.hotkey_forward = None;
+                    new_group.hotkey_backward = None;
                     profile.cycle_groups.push(new_group);
                     state.selected_cycle_group_index = profile.cycle_groups.len() - 1;
                     *changed = true;
@@ -429,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_cycle_group_copies_keep_contents_and_use_unused_names() {
+    fn repeated_cycle_group_copies_keep_members_without_hotkeys_and_use_unused_names() {
         let ctx = egui::Context::default();
         let mut profile = Profile::default();
         profile.cycle_groups[0].name = "Fleet".into();
@@ -440,6 +443,9 @@ mod tests {
         profile.cycle_groups[0].hotkey_forward = Some(crate::config::HotkeyBinding::new(
             59, true, false, false, false,
         ));
+        profile.cycle_groups[0].hotkey_backward = Some(crate::config::HotkeyBinding::new(
+            60, true, false, false, false,
+        ));
         let original = profile.cycle_groups[0].clone();
         let mut state = CharactersState::new();
         for name in ["Fleet (Copy)", "Fleet (Copy) 2", "Fleet (Copy) 3"] {
@@ -447,12 +453,15 @@ mod tests {
             assert!(click(&ctx, &mut profile, &mut state, "📄 Copy"));
             let copied = &profile.cycle_groups[state.selected_cycle_group_index];
             assert_eq!(copied.name, name);
-            let mut expected = original.clone();
-            expected.name = name.into();
-            assert_eq!(
-                serde_json::to_value(copied).unwrap(),
-                serde_json::to_value(expected).unwrap()
-            );
+            // Two groups on one key would compete, so only the original keeps its keys.
+            let expected = CycleGroup {
+                name: name.into(),
+                hotkey_forward: None,
+                hotkey_backward: None,
+                ..original.clone()
+            };
+            assert_eq!(copied, &expected);
+            assert_eq!(profile.cycle_groups[0], original);
         }
         profile.cycle_groups.push(CycleGroup {
             name: "new group".into(),
