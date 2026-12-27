@@ -11,19 +11,12 @@ use x11rb::protocol::xproto::*;
 use super::super::dispatcher::EventContext;
 use super::super::source_registry::{SourceRegistry, TrackedSource};
 use super::super::thumbnail::Thumbnail;
+use super::super::window_detection::source_window_position;
 use super::upsert_spatial_settings;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::{
     CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind, ThumbnailState,
 };
-
-fn source_window_position(ctx: &crate::x11::AppContext, window: Window) -> Option<Position> {
-    ctx.conn
-        .get_geometry(window)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .map(|geom| Position::new(geom.x, geom.y))
-}
 
 fn remove_from_group_drag(ctx: &mut EventContext<'_, '_>, source_window: Window) {
     if ctx.group_drag_state.anchor() == Some(source_window) {
@@ -849,24 +842,15 @@ fn apply_eve_rename(
                 .profile
                 .thumbnail_preserve_position_on_swap
                 .then_some(current_pos);
-            let source_position = if session_position.is_none()
-                && !ctx.daemon_config.profile.thumbnail_default_position_enabled
-            {
-                let src_geom = ctx
-                    .app_ctx
-                    .conn
-                    .get_geometry(thumbnail.src())
-                    .context("Failed to query source geometry for reset position")?
-                    .reply()
-                    .context("Failed to get source geometry reply for reset position")?;
-                Some(Position::new(src_geom.x, src_geom.y))
-            } else {
-                source_window_position(ctx.app_ctx, thumbnail.src())
-            };
             let default_position = ctx
                 .daemon_config
-                .resolve_initial_thumbnail_position(None, None, session_position, source_position)
-                .expect("session/default/source position should be available");
+                .resolve_initial_thumbnail_position(
+                    None,
+                    None,
+                    session_position,
+                    source_window_position(ctx.app_ctx, thumbnail.src()),
+                )
+                .context("Failed to locate the source window to place its preview")?;
             let settings = crate::common::types::CharacterSettings::new(
                 default_position.x,
                 default_position.y,

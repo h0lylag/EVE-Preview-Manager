@@ -24,12 +24,14 @@ use super::session_state::SessionState;
 use super::source_registry::{SourceRegistry, TrackedSource};
 use super::thumbnail::Thumbnail;
 
-fn source_window_position(ctx: &AppContext, window: Window) -> Option<Position> {
+/// Where a source is on the desktop, for placing a preview that has no position of its own.
+/// Its geometry won't do: that is relative to the window manager's frame around it.
+pub(super) fn source_window_position(ctx: &AppContext, window: Window) -> Option<Position> {
     ctx.conn
-        .get_geometry(window)
+        .translate_coordinates(window, ctx.screen.root, 0, 0)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
-        .map(|geom| Position::new(geom.x, geom.y))
+        .map(|origin| Position::new(origin.dst_x, origin.dst_y))
 }
 
 /// Identity of a detected EVE client or configured custom source.
@@ -5333,6 +5335,62 @@ mod tests {
                                 );
                             }
                         }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn previews_of_framed_sources_are_placed_next_to_them_on_the_desktop() {
+        use crate::common::types::CharacterSettings;
+        with_x11(|ctx| {
+            for (enabled, at_startup) in
+                [(true, false), (true, true), (false, false), (false, true)]
+            {
+                let mut config = hiding_config(false, false);
+                config.profile.thumbnail_enabled = enabled;
+                config.profile.thumbnail_preserve_position_on_swap = false;
+                let known = CharacterSettings::new(40, 50, 160, 100);
+                config.character_thumbnails.insert("Known".into(), known);
+                with_config(ctx, config, |events, rx| {
+                    let framed = |title: &str| {
+                        let source = window(ctx, title, "eve");
+                        let frame = window(ctx, "", "frame");
+                        let at = ConfigureWindowAux::new().x(410).y(100);
+                        ctx.conn.configure_window(frame, &at).unwrap();
+                        reparent(ctx, source, frame, 10);
+                        source
+                    };
+                    let sources = [framed("EVE - New"), framed("EVE - Known")];
+                    if at_startup {
+                        startup_scan(ctx, events, &sources);
+                    } else {
+                        for source in sources {
+                            handle_event(events, create_event(ctx, source)).unwrap();
+                        }
+                    }
+                    let position = |name: &str, events: &EventContext<'_, '_>| {
+                        let settings = &events.daemon_config.character_thumbnails[name];
+                        (settings.x, settings.y)
+                    };
+                    let what = format!("enabled={enabled} at_startup={at_startup}");
+                    assert_eq!(position("New", events), (430, 130), "{what}");
+                    assert_eq!(position("Known", events), (40, 50), "{what}");
+                    let published = published_updates(rx);
+                    let new = published.iter().find(|update| update.source.name == "New");
+                    assert_eq!(
+                        (new.unwrap().position.x, new.unwrap().position.y),
+                        (430, 130)
+                    );
+
+                    // A pilot without settings who logs in on a client that has a preview.
+                    if enabled {
+                        swap_character(ctx, events, sources[1], "Later");
+                        assert_eq!(position("Later", events), (430, 130), "{what}");
+                        let preview = &events.eve_clients[&sources[1]];
+                        assert_eq!(preview.current_position.x, 430);
                     }
                 });
             }
