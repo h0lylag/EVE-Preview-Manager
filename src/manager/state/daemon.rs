@@ -43,6 +43,7 @@ impl SharedState {
         self.ipc_status_rx = None;
         self.bootstrap_rx = None;
         self.daemon_status_rx = None;
+        self.applied_config = None;
         self.ipc_healthy = false;
         self.missed_heartbeats = 0;
     }
@@ -103,7 +104,12 @@ impl SharedState {
             let pid = child.id();
             info!(pid, "Stopping daemon process");
 
-            let had_ipc_channel = if let Some(tx) = self.ipc_config_tx.take() {
+            let config_tx = self.ipc_config_tx.take();
+            // Retire the child's channels first: whatever it still reports belongs to settings
+            // that are being replaced, even if waiting for it fails below.
+            self.clear_daemon_ipc_state();
+
+            let had_ipc_channel = if let Some(tx) = config_tx {
                 match tx.send(ConfigMessage::Shutdown) {
                     Ok(()) => {
                         debug!(pid, "Sent graceful shutdown request to daemon");
@@ -158,9 +164,6 @@ impl SharedState {
             } else {
                 DaemonStatus::Crashed(status.code())
             };
-
-            // Clear IPC channels immediately to prevent later sends to a stopped daemon.
-            self.clear_daemon_ipc_state();
         }
         Ok(())
     }
@@ -176,6 +179,12 @@ impl SharedState {
             return;
         }
         info!("Restart requested");
+        self.replace_daemon();
+    }
+
+    /// Stop the current child, if any, and start one for the configuration in memory. An invalid
+    /// configuration stops the old child too, so it can't report into settings it never had.
+    pub(super) fn replace_daemon(&mut self) {
         if let Err(err) = self.stop_daemon().and_then(|_| self.start_daemon()) {
             error!(error = ?err, "Failed to restart daemon");
             self.status_message = Some(super::types::StatusMessage {
@@ -215,6 +224,10 @@ impl SharedState {
                 update.position,
                 update.dimensions,
             );
+            // Recorded even when the editor already has these coordinates.
+            if let Some(applied) = &mut self.applied_config {
+                applied.record_spatial(&update.source, update.position, update.dimensions);
+            }
         }
         changed
     }
@@ -442,7 +455,7 @@ impl SharedState {
 mod tests {
     use super::*;
     use crate::common::types::{Dimensions, Position, SourceIdentity};
-    use crate::config::profile::Config;
+    use crate::config::profile::{Config, Profile};
     use std::process::{Command, Stdio};
 
     #[test]
@@ -943,5 +956,252 @@ mod tests {
         assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 10);
         assert!(state.settings_changed);
         assert!(state.spatial_dirty_profiles.is_empty());
+    }
+
+    /// A Manager whose child has received its configuration, as after a normal start.
+    fn running_state(config: &Config, path: &std::path::Path) -> SharedState {
+        config.save_to(path).unwrap();
+        let mut state = SharedState::at_path(config.clone(), path);
+        state.start_daemon().unwrap();
+        apply_config(&mut state);
+        state
+    }
+
+    /// Finish the startup handshake for the current child.
+    fn apply_config(state: &mut SharedState) {
+        let (tx, _rx) = ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
+        state.bootstrap_rx = None;
+        state.ipc_config_tx = Some(tx);
+        state.send_initial_config_to_daemon().unwrap();
+        // Stopping a child without a command channel kills it at once.
+        state.ipc_config_tx = None;
+        state.daemon_status = DaemonStatus::Running;
+    }
+
+    fn pid(state: &SharedState) -> Option<u32> {
+        state.daemon.as_ref().map(Child::id)
+    }
+
+    /// Two profiles; "A" is selected and knows one pilot and one custom source.
+    fn two_profiles(auto_save: bool) -> Config {
+        let mut config = Config {
+            profiles: ["A", "B"]
+                .map(|name| Profile::default_with_name(name.into(), String::new()))
+                .to_vec(),
+            ..Config::default()
+        };
+        config.global.selected_profile = "A".into();
+        for profile in &mut config.profiles {
+            profile.thumbnail_auto_save_position = auto_save;
+            profile.custom_windows.push(rule("Browser"));
+        }
+        for source in [
+            SourceIdentity::eve("Alice"),
+            SourceIdentity::custom("Browser"),
+        ] {
+            config.profiles[0].update_thumbnail_spatial(
+                &source,
+                Position::new(10, 20),
+                Dimensions::new(300, 200),
+            );
+        }
+        config
+    }
+
+    #[test]
+    fn discard_restarts_the_daemon_only_when_it_runs_other_settings() {
+        use crate::config::HotkeyBinding;
+        type Edit = fn(&mut Config);
+        let edits: [(&str, Edit); 2] = [
+            ("appearance", |config| {
+                config.profiles[0].thumbnail_opacity = 42;
+            }),
+            ("another profile's switch key", |config| {
+                config.profiles[1].hotkey_profile_switch =
+                    Some(HotkeyBinding::new(59, true, false, false, false));
+            }),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for (name, edit) in edits {
+            for refreshed in [false, true] {
+                let config = two_profiles(true);
+                let mut state = running_state(&config, &path);
+                edit(&mut state.config);
+                state.settings_changed = true;
+                if refreshed {
+                    // Tray Refresh runs the edit without saving it.
+                    state.reload_daemon_config();
+                    apply_config(&mut state);
+                }
+                let before = pid(&state);
+                state.discard_changes().unwrap();
+                assert!(pid(&state).is_some(), "{name}");
+                assert_eq!(pid(&state) != before, refreshed, "{name}");
+                assert_eq!(state.config.profiles, config.profiles, "{name}");
+                assert!(!state.has_unsaved_changes());
+                state.stop_daemon().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn discard_keeps_the_daemon_after_saved_moves_and_reverts_unsaved_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let moves = vec![
+            spatial(SourceIdentity::eve("Alice"), 70),
+            spatial(SourceIdentity::custom("Browser"), 80),
+            spatial(SourceIdentity::eve("New"), 90),
+        ];
+        let x = |config: &Config, name: &str| {
+            config.profiles[0]
+                .character_thumbnails
+                .get(name)
+                .map(|settings| settings.x)
+        };
+
+        let mut state = running_state(&two_profiles(true), &path);
+        deliver_positions(&mut state, moves.clone());
+        flush_positions(&mut state);
+        let before = pid(&state);
+        state.discard_changes().unwrap();
+        assert_eq!(
+            pid(&state),
+            before,
+            "saved moves match what the daemon runs"
+        );
+        assert_eq!(x(&state.config, "New"), Some(90));
+        state.stop_daemon().unwrap();
+
+        // With automatic saving off, the restart puts the previews back where they were saved.
+        let mut state = running_state(&two_profiles(false), &path);
+        deliver_positions(&mut state, moves);
+        let before = pid(&state);
+        state.discard_changes().unwrap();
+        assert_ne!(pid(&state), before);
+        assert_eq!(x(&state.config, "Alice"), Some(10));
+        state.save_config(SaveMode::Explicit).unwrap();
+        let disk = Config::read_from(&path).unwrap();
+        assert_eq!((x(&disk, "Alice"), x(&disk, "New")), (Some(10), None));
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn a_replaced_profile_never_receives_moves_from_the_old_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let stale = || DaemonMessage::PositionsChanged {
+            updates: vec![spatial(SourceIdentity::eve("Alice"), 88)],
+        };
+
+        // Another writer selects B while a move for A is already queued.
+        let mut config = two_profiles(true);
+        let mut state = running_state(&config, &path);
+        let (sender, receiver) = mpsc::channel();
+        state.daemon_status_rx = Some(receiver);
+        config.global.selected_profile = "B".into();
+        config.save_to(&path).unwrap();
+        sender.send(stale()).unwrap();
+        state.discard_changes().unwrap();
+        state.poll_daemon();
+        assert!(
+            sender.send(stale()).is_err(),
+            "the old channel must be retired"
+        );
+        assert_eq!(state.config.profiles, config.profiles);
+        state.stop_daemon().unwrap();
+
+        // The file can name B while the daemon refuses its settings. The old child must still go.
+        let mut state = running_state(&two_profiles(true), &path);
+        let (sender, receiver) = mpsc::channel();
+        state.daemon_status_rx = Some(receiver);
+        config.profiles[1].custom_windows.push(rule("Browser"));
+        config.save_to(&path).unwrap();
+        state.discard_changes().unwrap();
+        assert!(sender.send(stale()).is_err());
+        assert!(state.daemon.is_none());
+        assert!(state.status_message.unwrap().text.contains("not started"));
+    }
+
+    #[test]
+    fn discard_leaves_stopped_starting_and_unreadable_cases_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = two_profiles(true);
+        config.save_to(&path).unwrap();
+        let mut state = SharedState::at_path(config.clone(), &path);
+        state.config.profiles[0].thumbnail_opacity = 42;
+        state.discard_changes().unwrap();
+        assert!(
+            state.daemon.is_none(),
+            "Discard does not start a stopped daemon"
+        );
+
+        // A child that has not connected yet will be sent the reloaded settings.
+        state.config.profiles[0].thumbnail_opacity = 42;
+        state.start_daemon().unwrap();
+        let before = pid(&state);
+        state.discard_changes().unwrap();
+        assert_eq!(pid(&state), before);
+        assert!(state.bootstrap_rx.is_some());
+
+        apply_config(&mut state);
+        let (sender, receiver) = mpsc::channel();
+        state.daemon_status_rx = Some(receiver);
+        state.config.profiles[0].thumbnail_opacity = 42;
+        state.settings_changed = true;
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(state.discard_changes().is_err());
+        assert_eq!(pid(&state), before);
+        assert!(state.settings_changed);
+        assert_eq!(state.config.profiles[0].thumbnail_opacity, 42);
+        sender.send(DaemonMessage::Heartbeat).unwrap();
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn a_profile_change_that_cannot_be_saved_is_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = two_profiles(true);
+        let mut state = running_state(&config, &path);
+        let (sender, receiver) = mpsc::channel();
+        state.daemon_status_rx = Some(receiver);
+        let before = pid(&state);
+        // The deletion of the active profile, as the dialog applies it.
+        let delete_active = |state: &mut SharedState| {
+            state.config.profiles.remove(0);
+            state.config.global.selected_profile = "B".into();
+        };
+
+        std::fs::write(&path, b"{broken").unwrap();
+        delete_active(&mut state);
+        assert!(state.commit_profile_change(config.clone(), 0).is_err());
+        assert_eq!(state.config.profiles, config.profiles);
+        assert_eq!(state.config.global.selected_profile, "A");
+        assert_eq!((state.selected_profile_idx, pid(&state)), (0, before));
+        sender
+            .send(DaemonMessage::PositionsChanged {
+                updates: vec![spatial(SourceIdentity::eve("Alice"), 88)],
+            })
+            .unwrap();
+        state.poll_daemon();
+        assert_eq!(state.config.profiles[0].character_thumbnails["Alice"].x, 88);
+        assert!(state.config.profiles[1].character_thumbnails.is_empty());
+
+        // The new file can be visible although the save reported an error.
+        state.config = config.clone();
+        delete_active(&mut state);
+        state.config.save_to(&path).unwrap();
+        let error = state.commit_profile_change(config.clone(), 0).unwrap_err();
+        assert!(format!("{error:#}").contains("differ from the ones shown"));
+        assert_eq!(state.config.profiles, config.profiles);
+
+        state.config_load_error = None;
+        delete_active(&mut state);
+        state.commit_profile_change(config, 0).unwrap();
+        assert_eq!(Config::read_from(&path).unwrap().profiles.len(), 1);
+        state.stop_daemon().unwrap();
     }
 }

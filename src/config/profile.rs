@@ -13,7 +13,7 @@ use tracing::info;
 use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity};
 
 /// A named group of typed sources for cycling.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CycleGroup {
     pub name: String,
     // Rename to "cycle_list" for JSON, but accept "characters" (legacy) and "slots" (intermediate) for compat
@@ -99,7 +99,7 @@ where
 }
 
 /// Rule for identifying and naming arbitrary application windows
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomWindowRule {
     /// Pattern to match window title (optional)
     pub title_pattern: Option<String>,
@@ -221,7 +221,7 @@ pub struct GlobalSettings {
 }
 
 /// Profile - A complete set of visual and behavioral settings
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Profile {
     pub profile_name: String,
     pub profile_description: String,

@@ -101,6 +101,14 @@ pub fn spawn_daemon(ipc_server_name: &str, debug: bool) -> Result<Child> {
         command.arg("--debug");
     }
 
+    // The test executable is not EPM. Tests get a child that only waits to be stopped.
+    #[cfg(test)]
+    let mut command = {
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        command
+    };
+
     command.spawn().context("Failed to spawn daemon process")
 }
 

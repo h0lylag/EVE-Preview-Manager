@@ -10,7 +10,9 @@ use tracing::{error, info};
 use x11rb::protocol::render::Color;
 
 use crate::common::color::{HexColor, Opacity};
-use crate::common::types::{CharacterSettings, Position, SourceKind, TextOffset};
+use crate::common::types::{
+    CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind, TextOffset,
+};
 
 /// Snapshot of display settings for the renderer.
 #[derive(Debug, Clone)]
@@ -49,7 +51,7 @@ use serde::{Deserialize, Serialize};
 
 /// Daemon runtime configuration - holds selected profile settings
 /// Built from the JSON config at runtime, not serialized directly
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct DaemonConfig {
     pub profile: crate::config::profile::Profile,
     /// Runtime overrides (position/dimensions) distinct from persisting profile.
@@ -63,6 +65,31 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
+    /// Bring the Manager's copy of this configuration up to date with a move the daemon reported.
+    pub(crate) fn record_spatial(
+        &mut self,
+        source: &SourceIdentity,
+        position: Position,
+        dimensions: Dimensions,
+    ) {
+        self.profile
+            .update_thumbnail_spatial(source, position, dimensions);
+        let (updated, live) = if source.kind.is_custom() {
+            (
+                &self.profile.custom_source_thumbnails,
+                &mut self.custom_source_thumbnails,
+            )
+        } else {
+            (
+                &self.profile.character_thumbnails,
+                &mut self.character_thumbnails,
+            )
+        };
+        if let Some(settings) = updated.get(&source.name) {
+            live.insert(source.name.clone(), settings.clone());
+        }
+    }
+
     /// Get default thumbnail dimensions from profile settings
     pub fn default_thumbnail_size(&self, _screen_width: u16, _screen_height: u16) -> (u16, u16) {
         (

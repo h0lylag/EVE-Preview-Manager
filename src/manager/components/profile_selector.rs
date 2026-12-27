@@ -37,6 +37,14 @@ impl ProfileSelector {
         Ok(())
     }
 
+    /// Whether a dialog that can change the profile list is open.
+    pub fn dialog_open(&self) -> bool {
+        self.show_new_dialog
+            || self.show_duplicate_dialog
+            || self.show_edit_dialog
+            || self.show_delete_confirm
+    }
+
     fn display_index(&mut self, config: &Config, selected_idx: usize) -> Option<usize> {
         if self
             .pending_profile_idx
@@ -112,13 +120,20 @@ impl ProfileSelector {
     }
 
     /// Render the profile management buttons (New, Duplicate, Edit, Delete)
+    ///
+    /// They are disabled while a dialog is open: the dialogs share their target and text fields,
+    /// and a second one would hide the change made by the first.
     pub fn render_buttons(&mut self, ui: &mut egui::Ui, config: &Config, selected_idx: usize) {
         // Determine which profile is visually selected in the dropdown
         // If pending_profile_idx is None, it means the dropdown shows the active profile (selected_idx)
         let target_idx = self.display_index(config, selected_idx);
         let target = target_idx.and_then(|idx| config.profiles.get(idx));
+        let dialog_open = self.dialog_open();
 
         ui.horizontal(|ui| {
+            if dialog_open {
+                ui.disable();
+            }
             if ui.button("➕ New").clicked() {
                 self.show_new_dialog = true;
                 self.edit_profile_name.clear();
@@ -509,6 +524,8 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
+                // Clear of the dialogs, which open at the top and would take the clicks.
+                ui.add_space(400.0);
                 action = selector.render_dropdown(ui, config, active);
                 selector.render_buttons(ui, config, *active);
                 let dialog = selector.render_dialogs(ui.ctx(), config, active);
@@ -732,5 +749,46 @@ mod tests {
         );
         assert!(!selector.show_delete_confirm);
         assert_eq!(config.profiles.len(), 1);
+    }
+
+    /// Two open dialogs share the target and the text fields, and only one can report a change.
+    #[test]
+    fn an_open_dialog_keeps_the_others_closed_until_it_is_done() {
+        let ctx = egui::Context::default();
+        let mut config = config_with_names(&["First", "Second"]);
+        let mut active = 0;
+        let mut selector = ProfileSelector::new();
+        for (open, finish, expected) in [
+            ("✏ Edit", "Cancel", ProfileAction::None),
+            ("✏ Edit", "Save", ProfileAction::ProfileUpdated),
+            ("📋 Duplicate", "Duplicate", ProfileAction::ProfileCreated),
+            ("🗑 Delete", "Delete", ProfileAction::ProfileDeleted),
+            ("➕ New", "Cancel", ProfileAction::None),
+        ] {
+            click(&ctx, &mut selector, &mut config, &mut active, open);
+            selector.edit_profile_name.push('!');
+            let draft = selector.edit_profile_name.clone();
+            let target = selector.action_target_idx;
+            for other in ["➕ New", "📋 Duplicate", "✏ Edit", "🗑 Delete"] {
+                click(&ctx, &mut selector, &mut config, &mut active, other);
+                let open_dialogs = [
+                    selector.show_new_dialog,
+                    selector.show_duplicate_dialog,
+                    selector.show_edit_dialog,
+                    selector.show_delete_confirm,
+                ];
+                assert_eq!(open_dialogs.iter().filter(|open| **open).count(), 1);
+                assert_eq!(selector.edit_profile_name, draft);
+                assert_eq!(selector.action_target_idx, target);
+            }
+            let before = config.clone();
+            let action = click(&ctx, &mut selector, &mut config, &mut active, finish);
+            assert_eq!(action, expected);
+            assert_eq!(
+                config.profiles != before.profiles,
+                action != ProfileAction::None
+            );
+            assert!(!selector.dialog_open());
+        }
     }
 }

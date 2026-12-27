@@ -55,6 +55,10 @@ pub struct SharedState {
     /// An idle exit adds only these, so it never restores entries deleted from the file.
     pub(super) discovered_sources: HashSet<(String, SourceIdentity)>,
 
+    /// What the running daemon was started with, plus the moves it has reported since.
+    /// `None` until a child has received its configuration, and again once it is gone.
+    pub(super) applied_config: Option<DaemonConfig>,
+
     // IPC
     pub ipc_config_tx: Option<IpcSender<ConfigMessage>>,
     pub ipc_status_rx: Option<IpcReceiver<DaemonMessage>>,
@@ -65,6 +69,43 @@ pub struct SharedState {
     pub ipc_healthy: bool,
     pub last_heartbeat: Instant,
     pub missed_heartbeats: u32,
+}
+
+/// Build what a daemon started now would receive. With automatic position saving off, geometry
+/// saved in `disk` replaces unsaved moves, keeping current customizations and identities.
+fn startup_config(config: &Config, disk: Option<&Config>) -> Result<DaemonConfig> {
+    let mut profile = config
+        .get_active_profile()
+        .cloned()
+        .context("The selected profile no longer exists")?;
+    if !profile.thumbnail_auto_save_position
+        && let Some(saved) = disk.and_then(|disk| {
+            disk.profiles
+                .iter()
+                .find(|saved| saved.profile_name == profile.profile_name)
+        })
+    {
+        info!("Auto-save disabled: using explicit disk positions for daemon startup");
+        profile.restore_saved_thumbnail_spatial(saved);
+    }
+
+    // Profile switch shortcuts come from every profile.
+    let profile_hotkeys = config
+        .profiles
+        .iter()
+        .filter_map(|profile| {
+            let binding = profile.hotkey_profile_switch.clone()?;
+            Some((binding, profile.profile_name.clone()))
+        })
+        .collect();
+
+    Ok(DaemonConfig {
+        character_thumbnails: profile.character_thumbnails.clone(),
+        custom_source_thumbnails: profile.custom_source_thumbnails.clone(),
+        profile,
+        profile_hotkeys,
+        runtime_hidden: false,
+    })
 }
 
 impl SharedState {
@@ -127,6 +168,7 @@ impl SharedState {
             pending_position_save: false,
             spatial_dirty_profiles: HashSet::new(),
             discovered_sources: HashSet::new(),
+            applied_config: None,
 
             ipc_config_tx: None,
             ipc_status_rx: None,
@@ -142,58 +184,32 @@ impl SharedState {
     /// Send the daemon's startup configuration snapshot.
     ///
     /// Success means the snapshot was transmitted over an active IPC command channel.
-    pub fn send_initial_config_to_daemon(&self) -> Result<()> {
+    pub fn send_initial_config_to_daemon(&mut self) -> Result<()> {
         self.validate_config()?;
 
         let tx = self
             .ipc_config_tx
             .as_ref()
             .context("Daemon IPC command channel is unavailable")?;
-        let mut selected_profile = self
+        // Refresh and profile switching must not revive stale settings, so only geometry
+        // comes from disk. An unreadable file leaves the geometry in memory.
+        let disk = self
             .config
             .get_active_profile()
-            .cloned()
-            .context("The selected profile no longer exists")?;
+            .filter(|profile| !profile.thumbnail_auto_save_position)
+            .and_then(|_| Config::read_from(&self.config_path).ok());
+        let daemon_config = startup_config(&self.config, disk.as_ref())?;
 
-        // Restore saved geometry when auto-save is disabled, keeping current customizations
-        // and identities. Refresh and profile switching must not revive stale settings.
-        if !selected_profile.thumbnail_auto_save_position
-            && let Ok(disk_config) = Config::read_from(&self.config_path)
-            && let Some(disk_profile) = disk_config
-                .profiles
-                .iter()
-                .find(|p| p.profile_name == selected_profile.profile_name)
-        {
-            info!("Auto-save disabled: using explicit disk positions for daemon startup");
-            selected_profile.restore_saved_thumbnail_spatial(disk_profile);
-        }
-
-        let character_thumbnails = selected_profile.character_thumbnails.clone();
-        let custom_source_thumbnails = selected_profile.custom_source_thumbnails.clone();
-
-        // Build hotkeys for profile switching (requires looking at all profiles)
-        let mut profile_hotkeys = std::collections::HashMap::new();
-        for profile in &self.config.profiles {
-            if let Some(ref binding) = profile.hotkey_profile_switch {
-                profile_hotkeys.insert(binding.clone(), profile.profile_name.clone());
-            }
-        }
-
-        let daemon_config = DaemonConfig {
-            profile: selected_profile,
-            character_thumbnails,
-            custom_source_thumbnails,
-            profile_hotkeys,
-            runtime_hidden: false,
-        };
-
-        if let Err(e) = tx.send(ConfigMessage::InitialConfig(Box::new(daemon_config))) {
+        if let Err(e) = tx.send(ConfigMessage::InitialConfig(Box::new(
+            daemon_config.clone(),
+        ))) {
             error!(error = %e, "Failed to send initial config to daemon");
             return Err(anyhow::anyhow!(
                 "Failed to send initial config to daemon: {}",
                 e
             ));
         }
+        self.applied_config = Some(daemon_config);
 
         debug!("Sent initial config to daemon");
         Ok(())
@@ -492,6 +508,38 @@ impl SharedState {
         })
     }
 
+    /// Save a profile that was just created, edited or deleted. On failure the profile list and
+    /// selection go back to `previous`, so moves from the running daemon still reach the profile
+    /// it was started with.
+    pub fn commit_profile_change(&mut self, previous: Config, previous_idx: usize) -> Result<()> {
+        let Err(error) = self.save_config(SaveMode::Implicit) else {
+            return Ok(());
+        };
+        self.config = previous;
+        self.selected_profile_idx = previous_idx;
+
+        // A save can fail after the new file is in place, when its directory cannot be synced.
+        let profiles = |config: &Config| {
+            let names: Vec<_> = config
+                .profiles
+                .iter()
+                .map(|profile| profile.profile_name.clone())
+                .collect();
+            (config.global.selected_profile.clone(), names)
+        };
+        if Config::read_from(&self.config_path)
+            .is_ok_and(|disk| profiles(&disk) != profiles(&self.config))
+        {
+            return Err(error.context(
+                "The profiles in the file differ from the ones shown here; use Discard Changes to load the file",
+            ));
+        }
+        Err(error)
+    }
+
+    /// Reload the file, dropping unsaved edits and moves. The daemon restarts only if it is
+    /// running something other than what the file now describes; one that is still starting
+    /// picks up the reloaded configuration when it connects.
     pub fn discard_changes(&mut self) -> Result<()> {
         let config = self.read_config_for_reload()?;
         self.config = config;
@@ -515,6 +563,13 @@ impl SharedState {
             color: COLOR_ERROR,
         });
         info!("Configuration changes discarded");
+
+        if let Some(applied) = &self.applied_config
+            && startup_config(&self.config, None).ok().as_ref() != Some(applied)
+        {
+            info!("The daemon is running discarded settings - restarting it");
+            self.replace_daemon();
+        }
         Ok(())
     }
 
@@ -701,7 +756,7 @@ mod tests {
 
     #[test]
     fn send_initial_config_to_daemon_requires_command_channel() {
-        let state = SharedState::new(Config::default(), false);
+        let mut state = SharedState::new(Config::default(), false);
 
         let error = state.send_initial_config_to_daemon().unwrap_err();
 

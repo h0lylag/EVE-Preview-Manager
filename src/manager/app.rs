@@ -390,9 +390,13 @@ impl ManagerApp {
         behavior: &mut components::behavior_settings::BehaviorSettingsState,
         profile_selector: &mut ProfileSelector,
     ) {
+        let was_stopped = state.daemon.is_none();
         let (text, color) = match profile_selector.reload_config(state) {
             Ok(()) => {
-                state.reload_daemon_config();
+                // The reload restarts a running daemon if the restored settings differ.
+                if was_stopped {
+                    state.reload_daemon_config();
+                }
                 (
                     "Configuration restored and reloaded".to_string(),
                     COLOR_SUCCESS,
@@ -496,6 +500,11 @@ impl eframe::App for ManagerApp {
         let state = &mut *state_guard;
 
         let mut action = ProfileAction::None;
+        // The dialogs edit the profile list in place; keep it to undo a change that can't be saved.
+        let before_dialog = self
+            .profile_selector
+            .dialog_open()
+            .then(|| (state.config.clone(), state.selected_profile_idx));
 
         // Global Header Panel (Fixed at top)
         egui::Panel::top("global_header").show(root_ui, |ui| {
@@ -521,16 +530,20 @@ impl eframe::App for ManagerApp {
             ProfileAction::ProfileCreated
             | ProfileAction::ProfileDeleted
             | ProfileAction::ProfileUpdated => {
-                if action == ProfileAction::ProfileDeleted {
-                    state.profile_editors_reload_pending = true;
-                }
-                if let Err(err) = state.save_config(SaveMode::Implicit) {
+                let saved = match before_dialog {
+                    Some((config, idx)) => state.commit_profile_change(config, idx),
+                    None => state.save_config(SaveMode::Implicit),
+                };
+                if let Err(err) = saved {
                     error!(error = ?err, "Failed to save config after profile action");
                     state.status_message = Some(StatusMessage {
-                        text: format!("Save failed: {err}"),
+                        text: format!("Save failed: {err:#}"),
                         color: COLOR_ERROR,
                     });
                 } else {
+                    if action == ProfileAction::ProfileDeleted {
+                        state.profile_editors_reload_pending = true;
+                    }
                     state.reload_daemon_config();
                     #[cfg(target_os = "linux")]
                     self.update_signal.notify_one();
