@@ -102,8 +102,6 @@ fn startup_config(config: &Config, disk: Option<&Config>) -> Result<DaemonConfig
         .collect();
 
     Ok(DaemonConfig {
-        character_thumbnails: profile.character_thumbnails.clone(),
-        custom_source_thumbnails: profile.custom_source_thumbnails.clone(),
         profile,
         profile_hotkeys,
         runtime_hidden: false,
@@ -1172,11 +1170,6 @@ mod tests {
                 serde_json::to_value(&snapshot.profile).unwrap(),
                 serde_json::to_value(profile).unwrap()
             );
-            assert_eq!(snapshot.character_thumbnails, profile.character_thumbnails);
-            assert_eq!(
-                snapshot.custom_source_thumbnails,
-                profile.custom_source_thumbnails
-            );
             assert_eq!(serde_json::to_value(&state.config).unwrap(), memory);
         }
         assert_eq!(std::fs::read(&path).unwrap(), disk_bytes);
@@ -1199,11 +1192,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&snapshot.profile).unwrap(),
             serde_json::to_value(profile).unwrap()
-        );
-        assert_eq!(snapshot.character_thumbnails, profile.character_thumbnails);
-        assert_eq!(
-            snapshot.custom_source_thumbnails,
-            profile.custom_source_thumbnails
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
     }

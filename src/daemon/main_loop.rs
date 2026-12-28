@@ -234,7 +234,7 @@ fn initialize_state(
 
     let session_state = SessionState::new();
     debug!(
-        count = daemon_config.character_thumbnails.len(),
+        count = daemon_config.profile.character_thumbnails.len(),
         "Loaded EVE character positions from config"
     );
 
@@ -1124,8 +1124,6 @@ mod tests {
             ..Profile::default()
         };
         let config = DaemonConfig {
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile,
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
@@ -1421,8 +1419,6 @@ mod tests {
         };
         let mut config = DaemonConfig {
             profile,
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         };
@@ -1480,8 +1476,6 @@ mod tests {
         let cycle = CycleState::new(profile.cycle_groups.clone());
         let config = DaemonConfig {
             profile,
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         };
@@ -2041,8 +2035,6 @@ mod tests {
             let group = profile.cycle_groups[0].name.clone();
             let config = DaemonConfig {
                 profile,
-                character_thumbnails: HashMap::new(),
-                custom_source_thumbnails: HashMap::new(),
                 profile_hotkeys: HashMap::new(),
                 runtime_hidden: false,
             };
@@ -2459,8 +2451,6 @@ mod tests {
                     hotkey_require_eve_focus: true,
                     ..Profile::default()
                 },
-                character_thumbnails: HashMap::new(),
-                custom_source_thumbnails: HashMap::new(),
                 profile_hotkeys: HashMap::new(),
                 runtime_hidden: false,
             };

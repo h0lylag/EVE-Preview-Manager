@@ -12,10 +12,9 @@ use super::super::group_drag::{
 };
 use super::super::snapping::{self, Rect};
 use super::super::thumbnail::Thumbnail;
-use super::upsert_spatial_settings;
 use crate::common::constants::mouse;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
-use crate::common::types::{Dimensions, Position, SourceIdentity};
+use crate::common::types::{Position, SourceIdentity};
 
 fn source_window_for_pointer(
     ctx: &EventContext<'_, '_>,
@@ -92,57 +91,20 @@ fn start_group_drag(ctx: &mut EventContext<'_, '_>, anchor: Window, pointer_star
 }
 
 fn commit_thumbnail_positions(ctx: &mut EventContext<'_, '_>, source_windows: &[Window]) {
-    struct Snapshot {
-        source_window: Window,
-        source: Option<SourceIdentity>,
-        position: Position,
-        dimensions: Dimensions,
-    }
-
-    let snapshots = source_windows
-        .iter()
-        .filter_map(|source_window| {
-            ctx.eve_clients
-                .get(source_window)
-                .map(|thumbnail| Snapshot {
-                    source_window: *source_window,
-                    source: thumbnail.effective_source_identity(),
-                    position: thumbnail.current_position,
-                    dimensions: thumbnail.dimensions,
-                })
-        })
-        .collect::<Vec<_>>();
-
-    let mut updates = Vec::with_capacity(snapshots.len());
-    for snapshot in snapshots {
-        ctx.session_state.update_window_position(
-            snapshot.source_window,
-            snapshot.position.x,
-            snapshot.position.y,
-        );
-
-        let Some(source) = snapshot.source else {
+    let mut updates = Vec::with_capacity(source_windows.len());
+    for window in source_windows {
+        let Some(thumbnail) = ctx.eve_clients.get(window) else {
             continue;
         };
-
-        let settings = crate::common::types::CharacterSettings::new(
-            snapshot.position.x,
-            snapshot.position.y,
-            snapshot.dimensions.width,
-            snapshot.dimensions.height,
-        );
-        let target = if source.kind.is_custom() {
-            &mut ctx.daemon_config.custom_source_thumbnails
-        } else {
-            &mut ctx.daemon_config.character_thumbnails
-        };
-        upsert_spatial_settings(target, &source.name, settings);
-
-        updates.push(ThumbnailSpatialUpdate::new(
-            source,
-            snapshot.position,
-            snapshot.dimensions,
-        ));
+        let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
+        ctx.session_state
+            .update_window_position(*window, position.x, position.y);
+        if let Some(source) = thumbnail.effective_source_identity() {
+            ctx.daemon_config
+                .profile
+                .update_thumbnail_spatial(&source, position, size);
+            updates.push(ThumbnailSpatialUpdate::new(source, position, size));
+        }
     }
 
     if !updates.is_empty() {

@@ -258,7 +258,11 @@ impl SharedState {
                 );
             }
             if let Some(applied) = &mut self.applied_config {
-                applied.record_spatial(&update.source, update.position, update.dimensions);
+                applied.profile.update_thumbnail_spatial(
+                    &update.source,
+                    update.position,
+                    update.dimensions,
+                );
             }
         }
         changed

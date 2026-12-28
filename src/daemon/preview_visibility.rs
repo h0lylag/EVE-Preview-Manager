@@ -105,8 +105,6 @@ mod tests {
     fn config() -> DaemonConfig {
         DaemonConfig {
             profile: Profile::default(),
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         }

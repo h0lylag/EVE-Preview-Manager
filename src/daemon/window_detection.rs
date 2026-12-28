@@ -10,7 +10,7 @@ use x11rb::protocol::xproto::*;
 
 use crate::common::constants;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
-use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind};
+use crate::common::types::{Dimensions, Position, SourceIdentity, SourceKind};
 use crate::config::DaemonConfig;
 use crate::config::DisplayConfig;
 use crate::config::profile::CustomWindowRule;
@@ -19,7 +19,6 @@ use crate::x11::{
 };
 use std::collections::HashMap;
 
-use super::handlers::upsert_spatial_settings;
 use super::preview_visibility::VisibilityContext;
 use super::session_state::SessionState;
 use super::source_registry::{SourceRegistry, TrackedSource};
@@ -349,23 +348,9 @@ pub fn check_and_create_window<'a>(
         character_name.as_str()
     };
 
-    // Get saved position and dimensions
-    // Determine which map to query based on identity type
-    let settings_map = if identity.is_eve() {
-        &daemon_config.character_thumbnails
-    } else {
-        &daemon_config.custom_source_thumbnails
-    };
-
-    let profile_map = if identity.is_eve() {
-        &daemon_config.profile.character_thumbnails
-    } else {
-        &daemon_config.profile.custom_source_thumbnails
-    };
-
-    let runtime_settings = settings_map.get(effective_character_name);
-    let profile_settings = profile_map.get(effective_character_name);
-    let session_position = if runtime_settings.is_none() && profile_settings.is_none() {
+    let source = SourceIdentity::new(identity.kind, effective_character_name.to_string());
+    let saved = daemon_config.profile.thumbnail_settings(&source);
+    let session_position = if saved.is_none() {
         state.get_position(
             &character_name,
             window,
@@ -376,8 +361,7 @@ pub fn check_and_create_window<'a>(
         None
     };
     let position = daemon_config.resolve_initial_thumbnail_position(
-        runtime_settings,
-        profile_settings,
+        saved,
         session_position,
         source_window_position(ctx, window),
     );
@@ -393,13 +377,8 @@ pub fn check_and_create_window<'a>(
         return Ok(None);
     }
 
-    // Determine effective settings for dimensions and mode
-    let effective_settings = settings_map
-        .get(effective_character_name)
-        .or_else(|| profile_map.get(effective_character_name));
-
     // Get dimensions: From settings, OR from Rule (if custom), OR default
-    let (dimensions, preview_mode) = if let Some(settings) = effective_settings {
+    let (dimensions, preview_mode) = if let Some(settings) = saved {
         // Use saved settings, but let Custom Rule override dimensions if present
         let dims = if let Some(rule) = &identity.rule {
             Dimensions::new(rule.default_width, rule.default_height)
@@ -485,22 +464,6 @@ pub fn check_and_create_window<'a>(
     creation.map(Some)
 }
 
-/// True when neither the profile nor this daemon run has settings for `source` yet.
-fn is_new_source(daemon_config: &DaemonConfig, source: &SourceIdentity) -> bool {
-    let (runtime, saved) = if source.kind.is_custom() {
-        (
-            &daemon_config.custom_source_thumbnails,
-            &daemon_config.profile.custom_source_thumbnails,
-        )
-    } else {
-        (
-            &daemon_config.character_thumbnails,
-            &daemon_config.profile.character_thumbnails,
-        )
-    };
-    !runtime.contains_key(&source.name) && !saved.contains_key(&source.name)
-}
-
 /// Tell the Manager about a source it has no settings for, so it can be configured.
 fn publish_new_source(status_tx: &IpcSender<DaemonMessage>, update: ThumbnailSpatialUpdate) {
     let name = update.source.name.clone();
@@ -520,34 +483,20 @@ pub(super) fn discover_without_preview(
     source: SourceIdentity,
     status_tx: &IpcSender<DaemonMessage>,
 ) {
-    if source.name.is_empty() || !is_new_source(daemon_config, &source) {
+    if source.name.is_empty() || daemon_config.profile.thumbnail_settings(&source).is_some() {
         return;
     }
     let size = daemon_config.default_thumbnail_size();
     let position = daemon_config
         .fallback_new_thumbnail_position(source_window_position(ctx, window))
         .unwrap_or_default();
-    record_geometry(daemon_config, &source, position, size);
+    daemon_config
+        .profile
+        .update_thumbnail_spatial(&source, position, size);
     publish_new_source(
         status_tx,
         ThumbnailSpatialUpdate::new(source, position, size),
     );
-}
-
-/// Keep this run's geometry of a source, leaving its other settings alone.
-fn record_geometry(
-    daemon_config: &mut DaemonConfig,
-    source: &SourceIdentity,
-    position: Position,
-    size: Dimensions,
-) {
-    let map = if source.kind.is_custom() {
-        &mut daemon_config.custom_source_thumbnails
-    } else {
-        &mut daemon_config.character_thumbnails
-    };
-    let settings = CharacterSettings::new(position.x, position.y, size.width, size.height);
-    upsert_spatial_settings(map, &source.name, settings);
 }
 
 // Initial scan for existing EVE clients and custom sources to populate thumbnails.
@@ -623,10 +572,10 @@ pub fn scan_eve_windows<'a>(
                         if !effective_character_name.is_empty() {
                             let source =
                                 SourceIdentity::new(eve.source_kind(), effective_character_name);
-                            // Decide before recording this run's geometry below.
-                            let is_new = is_new_source(daemon_config, &source);
+                            let profile = &mut daemon_config.profile;
+                            let is_new = profile.thumbnail_settings(&source).is_none();
                             let position = Position::new(geom.x, geom.y);
-                            record_geometry(daemon_config, &source, position, eve.dimensions);
+                            profile.update_thumbnail_spatial(&source, position, eve.dimensions);
                             if is_new {
                                 publish_new_source(
                                     status_tx,
@@ -806,8 +755,6 @@ mod tests {
                 thumbnail_opacity: opacity,
                 ..Profile::default()
             },
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         };
@@ -1908,7 +1855,6 @@ mod tests {
                 },
             );
         }
-        config.character_thumbnails = config.profile.character_thumbnails.clone();
 
         with_x11(|ctx| {
             // Real damage is subscribed, but no damage event is dispatched in this test.
@@ -2873,8 +2819,6 @@ mod tests {
                     let json = serde_json::to_vec(&profile).unwrap();
                     let profile: Profile = serde_json::from_slice(&json).unwrap();
                     DaemonConfig {
-                        character_thumbnails: profile.character_thumbnails.clone(),
-                        custom_source_thumbnails: profile.custom_source_thumbnails.clone(),
                         profile,
                         profile_hotkeys: HashMap::new(),
                         runtime_hidden: false,
@@ -3041,8 +2985,6 @@ mod tests {
                             ("EVE - Review", "eve")
                         };
                         let config = DaemonConfig {
-                            character_thumbnails: profile.character_thumbnails.clone(),
-                            custom_source_thumbnails: profile.custom_source_thumbnails.clone(),
                             profile,
                             profile_hotkeys: HashMap::new(),
                             runtime_hidden: false,
@@ -3184,8 +3126,6 @@ mod tests {
             .unwrap(),
         );
         DaemonConfig {
-            character_thumbnails: profile.character_thumbnails.clone(),
-            custom_source_thumbnails: profile.custom_source_thumbnails.clone(),
             profile,
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
@@ -3597,8 +3537,6 @@ mod tests {
                 ],
                 ..Profile::default()
             },
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         }
@@ -4553,7 +4491,7 @@ mod tests {
                         expected.push(("B".to_string(), (500 + moved, 100)));
                     }
                     assert_eq!(saved, expected, "moved {moved}, {released_first} first");
-                    let recorded = &events.daemon_config.character_thumbnails["A"];
+                    let recorded = &events.daemon_config.profile.character_thumbnails["A"];
                     assert_eq!((recorded.x, recorded.y), (300 + moved, 320));
                     assert_eq!(positions(events, sources)[0], (300 + moved, 320));
                     assert!(activation_requests(events.app_ctx).is_empty());
@@ -5046,7 +4984,7 @@ mod tests {
                     assert!(!events.eve_clients[&source].input_state.dragging);
                     assert!(!events.group_drag_state.is_active());
                     assert_eq!(
-                        events.daemon_config.character_thumbnails["Bob"].position(),
+                        events.daemon_config.profile.character_thumbnails["Bob"].position(),
                         crate::common::types::Position::new(100, 100)
                     );
                     // Alice's saved position still takes precedence after Bob's drag is cancelled.
@@ -5240,8 +5178,7 @@ mod tests {
                 config
                     .profile
                     .character_thumbnails
-                    .insert("Known".into(), known.clone());
-                config.character_thumbnails.insert("Known".into(), known);
+                    .insert("Known".into(), known);
                 with_config(ctx, config, |events, rx| {
                     let alice = window(ctx, "EVE - Alice", "eve");
                     let known = window(ctx, "EVE - Known", "eve");
@@ -5312,7 +5249,10 @@ mod tests {
                 config.profile.thumbnail_enabled = enabled;
                 config.profile.thumbnail_preserve_position_on_swap = false;
                 let known = CharacterSettings::new(40, 50, 160, 100);
-                config.character_thumbnails.insert("Known".into(), known);
+                config
+                    .profile
+                    .character_thumbnails
+                    .insert("Known".into(), known);
                 with_config(ctx, config, |events, rx| {
                     let framed = |title: &str| {
                         let source = window(ctx, title, "eve");
@@ -5331,7 +5271,7 @@ mod tests {
                         }
                     }
                     let position = |name: &str, events: &EventContext<'_, '_>| {
-                        let settings = &events.daemon_config.character_thumbnails[name];
+                        let settings = &events.daemon_config.profile.character_thumbnails[name];
                         (settings.x, settings.y)
                     };
                     let what = format!("enabled={enabled} at_startup={at_startup}");
@@ -5712,7 +5652,7 @@ mod tests {
                     handle_event(events, create_event(ctx, eve)).unwrap();
                     handle_event(events, create_event(ctx, custom)).unwrap();
                     drain_messages(rx);
-                    let pilot = events.daemon_config.character_thumbnails["Pilot"].clone();
+                    let pilot = events.daemon_config.profile.character_thumbnails["Pilot"].clone();
                     events
                         .eve_clients
                         .get_mut(&custom)
@@ -5735,7 +5675,7 @@ mod tests {
                     let preview = &events.eve_clients[&custom];
                     assert_eq!(preview.source_kind(), SourceKind::Custom);
                     assert_eq!(preview.character_name, alias);
-                    let saved = &events.daemon_config.character_thumbnails;
+                    let saved = &events.daemon_config.profile.character_thumbnails;
                     assert!(!saved.contains_key("Impostor") && !saved.contains_key("YouTube"));
                     assert_eq!((saved["Pilot"].x, saved["Pilot"].y), (pilot.x, pilot.y));
                     assert_eq!(events.sources.remembered_character(custom), None);
@@ -5770,7 +5710,7 @@ mod tests {
                 let preview = &events.eve_clients[&eve];
                 assert_eq!(preview.source_kind(), SourceKind::Eve);
                 assert_eq!(preview.character_name, "Pilot");
-                let custom = &events.daemon_config.custom_source_thumbnails;
+                let custom = &events.daemon_config.profile.custom_source_thumbnails;
                 assert!(!custom.contains_key("Pilot") && !custom.contains_key("YouTube"));
             });
         });
@@ -5800,6 +5740,7 @@ mod tests {
                 assert!(
                     events
                         .daemon_config
+                        .profile
                         .character_thumbnails
                         .contains_key("Other")
                 );
@@ -5853,6 +5794,7 @@ mod tests {
                 assert!(
                     !events
                         .daemon_config
+                        .profile
                         .character_thumbnails
                         .contains_key("Impostor")
                 );
@@ -5873,7 +5815,6 @@ mod tests {
             ..CharacterSettings::new(700, 50, bob.0, bob.1)
         };
         thumbnails.insert("Bob".into(), bob);
-        config.character_thumbnails = thumbnails.clone();
         config
     }
 
@@ -6093,7 +6034,7 @@ mod tests {
                     events.sources.get(custom),
                     Some(&TrackedSource::custom("YouTube"))
                 );
-                assert!(events.daemon_config.character_thumbnails.is_empty());
+                assert!(events.daemon_config.profile.character_thumbnails.is_empty());
             });
         });
     }

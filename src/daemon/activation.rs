@@ -837,8 +837,6 @@ mod display_tests {
             vec![CycleSlot::Eve("Alice".into()), CycleSlot::Eve("Bob".into())];
         let mut config = DaemonConfig {
             profile,
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         };

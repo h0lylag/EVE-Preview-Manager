@@ -117,8 +117,6 @@ mod tests {
 
         let config = DaemonConfig {
             profile,
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys,
             runtime_hidden: false,
         };
@@ -245,8 +243,6 @@ mod tests {
                         thumbnail_opacity: 73,
                         ..Profile::default()
                     },
-                    character_thumbnails: HashMap::new(),
-                    custom_source_thumbnails: HashMap::new(),
                     profile_hotkeys: HashMap::new(),
                     runtime_hidden: false,
                 };

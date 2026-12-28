@@ -53,10 +53,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct DaemonConfig {
     pub profile: crate::config::profile::Profile,
-    /// Runtime overrides (position/dimensions) distinct from persisting profile.
-    pub character_thumbnails: HashMap<String, CharacterSettings>,
-    /// Active custom source settings
-    pub custom_source_thumbnails: HashMap<String, CharacterSettings>,
     /// Flattened map of hotkey bindings to profile names
     pub profile_hotkeys: HashMap<crate::config::HotkeyBinding, String>,
     // Ephemeral state: used to temporarily hide previews via hotkey
@@ -64,31 +60,6 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
-    /// Bring the Manager's copy of this configuration up to date with a move the daemon reported.
-    pub(crate) fn record_spatial(
-        &mut self,
-        source: &SourceIdentity,
-        position: Position,
-        dimensions: Dimensions,
-    ) {
-        self.profile
-            .update_thumbnail_spatial(source, position, dimensions);
-        let (updated, live) = if source.kind.is_custom() {
-            (
-                &self.profile.custom_source_thumbnails,
-                &mut self.custom_source_thumbnails,
-            )
-        } else {
-            (
-                &self.profile.character_thumbnails,
-                &mut self.character_thumbnails,
-            )
-        };
-        if let Some(settings) = updated.get(&source.name) {
-            live.insert(source.name.clone(), settings.clone());
-        }
-    }
-
     /// Get default thumbnail dimensions from profile settings
     pub fn default_thumbnail_size(&self) -> Dimensions {
         Dimensions::new(
@@ -131,14 +102,12 @@ impl DaemonConfig {
     /// Resolve initial placement for a preview that may have saved, session, or fallback position.
     pub fn resolve_initial_thumbnail_position(
         &self,
-        runtime_settings: Option<&CharacterSettings>,
-        profile_settings: Option<&CharacterSettings>,
+        saved: Option<&CharacterSettings>,
         session_position: Option<Position>,
         source_position: Option<Position>,
     ) -> Option<Position> {
-        runtime_settings
+        saved
             .map(CharacterSettings::position)
-            .or_else(|| profile_settings.map(CharacterSettings::position))
             .or(session_position)
             .or_else(|| self.fallback_new_thumbnail_position(source_position))
     }
@@ -272,31 +241,15 @@ impl DaemonConfig {
         info!(old = %old_name, new = %new_name, "Character change");
 
         if !old_name.is_empty() {
-            let mut settings = self
-                .character_thumbnails
-                .get(old_name)
-                .cloned()
-                .unwrap_or_else(|| {
-                    CharacterSettings::new(
-                        current_position.x,
-                        current_position.y,
-                        current_width,
-                        current_height,
-                    )
-                });
-
-            // Update session state (position) while preserving user customization (style/mode).
-            settings.x = current_position.x;
-            settings.y = current_position.y;
-            settings.dimensions =
-                crate::common::types::Dimensions::new(current_width, current_height);
-
-            self.character_thumbnails
-                .insert(old_name.to_string(), settings);
+            self.profile.update_thumbnail_spatial(
+                &SourceIdentity::eve(old_name),
+                current_position,
+                Dimensions::new(current_width, current_height),
+            );
         }
 
         if !new_name.is_empty()
-            && let Some(settings) = self.character_thumbnails.get(new_name)
+            && let Some(settings) = self.profile.character_thumbnails.get(new_name)
         {
             info!(
                 character = %new_name,
@@ -378,8 +331,6 @@ mod tests {
                 hotkey_toggle_previews: None,
                 client_minimize_show_overlay: false,
             },
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         }
@@ -479,20 +430,21 @@ mod tests {
         let mut sent = CharacterSettings::new(500, 600, 240, 135);
         sent.override_text_color = Some("#FF112233".into());
         state
+            .profile
             .character_thumbnails
             .insert("NewChar".to_string(), sent.clone());
 
         let current_pos = Position::new(100, 200);
         let result = state.handle_character_change("OldChar", "NewChar", current_pos, 480, 270);
 
-        let old_settings = state.character_thumbnails.get("OldChar").unwrap();
+        let old_settings = state.profile.character_thumbnails.get("OldChar").unwrap();
         assert_eq!(old_settings.x, 100);
         assert_eq!(old_settings.y, 200);
         assert_eq!(old_settings.dimensions.width, 480);
         assert_eq!(old_settings.dimensions.height, 270);
 
         assert_eq!(result.unwrap(), sent);
-        assert_eq!(state.character_thumbnails["NewChar"], sent);
+        assert_eq!(state.profile.character_thumbnails["NewChar"], sent);
     }
 
     #[test]
@@ -502,7 +454,11 @@ mod tests {
         let current_pos = Position::new(300, 400);
         let result = state.handle_character_change("LoggingOut", "", current_pos, 480, 270);
 
-        let settings = state.character_thumbnails.get("LoggingOut").unwrap();
+        let settings = state
+            .profile
+            .character_thumbnails
+            .get("LoggingOut")
+            .unwrap();
         assert_eq!(settings.x, 300);
         assert_eq!(settings.y, 400);
         assert_eq!(settings.dimensions.width, 480);
@@ -561,7 +517,6 @@ mod tests {
 
         let position = state.resolve_initial_thumbnail_position(
             Some(&saved),
-            None,
             Some(Position::new(300, 400)),
             Some(Position::new(100, 200)),
         );
@@ -577,7 +532,6 @@ mod tests {
 
         let position = state.resolve_initial_thumbnail_position(
             None,
-            None,
             Some(Position::new(300, 400)),
             Some(Position::new(100, 200)),
         );
@@ -591,18 +545,10 @@ mod tests {
         state.profile.thumbnail_default_position_enabled = true;
         state.profile.thumbnail_default_position = Position::new(42, 84);
 
-        let first = state.resolve_initial_thumbnail_position(
-            None,
-            None,
-            None,
-            Some(Position::new(100, 200)),
-        );
-        let second = state.resolve_initial_thumbnail_position(
-            None,
-            None,
-            None,
-            Some(Position::new(900, 1000)),
-        );
+        let first =
+            state.resolve_initial_thumbnail_position(None, None, Some(Position::new(100, 200)));
+        let second =
+            state.resolve_initial_thumbnail_position(None, None, Some(Position::new(900, 1000)));
 
         assert_eq!(first, Some(Position::new(42, 84)));
         assert_eq!(second, Some(Position::new(42, 84)));
@@ -614,10 +560,10 @@ mod tests {
 
         // 1. Verify handle_character_change doesn't insert empty old_name
         let _ = state.handle_character_change("", "NewChar", Position::new(0, 0), 100, 100);
-        assert!(!state.character_thumbnails.contains_key(""));
+        assert!(!state.profile.character_thumbnails.contains_key(""));
 
         // 2. Verify it doesn't try to look up empty new_name
         let _ = state.handle_character_change("OldChar", "", Position::new(0, 0), 100, 100);
-        assert!(!state.character_thumbnails.contains_key(""));
+        assert!(!state.profile.character_thumbnails.contains_key(""));
     }
 }

@@ -12,7 +12,6 @@ use super::super::dispatcher::EventContext;
 use super::super::source_registry::{SourceRegistry, TrackedSource};
 use super::super::thumbnail::Thumbnail;
 use super::super::window_detection::{discover_without_preview, source_window_position};
-use super::upsert_spatial_settings;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::{
     CharacterSettings, Position, SourceIdentity, SourceKind, ThumbnailState,
@@ -268,34 +267,14 @@ pub fn process_detected_window(
                 Ok(geom) => {
                     let effective_character_name = thumbnail.effective_character_name().to_string();
                     if !effective_character_name.is_empty() {
-                        let settings = crate::common::types::CharacterSettings::new(
-                            geom.x,
-                            geom.y,
-                            thumbnail.dimensions.width,
-                            thumbnail.dimensions.height,
-                        );
-
-                        // Update geometry while preserving saved per-source settings such as
-                        // preview mode and style overrides.
-                        if identity.is_eve() {
-                            upsert_spatial_settings(
-                                &mut ctx.daemon_config.character_thumbnails,
-                                &effective_character_name,
-                                settings.clone(),
-                            );
-                        } else {
-                            upsert_spatial_settings(
-                                &mut ctx.daemon_config.custom_source_thumbnails,
-                                &effective_character_name,
-                                settings.clone(),
-                            );
-                        }
-
-                        let update = ThumbnailSpatialUpdate::new(
-                            SourceIdentity::new(identity.kind, effective_character_name.clone()),
-                            Position::new(settings.x, settings.y),
-                            settings.dimensions,
-                        );
+                        let source =
+                            SourceIdentity::new(identity.kind, effective_character_name.clone());
+                        let position = Position::new(geom.x, geom.y);
+                        let size = thumbnail.dimensions;
+                        ctx.daemon_config
+                            .profile
+                            .update_thumbnail_spatial(&source, position, size);
+                        let update = ThumbnailSpatialUpdate::new(source, position, size);
                         let _ = ctx.status_tx.send(DaemonMessage::PositionsChanged {
                             updates: vec![update],
                         });
@@ -472,69 +451,14 @@ fn refresh_tracked_window(
 
         let effective_character_name = thumbnail.effective_character_name().to_string();
         if !effective_character_name.is_empty() {
-            let mut settings = if identity.is_eve() {
-                ctx.daemon_config
-                    .character_thumbnails
-                    .get(&effective_character_name)
-                    .or_else(|| {
-                        ctx.daemon_config
-                            .profile
-                            .character_thumbnails
-                            .get(&effective_character_name)
-                    })
-                    .cloned()
-            } else {
-                ctx.daemon_config
-                    .custom_source_thumbnails
-                    .get(&effective_character_name)
-                    .or_else(|| {
-                        ctx.daemon_config
-                            .profile
-                            .custom_source_thumbnails
-                            .get(&effective_character_name)
-                    })
-                    .cloned()
-            }
-            .or_else(|| {
-                ctx.display_config
-                    .settings_for(identity.kind, &effective_character_name)
-                    .cloned()
-            })
-            .unwrap_or_else(|| {
-                let mut settings = CharacterSettings::new(
-                    thumbnail.current_position.x,
-                    thumbnail.current_position.y,
-                    thumbnail.dimensions.width,
-                    thumbnail.dimensions.height,
-                );
-                settings.preview_mode = thumbnail.preview_mode.clone();
-                settings
-            });
-
-            settings.x = thumbnail.current_position.x;
-            settings.y = thumbnail.current_position.y;
-            settings.dimensions = thumbnail.dimensions;
-
-            let changed = if identity.is_eve() {
-                upsert_spatial_settings(
-                    &mut ctx.daemon_config.character_thumbnails,
-                    &effective_character_name,
-                    settings.clone(),
-                )
-            } else {
-                upsert_spatial_settings(
-                    &mut ctx.daemon_config.custom_source_thumbnails,
-                    &effective_character_name,
-                    settings.clone(),
-                )
-            };
-
-            if changed {
-                position_changed = Some(ThumbnailSpatialUpdate::new(
-                    SourceIdentity::new(identity.kind, effective_character_name),
-                    Position::new(settings.x, settings.y),
-                    settings.dimensions,
-                ));
+            let source = SourceIdentity::new(identity.kind, effective_character_name);
+            let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
+            if ctx
+                .daemon_config
+                .profile
+                .update_thumbnail_spatial(&source, position, size)
+            {
+                position_changed = Some(ThumbnailSpatialUpdate::new(source, position, size));
             }
         }
 
@@ -795,37 +719,23 @@ fn apply_eve_rename(
                 .daemon_config
                 .resolve_initial_thumbnail_position(
                     None,
-                    None,
                     session_position,
                     source_window_position(ctx.app_ctx, thumbnail.src()),
                 )
                 .context("Failed to locate the source window to place its preview")?;
-            let settings = crate::common::types::CharacterSettings::new(
-                default_position.x,
-                default_position.y,
-                thumbnail.dimensions.width,
-                thumbnail.dimensions.height,
-            );
-
+            let source = SourceIdentity::eve(new_character_name);
+            let (position, size) = (default_position, thumbnail.dimensions);
             ctx.daemon_config
-                .character_thumbnails
-                .insert(new_character_name.to_string(), settings.clone());
-
+                .profile
+                .update_thumbnail_spatial(&source, position, size);
             let _ = ctx.status_tx.send(DaemonMessage::CharacterDetected {
                 name: new_character_name.to_string(),
                 is_custom: false,
             });
-
-            let update = ThumbnailSpatialUpdate::new(
-                SourceIdentity::eve(new_character_name),
-                Position::new(settings.x, settings.y),
-                settings.dimensions,
-            );
             let _ = ctx.status_tx.send(DaemonMessage::PositionsChanged {
-                updates: vec![update],
+                updates: vec![ThumbnailSpatialUpdate::new(source, position, size)],
             });
-
-            settings
+            CharacterSettings::new(position.x, position.y, size.width, size.height)
         };
         settings.dimensions = ctx
             .daemon_config
@@ -901,8 +811,6 @@ mod tests {
             let font = FontRenderer::resolve_from_config(&conn, "sans-serif", 12.0).unwrap();
             let mut config = DaemonConfig {
                 profile: Profile::default(),
-                character_thumbnails: HashMap::new(),
-                custom_source_thumbnails: HashMap::new(),
                 profile_hotkeys: HashMap::new(),
                 runtime_hidden: false,
             };
