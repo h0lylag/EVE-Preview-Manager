@@ -94,7 +94,7 @@ impl ksni::Tray for AppTray {
                     .iter()
                     .map(|p| p.profile_name.clone())
                     .collect();
-                let idx = state.selected_profile_idx;
+                let idx = state.config.active_profile_idx();
                 (idx, profile_names)
             } else {
                 (0, vec!["default".to_string()])
@@ -248,7 +248,7 @@ mod tests {
             let mut state = state.lock().unwrap();
             assert_eq!(state.config.global.selected_profile, expected);
             assert_eq!(
-                state.config.profiles[state.selected_profile_idx].profile_name,
+                state.config.profiles[state.config.active_profile_idx()].profile_name,
                 expected
             );
             state.stop_daemon().unwrap();

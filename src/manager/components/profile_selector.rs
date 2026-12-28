@@ -1,84 +1,129 @@
 use crate::common::constants::manager_ui::*;
-use crate::config::profile::{Config, Profile};
-use crate::manager::state::SharedState;
+use crate::config::profile::Config;
+use crate::manager::state::{ProfileChange, ProfileDetails, SharedState};
 use eframe::egui;
 
+#[derive(Default)]
 pub struct ProfileSelector {
-    edit_profile_name: String,
-    edit_profile_desc: String,
-    show_new_dialog: bool,
-    show_duplicate_dialog: bool,
-    show_delete_confirm: bool,
-    show_edit_dialog: bool,
+    /// The profile chosen in the list, which is not active until it is loaded. The buttons act
+    /// on it.
     pending_profile_idx: Option<usize>,
-    /// Index of the profile we are performing an action on (Edit/Duplicate/Delete)
-    /// This might be different from selected_idx (active profile) if user is editing a non-active profile
-    action_target_idx: Option<usize>,
+    dialog: Option<Dialog>,
+}
+
+/// The open dialog, with the profile it is about and the text fields.
+#[derive(Debug, PartialEq)]
+enum Dialog {
+    New(ProfileDetails),
+    Duplicate(usize, ProfileDetails),
+    Edit(usize, ProfileDetails),
+    Delete(usize),
+}
+
+impl Dialog {
+    /// Whether the profile it is about can still be changed as it says.
+    fn is_possible(&self, config: &Config) -> bool {
+        match self {
+            Self::New(_) => true,
+            Self::Duplicate(idx, _) | Self::Edit(idx, _) => *idx < config.profiles.len(),
+            Self::Delete(idx) => *idx < config.profiles.len() && config.profiles.len() > 1,
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::New(_) => "New Profile",
+            Self::Duplicate(..) => "Duplicate Profile",
+            Self::Edit(..) => "Edit Profile",
+            Self::Delete(_) => "Confirm Delete",
+        }
+    }
+
+    fn confirm_label(&self) -> &'static str {
+        match self {
+            Self::New(_) => "Create",
+            Self::Duplicate(..) => "Duplicate",
+            Self::Edit(..) => "Save",
+            Self::Delete(_) => "Delete",
+        }
+    }
+
+    /// Render what to confirm, and return what confirming it does.
+    fn contents(&mut self, ui: &mut egui::Ui, config: &Config) -> Option<ProfileChange> {
+        match self {
+            Self::New(details) => details_ui(ui, config, None, details).map(ProfileChange::Create),
+            Self::Duplicate(idx, details) => details_ui(ui, config, None, details)
+                .map(|details| ProfileChange::Duplicate(*idx, details)),
+            Self::Edit(idx, details) => details_ui(ui, config, Some(*idx), details)
+                .map(|details| ProfileChange::Edit(*idx, details)),
+            Self::Delete(idx) => {
+                let name = &config.profiles[*idx].profile_name;
+                ui.label(format!("Delete profile '{name}'?"));
+                ui.colored_label(egui::Color32::from_rgb(200, 0, 0), "This cannot be undone!");
+                Some(ProfileChange::Delete(*idx))
+            }
+        }
+    }
+}
+
+/// Edit the name and description of the profile at `idx`, or of a new one. Returns them if the
+/// name can be used.
+fn details_ui(
+    ui: &mut egui::Ui,
+    config: &Config,
+    idx: Option<usize>,
+    details: &mut ProfileDetails,
+) -> Option<ProfileDetails> {
+    ui.label("Profile Name:");
+    ui.text_edit_singleline(&mut details.name);
+    let name = config.validate_profile_name(idx, &details.name);
+    if let Err(err) = &name
+        && !details.name.is_empty()
+    {
+        ui.colored_label(egui::Color32::RED, err);
+    }
+
+    ui.label("Description (optional):");
+    ui.text_edit_singleline(&mut details.description);
+
+    Some(ProfileDetails {
+        name: name.ok()?,
+        description: details.description.clone(),
+    })
 }
 
 impl ProfileSelector {
-    pub fn new() -> Self {
-        Self {
-            edit_profile_name: String::new(),
-            edit_profile_desc: String::new(),
-            show_new_dialog: false,
-            show_duplicate_dialog: false,
-            show_delete_confirm: false,
-            show_edit_dialog: false,
-            pending_profile_idx: None,
-            action_target_idx: None,
-        }
-    }
-
     /// Replace config and its profile UI state together, only after a successful read.
     pub fn reload_config(&mut self, state: &mut SharedState) -> anyhow::Result<()> {
         state.discard_changes()?;
-        *self = Self::new();
+        *self = Self::default();
         Ok(())
     }
 
-    /// Whether a dialog that can change the profile list is open.
-    pub fn dialog_open(&self) -> bool {
-        self.show_new_dialog
-            || self.show_duplicate_dialog
-            || self.show_edit_dialog
-            || self.show_delete_confirm
-    }
-
-    fn display_index(&mut self, config: &Config, selected_idx: usize) -> Option<usize> {
-        if self
+    /// The profile that the list shows: the one chosen in it, or else the active one.
+    fn displayed_idx(&mut self, config: &Config) -> Option<usize> {
+        let active = config.active_profile_idx();
+        let exists = |idx: &usize| *idx < config.profiles.len();
+        self.pending_profile_idx = self
             .pending_profile_idx
-            .is_some_and(|idx| idx == selected_idx || config.profiles.get(idx).is_none())
-        {
-            self.pending_profile_idx = None;
-        }
-        let idx = self.pending_profile_idx.unwrap_or(selected_idx);
-        config.profiles.get(idx).map(|_| idx)
+            .filter(|idx| *idx != active && exists(idx));
+        Some(self.pending_profile_idx.unwrap_or(active)).filter(exists)
     }
 
-    /// Render just the dropdown group box with Load button
-    pub fn render_dropdown(
-        &mut self,
-        ui: &mut egui::Ui,
-        config: &mut Config,
-        selected_idx: &mut usize,
-    ) -> ProfileAction {
-        let mut action = ProfileAction::None;
+    /// Render just the dropdown group box with Load button. Returns the profile to load.
+    pub fn render_dropdown(&mut self, ui: &mut egui::Ui, config: &Config) -> Option<usize> {
+        let mut load = None;
 
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Profile:").strong());
 
-                // Profile dropdown - use pending index if set, otherwise use current
-                let mut display_idx = self.display_index(config, *selected_idx);
-                let display_name = display_idx
-                    .and_then(|idx| config.profiles.get(idx))
-                    .map_or("No profile selected", |profile| {
-                        profile.profile_name.as_str()
-                    });
-
+                let mut displayed = self.displayed_idx(config);
+                let name = displayed.map_or("No profile selected", |idx| {
+                    config.profiles[idx].profile_name.as_str()
+                });
                 egui::ComboBox::from_id_salt(("profile_selector", config.profiles.len()))
-                    .selected_text(display_name)
+                    .selected_text(name)
                     .show_ui(ui, |ui| {
                         for (idx, profile) in config.profiles.iter().enumerate() {
                             let label = if profile.profile_description.is_empty() {
@@ -91,90 +136,66 @@ impl ProfileSelector {
                             };
 
                             if ui
-                                .selectable_value(&mut display_idx, Some(idx), label)
+                                .selectable_value(&mut displayed, Some(idx), label)
                                 .clicked()
                             {
-                                self.pending_profile_idx = display_idx;
+                                self.pending_profile_idx = displayed;
                             }
                         }
                     });
 
-                // Load button - only enabled if a different profile is selected
-                let has_pending_change = self.pending_profile_idx.is_some()
-                    && self.pending_profile_idx != Some(*selected_idx)
-                    && config.validate_profile_names().is_ok();
-
+                // Only another profile than the active one can be loaded.
+                let loadable = self
+                    .pending_profile_idx
+                    .filter(|idx| *idx != config.active_profile_idx())
+                    .filter(|_| config.validate_profile_names().is_ok());
                 if ui
-                    .add_enabled(has_pending_change, egui::Button::new("⬇ Load"))
+                    .add_enabled(loadable.is_some(), egui::Button::new("⬇ Load"))
                     .clicked()
-                    && let Some(new_idx) = self.pending_profile_idx
-                    && config.profiles.get(new_idx).is_some()
                 {
                     self.pending_profile_idx = None;
-                    action = ProfileAction::SwitchProfile(new_idx);
+                    load = loadable;
                 }
             });
         });
 
-        action
+        load
     }
 
-    /// Render the profile management buttons (New, Duplicate, Edit, Delete)
-    ///
-    /// They are disabled while a dialog is open: the dialogs share their target and text fields,
-    /// and a second one would hide the change made by the first.
-    pub fn render_buttons(&mut self, ui: &mut egui::Ui, config: &Config, selected_idx: usize) {
-        // Determine which profile is visually selected in the dropdown
-        // If pending_profile_idx is None, it means the dropdown shows the active profile (selected_idx)
-        let target_idx = self.display_index(config, selected_idx);
-        let target = target_idx.and_then(|idx| config.profiles.get(idx));
-        let dialog_open = self.dialog_open();
+    /// Render the profile management buttons (New, Duplicate, Edit, Delete). They are disabled
+    /// while a dialog is open.
+    pub fn render_buttons(&mut self, ui: &mut egui::Ui, config: &Config) {
+        let displayed = self.displayed_idx(config);
+        let dialog_open = self.dialog.is_some();
 
         ui.horizontal(|ui| {
             if dialog_open {
                 ui.disable();
             }
-            if ui.button("➕ New").clicked() {
-                self.show_new_dialog = true;
-                self.edit_profile_name.clear();
-                self.edit_profile_desc.clear();
-                // New profile doesn't target an existing index
-                self.action_target_idx = None;
-            }
-
-            if ui
-                .add_enabled(target.is_some(), egui::Button::new("📋 Duplicate"))
-                .clicked()
-                && let Some(current) = target
-            {
-                self.show_duplicate_dialog = true;
-                self.edit_profile_name = format!("{} (copy)", current.profile_name);
-                self.edit_profile_desc = current.profile_description.clone();
-                self.action_target_idx = target_idx;
-            }
-
-            if ui
-                .add_enabled(target.is_some(), egui::Button::new("✏ Edit"))
-                .clicked()
-                && let Some(current) = target
-            {
-                self.show_edit_dialog = true;
-                self.edit_profile_name = current.profile_name.clone();
-                self.edit_profile_desc = current.profile_description.clone();
-                self.action_target_idx = target_idx;
-            }
-
-            // Can delete if we have > 1 profile
-            if ui
-                .add_enabled(
-                    target.is_some() && config.profiles.len() > 1,
-                    egui::Button::new("🗑 Delete"),
-                )
-                .clicked()
-            {
-                self.show_delete_confirm = true;
-                self.action_target_idx = target_idx;
-            }
+            let mut button = |label: &str, dialog: Option<Dialog>| {
+                let dialog = dialog.filter(|dialog| dialog.is_possible(config));
+                let button = egui::Button::new(label);
+                if ui.add_enabled(dialog.is_some(), button).clicked() {
+                    self.dialog = dialog;
+                }
+            };
+            let details = |idx: usize, suffix: &str| {
+                let profile = &config.profiles[idx];
+                ProfileDetails {
+                    name: format!("{}{suffix}", profile.profile_name),
+                    description: profile.profile_description.clone(),
+                }
+            };
+            button("➕ New", Some(Dialog::New(ProfileDetails::default())));
+            button(
+                "📋 Duplicate",
+                displayed.map(|idx| Dialog::Duplicate(idx, details(idx, " (copy)"))),
+            );
+            button(
+                "✏ Edit",
+                displayed.map(|idx| Dialog::Edit(idx, details(idx, ""))),
+            );
+            button("🗑 Delete", displayed.map(Dialog::Delete));
 
             if config.profiles.len() == 1 {
                 ui.label("(Cannot delete last profile)");
@@ -186,306 +207,42 @@ impl ProfileSelector {
         }
     }
 
-    /// Render just the modal dialogs (called separately from context level)
-    pub fn render_dialogs(
-        &mut self,
-        ctx: &egui::Context,
-        config: &mut Config,
-        selected_idx: &mut usize,
-    ) -> ProfileAction {
-        let mut action = ProfileAction::None;
+    /// Render the open dialog, if any, and return what the user confirmed in it.
+    pub fn render_dialog(&mut self, ctx: &egui::Context, config: &Config) -> Option<ProfileChange> {
+        // A dialog whose profile is gone must not go on with another one.
+        let dialog = self.dialog.take();
+        let mut dialog = dialog.filter(|dialog| dialog.is_possible(config))?;
 
-        // A missing target must never silently redirect a dialog to the active profile.
-        if self
-            .action_target_idx
-            .and_then(|idx| config.profiles.get(idx))
-            .is_none()
-        {
-            self.show_duplicate_dialog = false;
-            self.show_edit_dialog = false;
-            self.show_delete_confirm = false;
-            self.action_target_idx = None;
-        }
-
-        // Modal dialogs
-        if self.show_new_dialog {
-            action = self.new_profile_dialog(ctx, config);
-        }
-
-        if self.show_duplicate_dialog
-            && let Some(target_idx) = self.action_target_idx
-        {
-            action = self.duplicate_profile_dialog(ctx, config, target_idx);
-        }
-
-        if self.show_edit_dialog
-            && let Some(target_idx) = self.action_target_idx
-        {
-            action = self.edit_profile_dialog(ctx, config, selected_idx, target_idx);
-        }
-
-        if self.show_delete_confirm
-            && let Some(target_idx) = self.action_target_idx
-        {
-            action = self.delete_confirm_dialog(ctx, config, selected_idx, target_idx);
-        }
-
-        // Clear pending selection/target after profile modifications
-        match action {
-            ProfileAction::ProfileCreated
-            | ProfileAction::ProfileDeleted
-            | ProfileAction::ProfileUpdated
-            | ProfileAction::SwitchProfile(_) => {
-                self.pending_profile_idx = None;
-                self.action_target_idx = None;
-            }
-            _ => {}
-        }
-
-        action
-    }
-
-    fn new_profile_dialog(&mut self, ctx: &egui::Context, config: &mut Config) -> ProfileAction {
-        let mut action = ProfileAction::None;
-
-        egui::Window::new("New Profile")
+        let mut change = None;
+        let (mut confirmed, mut cancelled) = (false, false);
+        egui::Window::new(dialog.title())
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("Profile Name:");
-                ui.text_edit_singleline(&mut self.edit_profile_name);
-                let profile_name = config.validate_profile_name(None, &self.edit_profile_name);
-                if let Err(err) = &profile_name
-                    && !self.edit_profile_name.is_empty()
-                {
-                    ui.colored_label(egui::Color32::RED, err);
-                }
-
-                ui.label("Description (optional):");
-                ui.text_edit_singleline(&mut self.edit_profile_desc);
-
+                change = dialog.contents(ui, config);
                 ui.add_space(ITEM_SPACING);
-
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(profile_name.is_ok(), egui::Button::new("Create"))
-                        .clicked()
-                        && let Ok(profile_name) = profile_name
-                    {
-                        // Create new profile from default template
-                        let new_profile = Profile::default_with_name(
-                            profile_name,
-                            self.edit_profile_desc.clone(),
-                        );
-                        config.profiles.push(new_profile);
-                        action = ProfileAction::ProfileCreated;
-                        self.show_new_dialog = false;
-                    }
-
-                    if ui.button("Cancel").clicked() {
-                        self.show_new_dialog = false;
-                    }
+                    let confirm = egui::Button::new(dialog.confirm_label());
+                    confirmed = ui.add_enabled(change.is_some(), confirm).clicked();
+                    cancelled = ui.button("Cancel").clicked();
                 });
             });
 
-        action
-    }
-
-    fn duplicate_profile_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        config: &mut Config,
-        source_idx: usize,
-    ) -> ProfileAction {
-        if config.profiles.get(source_idx).is_none() {
-            self.show_duplicate_dialog = false;
-            self.action_target_idx = None;
-            return ProfileAction::None;
+        if confirmed {
+            self.pending_profile_idx = None;
+            return change;
         }
-        let mut action = ProfileAction::None;
-
-        egui::Window::new("Duplicate Profile")
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label("New Profile Name:");
-                ui.text_edit_singleline(&mut self.edit_profile_name);
-                let profile_name = config.validate_profile_name(None, &self.edit_profile_name);
-                if let Err(err) = &profile_name
-                    && !self.edit_profile_name.is_empty()
-                {
-                    ui.colored_label(egui::Color32::RED, err);
-                }
-
-                ui.label("Description (optional):");
-                ui.text_edit_singleline(&mut self.edit_profile_desc);
-
-                ui.add_space(ITEM_SPACING);
-
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(profile_name.is_ok(), egui::Button::new("Duplicate"))
-                        .clicked()
-                        && let Ok(profile_name) = profile_name
-                        && let Some(source) = config.profiles.get(source_idx)
-                    {
-                        let mut new_profile = source.clone();
-                        new_profile.profile_name = profile_name;
-                        new_profile.profile_description = self.edit_profile_desc.clone();
-                        // Switch keys of all profiles are live at once, so the copy needs its own.
-                        new_profile.hotkey_profile_switch = None;
-                        config.profiles.push(new_profile);
-
-                        action = ProfileAction::ProfileCreated;
-                        self.show_duplicate_dialog = false;
-                    }
-
-                    if ui.button("Cancel").clicked() {
-                        self.show_duplicate_dialog = false;
-                    }
-                });
-            });
-
-        action
-    }
-
-    fn edit_profile_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        config: &mut Config,
-        active_idx: &mut usize,
-        target_idx: usize,
-    ) -> ProfileAction {
-        if config.profiles.get(target_idx).is_none() {
-            self.show_edit_dialog = false;
-            self.action_target_idx = None;
-            return ProfileAction::None;
+        if !cancelled {
+            self.dialog = Some(dialog);
         }
-        let mut action = ProfileAction::None;
-
-        egui::Window::new("Edit Profile")
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label("Profile Name:");
-                ui.text_edit_singleline(&mut self.edit_profile_name);
-                let profile_name =
-                    config.validate_profile_name(Some(target_idx), &self.edit_profile_name);
-                if let Err(err) = &profile_name
-                    && !self.edit_profile_name.is_empty()
-                {
-                    ui.colored_label(egui::Color32::RED, err);
-                }
-
-                ui.label("Description (optional):");
-                ui.text_edit_singleline(&mut self.edit_profile_desc);
-
-                ui.add_space(ITEM_SPACING);
-
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(profile_name.is_ok(), egui::Button::new("Save"))
-                        .clicked()
-                        && let Ok(profile_name) = profile_name
-                        && let Some(profile) = config.profiles.get_mut(target_idx)
-                    {
-                        profile.profile_name = profile_name;
-                        profile.profile_description = self.edit_profile_desc.clone();
-
-                        // Only update global selection if we modified the active profile
-                        if target_idx == *active_idx {
-                            config.global.selected_profile = profile.profile_name.clone();
-                        }
-
-                        action = ProfileAction::ProfileUpdated;
-                        self.show_edit_dialog = false;
-                    }
-
-                    if ui.button("Cancel").clicked() {
-                        self.show_edit_dialog = false;
-                    }
-                });
-            });
-
-        action
+        None
     }
-
-    fn delete_confirm_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        config: &mut Config,
-        active_idx: &mut usize,
-        target_idx: usize,
-    ) -> ProfileAction {
-        let Some(target) = config
-            .profiles
-            .get(target_idx)
-            .filter(|_| config.profiles.len() > 1)
-        else {
-            self.show_delete_confirm = false;
-            self.action_target_idx = None;
-            return ProfileAction::None;
-        };
-        let target_name = target.profile_name.clone();
-        let mut action = ProfileAction::None;
-
-        egui::Window::new("Confirm Delete")
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!("Delete profile '{}'?", target_name));
-                ui.colored_label(egui::Color32::from_rgb(200, 0, 0), "This cannot be undone!");
-
-                ui.add_space(ITEM_SPACING);
-
-                ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked()
-                        && config.profiles.len() > 1
-                        && config.profiles.get(target_idx).is_some()
-                    {
-                        config.profiles.remove(target_idx);
-
-                        // Adjust active index if needed
-                        if target_idx < *active_idx {
-                            // Deleted profile was before active one, shift active index down
-                            *active_idx -= 1;
-                        } else if target_idx == *active_idx {
-                            // Deleted the active profile
-                            if *active_idx >= config.profiles.len() {
-                                *active_idx = config.profiles.len().saturating_sub(1);
-                            }
-                            // Update global name only if active was touched/shifted
-                            if let Some(active) = config.profiles.get(*active_idx) {
-                                config.global.selected_profile = active.profile_name.clone();
-                            }
-                        }
-
-                        action = ProfileAction::ProfileDeleted;
-                        self.show_delete_confirm = false;
-                    }
-
-                    if ui.button("Cancel").clicked() {
-                        self.show_delete_confirm = false;
-                    }
-                });
-            });
-
-        action
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ProfileAction {
-    None,
-    SwitchProfile(usize),
-    ProfileCreated,
-    ProfileDeleted,
-    ProfileUpdated,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::profile::Profile;
 
     fn config_with_names(names: &[&str]) -> Config {
         let mut config = Config {
@@ -499,27 +256,23 @@ mod tests {
         config
     }
 
-    fn pending_selector() -> ProfileSelector {
-        let mut selector = ProfileSelector::new();
-        selector.pending_profile_idx = Some(2);
-        selector.action_target_idx = Some(2);
-        selector.edit_profile_name = "Draft".into();
-        selector.edit_profile_desc = "Unsaved description".into();
-        selector.show_new_dialog = true;
-        selector.show_duplicate_dialog = true;
-        selector.show_edit_dialog = true;
-        selector.show_delete_confirm = true;
-        selector
+    fn draft() -> ProfileDetails {
+        ProfileDetails {
+            name: "Draft".into(),
+            description: "Unsaved description".into(),
+        }
     }
+
+    /// What the user did in one frame: the profile to load, and the confirmed dialog.
+    type Outcome = (Option<usize>, Option<ProfileChange>);
 
     fn frame(
         ctx: &egui::Context,
         selector: &mut ProfileSelector,
-        config: &mut Config,
-        active: &mut usize,
+        config: &Config,
         events: Vec<egui::Event>,
-    ) -> (ProfileAction, egui::FullOutput) {
-        let mut action = ProfileAction::None;
+    ) -> (Outcome, egui::FullOutput) {
+        let mut outcome = (None, None);
         let mut output = ctx.run_ui(
             egui::RawInput {
                 events,
@@ -528,28 +281,24 @@ mod tests {
             |ui| {
                 // Clear of the dialogs, which open at the top and would take the clicks.
                 ui.add_space(400.0);
-                action = selector.render_dropdown(ui, config, active);
-                selector.render_buttons(ui, config, *active);
-                let dialog = selector.render_dialogs(ui.ctx(), config, active);
-                if dialog != ProfileAction::None {
-                    action = dialog;
-                }
+                let load = selector.render_dropdown(ui, config);
+                selector.render_buttons(ui, config);
+                outcome = (load, selector.render_dialog(ui.ctx(), config));
             },
         );
         output.textures_delta.clear();
-        (action, output)
+        (outcome, output)
     }
 
     fn click(
         ctx: &egui::Context,
         selector: &mut ProfileSelector,
-        config: &mut Config,
-        active: &mut usize,
+        config: &Config,
         label: &str,
-    ) -> ProfileAction {
+    ) -> Outcome {
         // Let newly opened windows finish their sizing pass before clicking.
-        frame(ctx, selector, config, active, vec![]);
-        let (_, output) = frame(ctx, selector, config, active, vec![]);
+        frame(ctx, selector, config, vec![]);
+        let (_, output) = frame(ctx, selector, config, vec![]);
         let position = output
             .shapes
             .iter()
@@ -575,7 +324,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ];
-        frame(ctx, selector, config, active, events).0
+        frame(ctx, selector, config, events).0
     }
 
     #[test]
@@ -592,36 +341,26 @@ mod tests {
             let path = dir.path().join("config.json");
             let mut state =
                 SharedState::at_path(config_with_names(&["First", "Second", "Third"]), &path);
-            let mut selector = pending_selector();
+            let mut selector = ProfileSelector {
+                pending_profile_idx: Some(2),
+                dialog: Some(Dialog::Edit(2, draft())),
+            };
             let replacement = config_with_names(names);
             replacement.save_to(&path).unwrap();
-            let saved = std::fs::read(&path).unwrap();
 
             selector.reload_config(&mut state).unwrap();
-            let (action, _) = frame(
-                &egui::Context::default(),
-                &mut selector,
-                &mut state.config,
-                &mut state.selected_profile_idx,
-                vec![],
-            );
+            let ctx = egui::Context::default();
+            let (outcome, _) = frame(&ctx, &mut selector, &state.config, vec![]);
 
-            assert_eq!(selector.pending_profile_idx, None);
-            assert_eq!(selector.action_target_idx, None);
-            assert!(selector.edit_profile_name.is_empty() && selector.edit_profile_desc.is_empty());
-            assert!(
-                !selector.show_new_dialog
-                    && !selector.show_duplicate_dialog
-                    && !selector.show_edit_dialog
-                    && !selector.show_delete_confirm
+            assert_eq!(
+                (selector.pending_profile_idx, selector.dialog),
+                (None, None)
             );
-            assert_eq!(state.selected_profile_idx, 0);
-            assert_eq!(action, ProfileAction::None);
+            assert_eq!(outcome, (None, None));
             assert_eq!(
                 serde_json::to_value(&state.config).unwrap(),
                 serde_json::to_value(replacement).unwrap()
             );
-            assert_eq!(std::fs::read(path).unwrap(), saved);
         }
     }
 
@@ -634,193 +373,156 @@ mod tests {
             SharedState::at_path(config_with_names(&["First", "Second", "Third"]), &path);
         state.settings_changed = true;
         let before = serde_json::to_value(&state.config).unwrap();
-        let mut selector = pending_selector();
+        let mut selector = ProfileSelector {
+            pending_profile_idx: Some(2),
+            dialog: Some(Dialog::Edit(2, draft())),
+        };
 
         assert!(selector.reload_config(&mut state).is_err());
 
         assert_eq!(selector.pending_profile_idx, Some(2));
-        assert_eq!(selector.action_target_idx, Some(2));
-        assert_eq!(selector.edit_profile_name, "Draft");
-        assert_eq!(selector.edit_profile_desc, "Unsaved description");
-        assert!(
-            selector.show_new_dialog
-                && selector.show_duplicate_dialog
-                && selector.show_edit_dialog
-                && selector.show_delete_confirm
-        );
-        assert_eq!(state.selected_profile_idx, 0);
+        assert_eq!(selector.dialog, Some(Dialog::Edit(2, draft())));
         assert_eq!(serde_json::to_value(&state.config).unwrap(), before);
         assert!(state.settings_changed && state.config_load_error.is_some());
         assert_eq!(std::fs::read(path).unwrap(), b"{broken");
     }
 
     #[test]
-    fn invalid_selections_and_dialog_targets_do_not_mutate_profiles() {
+    fn a_dialog_about_a_missing_profile_closes() {
+        let missing = usize::MAX;
         for names in [&[][..], &["First", "Second"][..]] {
-            for target in [None, Some(usize::MAX)] {
-                let ctx = egui::Context::default();
-                let mut config = config_with_names(names);
-                let before = serde_json::to_value(&config).unwrap();
-                let mut selector = pending_selector();
-                selector.show_new_dialog = false;
-                selector.pending_profile_idx = Some(usize::MAX);
-                selector.action_target_idx = target;
-                let mut active = 0;
-
-                let (action, _) = frame(&ctx, &mut selector, &mut config, &mut active, vec![]);
-                assert_eq!(action, ProfileAction::None);
-                assert_eq!(selector.pending_profile_idx, None);
-                assert_eq!(selector.action_target_idx, None);
-                assert!(
-                    !selector.show_duplicate_dialog
-                        && !selector.show_edit_dialog
-                        && !selector.show_delete_confirm
+            let ctx = egui::Context::default();
+            let config = config_with_names(names);
+            for dialog in [
+                Dialog::Duplicate(missing, draft()),
+                Dialog::Edit(missing, draft()),
+                Dialog::Delete(missing),
+            ] {
+                let mut selector = ProfileSelector {
+                    pending_profile_idx: Some(missing),
+                    dialog: Some(dialog),
+                };
+                let (outcome, _) = frame(&ctx, &mut selector, &config, vec![]);
+                assert_eq!(outcome, (None, None));
+                assert_eq!(
+                    (selector.pending_profile_idx, selector.dialog),
+                    (None, None)
                 );
-                assert_eq!(serde_json::to_value(&config).unwrap(), before);
-
-                active = usize::MAX;
-                frame(&ctx, &mut selector, &mut config, &mut active, vec![]);
-                for label in ["📋 Duplicate", "✏ Edit", "🗑 Delete", "⬇ Load"] {
-                    assert_eq!(
-                        click(&ctx, &mut selector, &mut config, &mut active, label),
-                        ProfileAction::None
-                    );
-                }
-                assert_eq!(serde_json::to_value(&config).unwrap(), before);
-                click(&ctx, &mut selector, &mut config, &mut active, "➕ New");
-                assert!(selector.show_new_dialog);
             }
         }
     }
 
     #[test]
-    fn duplicated_profile_leaves_only_the_switch_key_behind() {
-        let key = |code| {
-            Some(crate::config::HotkeyBinding::new(
-                code, true, false, false, false,
-            ))
-        };
+    fn without_a_profile_only_a_new_one_can_be_made() {
         let ctx = egui::Context::default();
-        let mut config = config_with_names(&["First"]);
-        let source = &mut config.profiles[0];
-        source.hotkey_profile_switch = key(59);
-        source.cycle_groups[0].hotkey_forward = key(60);
-        source.cycle_groups[0].hotkey_backward = key(61);
-        for pilot in ["Alice", "Bob"] {
-            source
-                .character_hotkeys
-                .insert(pilot.into(), key(62).unwrap());
+        let config = config_with_names(&[]);
+        let mut selector = ProfileSelector::default();
+        for label in ["📋 Duplicate", "✏ Edit", "🗑 Delete", "⬇ Load"] {
+            let outcome = click(&ctx, &mut selector, &config, label);
+            assert_eq!((outcome, &selector.dialog), ((None, None), &None));
         }
-        let original = source.clone();
-        let mut selector = ProfileSelector::new();
-        let mut active = 0;
-
-        click(
-            &ctx,
-            &mut selector,
-            &mut config,
-            &mut active,
-            "📋 Duplicate",
-        );
+        click(&ctx, &mut selector, &config, "➕ New");
         assert_eq!(
-            click(&ctx, &mut selector, &mut config, &mut active, "Duplicate"),
-            ProfileAction::ProfileCreated
+            selector.dialog,
+            Some(Dialog::New(ProfileDetails::default()))
         );
-
-        // Every profile's switch key is live, but only the loaded profile's other keys are.
-        let copy = &config.profiles[1];
-        let expected = Profile {
-            profile_name: copy.profile_name.clone(),
-            profile_description: copy.profile_description.clone(),
-            hotkey_profile_switch: None,
-            ..original.clone()
-        };
-        assert_eq!(copy, &expected);
-        assert_eq!(config.profiles[0], original);
     }
 
     #[test]
-    fn valid_profile_actions_still_work_and_keep_the_last_profile() {
+    fn the_buttons_act_on_the_profile_chosen_in_the_list() {
         let ctx = egui::Context::default();
-        let mut config = config_with_names(&["First", "Second"]);
-        let mut active = 0;
-        let mut selector = ProfileSelector::new();
-        selector.pending_profile_idx = Some(1);
+        let config = config_with_names(&["First", "Second"]);
+        let choose = |idx| ProfileSelector {
+            pending_profile_idx: Some(idx),
+            dialog: None,
+        };
+        let mut selector = choose(1);
         assert_eq!(
-            click(&ctx, &mut selector, &mut config, &mut active, "⬇ Load"),
-            ProfileAction::SwitchProfile(1)
+            click(&ctx, &mut selector, &config, "⬇ Load"),
+            (Some(1), None)
         );
-        active = 1;
-        config.global.selected_profile = "Second".into();
+        assert_eq!(selector.pending_profile_idx, None);
 
-        click(
-            &ctx,
-            &mut selector,
-            &mut config,
-            &mut active,
-            "📋 Duplicate",
-        );
-        assert_eq!(selector.action_target_idx, Some(1));
-        assert_eq!(
-            click(&ctx, &mut selector, &mut config, &mut active, "Duplicate"),
-            ProfileAction::ProfileCreated
-        );
-        assert_eq!(config.profiles[2].profile_name, "Second (copy)");
+        let details = |name: &str| ProfileDetails {
+            name: name.into(),
+            description: String::new(),
+        };
+        for (button, confirm, change) in [
+            (
+                "📋 Duplicate",
+                "Duplicate",
+                ProfileChange::Duplicate(1, details("Second (copy)")),
+            ),
+            ("✏ Edit", "Save", ProfileChange::Edit(1, details("Second"))),
+            ("🗑 Delete", "Delete", ProfileChange::Delete(1)),
+        ] {
+            let mut selector = choose(1);
+            click(&ctx, &mut selector, &config, button);
+            click(&ctx, &mut selector, &config, "Cancel");
+            assert_eq!(selector.dialog, None);
+            assert_eq!(selector.pending_profile_idx, Some(1));
 
-        click(&ctx, &mut selector, &mut config, &mut active, "✏ Edit");
-        selector.edit_profile_name = "Renamed".into();
-        assert_eq!(
-            click(&ctx, &mut selector, &mut config, &mut active, "Save"),
-            ProfileAction::ProfileUpdated
-        );
-        assert_eq!(config.profiles[active].profile_name, "Renamed");
-        assert_eq!(config.global.selected_profile, "Renamed");
-
-        for remaining in [2, 1] {
-            click(&ctx, &mut selector, &mut config, &mut active, "🗑 Delete");
+            click(&ctx, &mut selector, &config, button);
+            let outcome = click(&ctx, &mut selector, &config, confirm);
+            assert_eq!(outcome, (None, Some(change)));
             assert_eq!(
-                click(&ctx, &mut selector, &mut config, &mut active, "Delete"),
-                ProfileAction::ProfileDeleted
-            );
-            assert_eq!(config.profiles.len(), remaining);
-            assert_eq!(
-                config.profiles[active].profile_name,
-                config.global.selected_profile
+                (selector.pending_profile_idx, selector.dialog),
+                (None, None)
             );
         }
-        // Even a previously opened delete dialog cannot remove the last profile.
-        selector.show_delete_confirm = true;
-        selector.action_target_idx = Some(0);
-        assert_eq!(
-            frame(&ctx, &mut selector, &mut config, &mut active, vec![]).0,
-            ProfileAction::None
-        );
-        assert!(!selector.show_delete_confirm);
-        assert_eq!(config.profiles.len(), 1);
     }
 
-    /// Two open dialogs would share the target and the text fields.
+    #[test]
+    fn the_last_profile_cannot_be_deleted() {
+        let ctx = egui::Context::default();
+        let config = config_with_names(&["First"]);
+        let mut selector = ProfileSelector::default();
+        click(&ctx, &mut selector, &config, "🗑 Delete");
+        assert_eq!(selector.dialog, None);
+        // Nor by a dialog that was already open.
+        selector.dialog = Some(Dialog::Delete(0));
+        let (outcome, _) = frame(&ctx, &mut selector, &config, vec![]);
+        assert_eq!((outcome, selector.dialog), ((None, None), None));
+    }
+
+    #[test]
+    fn a_name_that_is_taken_cannot_be_confirmed() {
+        let ctx = egui::Context::default();
+        let config = config_with_names(&["First", "Second"]);
+        for (dialog, confirm) in [
+            (Dialog::New as fn(ProfileDetails) -> Dialog, "Create"),
+            (|details| Dialog::Duplicate(0, details), "Duplicate"),
+            (|details| Dialog::Edit(0, details), "Save"),
+        ] {
+            for (name, accepted) in [("second", false), (" ", false), (" Third ", true)] {
+                let details = ProfileDetails {
+                    name: name.into(),
+                    description: String::new(),
+                };
+                let mut selector = ProfileSelector {
+                    pending_profile_idx: None,
+                    dialog: Some(dialog(details)),
+                };
+                let (_, change) = click(&ctx, &mut selector, &config, confirm);
+                assert_eq!(change.is_some(), accepted, "{confirm} {name:?}");
+                assert_eq!(selector.dialog.is_none(), accepted);
+            }
+        }
+    }
+
     #[test]
     fn an_open_dialog_keeps_the_others_closed_until_it_is_done() {
         let ctx = egui::Context::default();
-        let mut config = config_with_names(&["First", "Second"]);
-        let mut active = 0;
-        let mut selector = ProfileSelector::new();
-        click(&ctx, &mut selector, &mut config, &mut active, "✏ Edit");
-        selector.edit_profile_name = "Draft".into();
+        let config = config_with_names(&["First", "Second"]);
+        let mut selector = ProfileSelector {
+            pending_profile_idx: None,
+            dialog: Some(Dialog::Edit(0, draft())),
+        };
         for other in ["➕ New", "📋 Duplicate", "🗑 Delete"] {
-            click(&ctx, &mut selector, &mut config, &mut active, other);
+            click(&ctx, &mut selector, &config, other);
+            assert_eq!(selector.dialog, Some(Dialog::Edit(0, draft())));
         }
-        assert!(selector.show_edit_dialog);
-        let others = [
-            selector.show_new_dialog,
-            selector.show_duplicate_dialog,
-            selector.show_delete_confirm,
-        ];
-        assert_eq!(others, [false; 3]);
-        let action = click(&ctx, &mut selector, &mut config, &mut active, "Save");
-        assert_eq!(action, ProfileAction::ProfileUpdated);
-        assert_eq!(config.profiles[0].profile_name, "Draft");
-        assert!(!selector.dialog_open());
+        let outcome = click(&ctx, &mut selector, &config, "Save");
+        assert_eq!(outcome, (None, Some(ProfileChange::Edit(0, draft()))));
     }
 }

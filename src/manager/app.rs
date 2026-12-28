@@ -18,10 +18,9 @@ use super::components;
 use crate::common::constants::manager_ui::*;
 use crate::config::backup::BackupManager;
 use crate::config::profile::Config;
-use crate::manager::components::profile_selector::{ProfileAction, ProfileSelector};
+use crate::manager::components::profile_selector::ProfileSelector;
 #[cfg(target_os = "linux")]
 use crate::manager::components::tray::AppTray;
-use crate::manager::state::core::SaveMode;
 use crate::manager::state::{ManagerTab, SharedState, StatusMessage};
 use crate::manager::utils::load_window_icon;
 use crate::manager::window_lifecycle::{StartupMode, WindowConditions, WindowLifecycle};
@@ -305,7 +304,7 @@ impl ManagerApp {
             shutdown_signal,
             update_signal,
             tray_ready,
-            profile_selector: ProfileSelector::new(),
+            profile_selector: ProfileSelector::default(),
             behavior_settings_state,
             hotkey_settings_state,
             visual_settings_state,
@@ -318,7 +317,7 @@ impl ManagerApp {
         #[cfg(not(target_os = "linux"))]
         let app = Self {
             state,
-            profile_selector: ProfileSelector::new(),
+            profile_selector: ProfileSelector::default(),
             behavior_settings_state,
             hotkey_settings_state,
             visual_settings_state,
@@ -389,11 +388,11 @@ impl ManagerApp {
         };
         let state = &mut *state_guard;
 
-        let old_profile_idx = state.selected_profile_idx;
+        let old_profile_idx = state.config.active_profile_idx();
         state.poll_daemon();
 
         #[cfg(target_os = "linux")]
-        if state.selected_profile_idx != old_profile_idx {
+        if state.config.active_profile_idx() != old_profile_idx {
             self.update_signal.notify_one();
         }
 
@@ -480,16 +479,9 @@ impl eframe::App for ManagerApp {
         };
         let state = &mut *state_guard;
 
-        let mut action = ProfileAction::None;
-        // The dialogs edit the profile list in place; keep it to undo a change that can't be saved.
-        let before_dialog = self
-            .profile_selector
-            .dialog_open()
-            .then(|| (state.config.clone(), state.selected_profile_idx));
-
         // Global Header Panel (Fixed at top)
         egui::Panel::top("global_header").show(root_ui, |ui| {
-            action = components::header::render(
+            components::header::render(
                 &ctx,
                 ui,
                 state,
@@ -499,39 +491,6 @@ impl eframe::App for ManagerApp {
                 &self.update_signal,
             );
         });
-
-        // Handle Actions
-        match action {
-            ProfileAction::SwitchProfile(new_idx) => {
-                if state.switch_profile(new_idx) {
-                    #[cfg(target_os = "linux")]
-                    self.update_signal.notify_one();
-                }
-            }
-            ProfileAction::ProfileCreated
-            | ProfileAction::ProfileDeleted
-            | ProfileAction::ProfileUpdated => {
-                let saved = match before_dialog {
-                    Some((config, idx)) => state.commit_profile_change(config, idx),
-                    None => state.save_config(SaveMode::Implicit),
-                };
-                if let Err(err) = saved {
-                    error!(error = ?err, "Failed to save config after profile action");
-                    state.status_message = Some(StatusMessage {
-                        text: format!("Save failed: {err:#}"),
-                        color: COLOR_ERROR,
-                    });
-                } else {
-                    if action == ProfileAction::ProfileDeleted {
-                        state.profile_editors_reload_pending = true;
-                    }
-                    state.reload_daemon_config();
-                    #[cfg(target_os = "linux")]
-                    self.update_signal.notify_one();
-                }
-            }
-            ProfileAction::None => {}
-        }
 
         // Cancel old profile targets before any tab can consume them, including hotkey captures.
         if Self::reset_profile_editors(
@@ -548,7 +507,8 @@ impl eframe::App for ManagerApp {
         // Main Content Body
         egui::CentralPanel::default().show(root_ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let current_profile = &mut state.config.profiles[state.selected_profile_idx];
+                let active = state.config.active_profile_idx();
+                let current_profile = &mut state.config.profiles[active];
 
                 match self.active_tab {
                     ManagerTab::Behavior => {
@@ -773,6 +733,7 @@ pub fn run_manager(debug_mode: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::profile::Profile;
+    use crate::manager::state::core::SaveMode;
     use eframe::App as _;
 
     #[test]
@@ -981,7 +942,7 @@ mod tests {
 
         ManagerApp {
             state: Arc::new(Mutex::new(SharedState::new(config, false))),
-            profile_selector: ProfileSelector::new(),
+            profile_selector: ProfileSelector::default(),
             behavior_settings_state: components::behavior_settings::BehaviorSettingsState::default(
             ),
             hotkey_settings_state: components::hotkey_settings::HotkeySettingsState::default(),
@@ -1192,7 +1153,11 @@ mod tests {
             let mut visuals = components::visual_settings::VisualSettingsState::default();
             assert!(hotkeys.is_dialog_open());
             std::fs::write(&path, b"{broken").unwrap();
-            assert!(ProfileSelector::new().reload_config(&mut state).is_err());
+            assert!(
+                ProfileSelector::default()
+                    .reload_config(&mut state)
+                    .is_err()
+            );
             assert!(!ManagerApp::reset_profile_editors(
                 &mut state.profile_editors_reload_pending,
                 &mut characters,
@@ -1205,7 +1170,9 @@ mod tests {
             );
             assert!(cancelled.try_recv().is_err());
             state.config.save_to(&path).unwrap();
-            ProfileSelector::new().reload_config(&mut state).unwrap();
+            ProfileSelector::default()
+                .reload_config(&mut state)
+                .unwrap();
             assert!(ManagerApp::reset_profile_editors(
                 &mut state.profile_editors_reload_pending,
                 &mut characters,
@@ -1287,7 +1254,9 @@ mod tests {
             editor.rename_buffer = "Stale draft".into();
             editor.rename_error = Some("Old error".into());
             assert_eq!(
-                ProfileSelector::new().reload_config(&mut shared).is_ok(),
+                ProfileSelector::default()
+                    .reload_config(&mut shared)
+                    .is_ok(),
                 readable
             );
             let mut hotkeys = components::hotkey_settings::HotkeySettingsState::new();

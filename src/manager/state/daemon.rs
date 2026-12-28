@@ -520,6 +520,7 @@ mod tests {
     use super::*;
     use crate::common::types::{Dimensions, Position, SourceIdentity};
     use crate::config::profile::{Config, Profile};
+    use crate::manager::state::ProfileChange;
     use std::process::{Command, Stdio};
 
     #[test]
@@ -1210,18 +1211,14 @@ mod tests {
         let config = two_profiles(true);
         let mut state = running_state(&config, &path);
         let before = pid(&state);
-        // The deletion of the active profile, as the dialog applies it.
-        let delete_active = |state: &mut SharedState| {
-            state.config.profiles.remove(0);
-            state.config.global.selected_profile = "B".into();
-            state.commit_profile_change(config.clone(), 0)
-        };
+        let delete_active =
+            |state: &mut SharedState| state.change_profiles(ProfileChange::Delete(0));
 
         std::fs::write(&path, b"{broken").unwrap();
-        assert!(delete_active(&mut state).is_err());
+        assert!(!delete_active(&mut state));
         assert_eq!(state.config.profiles, config.profiles);
         assert_eq!(state.config.global.selected_profile, "A");
-        assert_eq!((state.selected_profile_idx, pid(&state)), (0, before));
+        assert_eq!(pid(&state), before);
         // The daemon still runs A, and its moves still reach A.
         move_both(&mut state, 88);
         assert_eq!(layout_x(&state.config), [88; 2]);
@@ -1229,7 +1226,7 @@ mod tests {
 
         config.save_to(&path).unwrap();
         state.config_load_error = None;
-        delete_active(&mut state).unwrap();
+        assert!(delete_active(&mut state));
         assert_eq!(Config::read_from(&path).unwrap().profiles.len(), 1);
         state.stop_daemon().unwrap();
     }

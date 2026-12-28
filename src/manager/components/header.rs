@@ -6,7 +6,7 @@ use tokio::sync::Notify;
 use tracing::error;
 
 use crate::common::constants::manager_ui::*;
-use crate::manager::components::profile_selector::{ProfileAction, ProfileSelector};
+use crate::manager::components::profile_selector::ProfileSelector;
 use crate::manager::state::core::SaveMode;
 use crate::manager::state::{ManagerTab, SharedState, StatusMessage};
 
@@ -18,8 +18,8 @@ pub fn render(
     active_tab: &mut ManagerTab,
     profile_selector: &mut ProfileSelector,
     #[cfg(target_os = "linux")] update_signal: &Arc<Notify>,
-) -> ProfileAction {
-    let mut action = ProfileAction::None;
+) {
+    let mut profile_to_load = None;
 
     // Row 0: Daemon Status (Left) | Tabs (Right)
     ui.horizontal(|ui| {
@@ -97,11 +97,7 @@ pub fn render(
         ui.set_min_height(30.0);
 
         // 1. Left: Profile Dropdown
-        action = profile_selector.render_dropdown(
-            ui,
-            &mut state.config,
-            &mut state.selected_profile_idx,
-        );
+        profile_to_load = profile_selector.render_dropdown(ui, &state.config);
 
         // 2. Right: Save & Discard Buttons
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -137,7 +133,7 @@ pub fn render(
 
     // Row 2: Profile Actions | Config Status
     ui.horizontal(|ui| {
-        profile_selector.render_buttons(ui, &state.config, state.selected_profile_idx);
+        profile_selector.render_buttons(ui, &state.config);
 
         // Status text aligned to the right
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -157,15 +153,17 @@ pub fn render(
         ui.colored_label(COLOR_ERROR, error);
     }
 
-    // Handle Dialogs (Context level)
-    let dialog_action =
-        profile_selector.render_dialogs(ctx, &mut state.config, &mut state.selected_profile_idx);
-
-    if !matches!(dialog_action, ProfileAction::None) {
-        action = dialog_action;
+    let changed = if let Some(change) = profile_selector.render_dialog(ctx, &state.config) {
+        state.change_profiles(change)
+    } else if let Some(idx) = profile_to_load {
+        state.switch_profile(idx)
+    } else {
+        false
+    };
+    if changed {
+        #[cfg(target_os = "linux")]
+        update_signal.notify_one();
     }
-
-    action
 }
 
 #[cfg(test)]
@@ -182,7 +180,7 @@ mod tests {
         let mut state = SharedState::at_path(config, &path);
         let ctx = egui::Context::default();
         let mut tab = ManagerTab::Behavior;
-        let mut selector = ProfileSelector::new();
+        let mut selector = ProfileSelector::default();
         #[cfg(target_os = "linux")]
         let signal = Arc::new(Notify::new());
         for edited in [false, true] {

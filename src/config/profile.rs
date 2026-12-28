@@ -968,6 +968,14 @@ impl Config {
         self.profile(&self.global.selected_profile)
     }
 
+    /// Where the active profile is in the list. Loading a configuration makes sure there is one.
+    pub fn active_profile_idx(&self) -> usize {
+        self.profiles
+            .iter()
+            .position(|p| p.profile_name == self.global.selected_profile)
+            .unwrap_or(0)
+    }
+
     pub fn get_active_profile_mut(&mut self) -> Option<&mut Profile> {
         self.profiles
             .iter_mut()

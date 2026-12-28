@@ -33,6 +33,21 @@ pub enum SaveMode {
     Positions,
 }
 
+/// A change of the profile list. The index is that of the profile it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileChange {
+    Create(ProfileDetails),
+    Duplicate(usize, ProfileDetails),
+    Edit(usize, ProfileDetails),
+    Delete(usize),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileDetails {
+    pub name: String,
+    pub description: String,
+}
+
 // Core application state shared between Manager and Tray
 pub struct SharedState {
     pub config: Config,
@@ -45,7 +60,6 @@ pub struct SharedState {
     pub status_message: Option<StatusMessage>,
     pub config_status_message: Option<StatusMessage>,
     pub settings_changed: bool,
-    pub selected_profile_idx: usize,
     /// Consumed before profile editors render after a successful profile replacement.
     pub profile_editors_reload_pending: bool,
     pub should_quit: bool,
@@ -108,6 +122,39 @@ fn startup_config(config: &Config, disk: Option<&Config>) -> Result<DaemonConfig
     })
 }
 
+fn change_profile_list(config: &mut Config, change: ProfileChange) {
+    let active = config.active_profile_idx();
+    let profiles = &mut config.profiles;
+    match change {
+        ProfileChange::Create(ProfileDetails { name, description }) => {
+            profiles.push(Profile::default_with_name(name, description));
+        }
+        ProfileChange::Duplicate(idx, ProfileDetails { name, description }) => {
+            profiles.push(Profile {
+                profile_name: name,
+                profile_description: description,
+                // Switch keys of all profiles are live at once, so the copy needs its own.
+                hotkey_profile_switch: None,
+                ..profiles[idx].clone()
+            });
+        }
+        ProfileChange::Edit(idx, ProfileDetails { name, description }) => {
+            if idx == active {
+                config.global.selected_profile = name.clone();
+            }
+            profiles[idx].profile_name = name;
+            profiles[idx].profile_description = description;
+        }
+        ProfileChange::Delete(idx) => {
+            profiles.remove(idx);
+            if idx == active {
+                let next = &profiles[idx.min(profiles.len() - 1)];
+                config.global.selected_profile = next.profile_name.clone();
+            }
+        }
+    }
+}
+
 impl SharedState {
     #[cfg(test)]
     pub(crate) fn at_path(config: Config, path: &std::path::Path) -> Self {
@@ -144,12 +191,6 @@ impl SharedState {
     }
 
     pub fn new(config: Config, debug_mode: bool) -> Self {
-        let selected_profile_idx = config
-            .profiles
-            .iter()
-            .position(|p| p.profile_name == config.global.selected_profile)
-            .unwrap_or(0);
-
         Self {
             layouts: ProfileLayout::all_saved(&config),
             config,
@@ -162,7 +203,6 @@ impl SharedState {
             status_message: None,
             config_status_message: None,
             settings_changed: false,
-            selected_profile_idx,
             profile_editors_reload_pending: false,
             should_quit: false,
             last_save_attempt: Instant::now(),
@@ -362,14 +402,6 @@ impl SharedState {
             .map(|(saved, reported)| ProfileLayout::new(saved, reported))
             .collect();
 
-        // Keep the selected index aligned with the in-memory selected profile name.
-        self.selected_profile_idx = self
-            .config
-            .profiles
-            .iter()
-            .position(|p| p.profile_name == self.config.global.selected_profile)
-            .unwrap_or(0);
-
         self.settings_changed = false;
         debug!("Configuration persisted without daemon synchronization");
         Ok(())
@@ -410,15 +442,12 @@ impl SharedState {
         info!(profile_idx = idx, profile_name = %profile_name, "Profile switch requested");
 
         let previous_profile_name = self.config.global.selected_profile.clone();
-        let previous_profile_idx = self.selected_profile_idx;
         self.config.global.selected_profile = profile_name;
-        self.selected_profile_idx = idx;
 
         // Save config with new selection
         if let Err(err) = self.save_config(SaveMode::Implicit) {
             error!(error = ?err, "Failed to save config after profile switch");
             self.config.global.selected_profile = previous_profile_name;
-            self.selected_profile_idx = previous_profile_idx;
 
             let rollback_error = self.persist_config(SaveMode::Implicit).err();
             if let Some(rollback_error) = &rollback_error {
@@ -454,16 +483,25 @@ impl SharedState {
         })
     }
 
-    /// Save a profile that was just created, edited or deleted. On failure the profile list and
-    /// selection go back to `previous`, so moves from the running daemon still reach the profile
-    /// it was started with.
-    pub fn commit_profile_change(&mut self, previous: Config, previous_idx: usize) -> Result<()> {
-        let saved = self.save_config(SaveMode::Implicit);
-        if saved.is_err() {
+    /// Change the profile list, save it and restart the daemon. Returns whether that worked; if
+    /// not, the list is as it was.
+    pub fn change_profiles(&mut self, change: ProfileChange) -> bool {
+        let previous = self.config.clone();
+        let deletes = matches!(change, ProfileChange::Delete(_));
+        change_profile_list(&mut self.config, change);
+        if let Err(err) = self.save_config(SaveMode::Implicit) {
+            error!(error = ?err, "Failed to save config after a profile change");
+            // Moves from the running daemon must still reach the profile it was started with.
             self.config = previous;
-            self.selected_profile_idx = previous_idx;
+            self.status_message = Some(StatusMessage {
+                text: format!("Save failed: {err:#}"),
+                color: COLOR_ERROR,
+            });
+            return false;
         }
-        saved
+        self.profile_editors_reload_pending |= deletes;
+        self.reload_daemon_config();
+        true
     }
 
     /// Reload the file, dropping unsaved edits and moves. The daemon restarts only if it is
@@ -475,14 +513,6 @@ impl SharedState {
         self.config = config;
         self.profile_editors_reload_pending = true;
         self.config_load_error = None;
-
-        // Re-find selected profile index after reload
-        self.selected_profile_idx = self
-            .config
-            .profiles
-            .iter()
-            .position(|p| p.profile_name == self.config.global.selected_profile)
-            .unwrap_or(0);
 
         self.settings_changed = false;
         self.config_status_message = Some(StatusMessage {
@@ -514,7 +544,7 @@ impl SharedState {
 
 #[cfg(test)]
 mod tests {
-    use super::{SaveMode, SharedState};
+    use super::{ProfileChange, ProfileDetails, SaveMode, SharedState, change_profile_list};
     use crate::common::ipc::ConfigMessage;
     use crate::common::types::CharacterSettings;
     use crate::config::profile::{Config, Profile};
@@ -573,7 +603,7 @@ mod tests {
             assert!(state.config_load_error.is_none());
         }
         assert!(!state.switch_profile(1));
-        assert_eq!(state.selected_profile_idx, 0);
+        assert_eq!(state.config.active_profile_idx(), 0);
         state.start_daemon().unwrap();
         assert!(state.daemon.is_none());
         assert_eq!(state.daemon_status, DaemonStatus::Stopped);
@@ -617,7 +647,84 @@ mod tests {
         let state = SharedState::new(config, false);
 
         // Should find index 1
-        assert_eq!(state.selected_profile_idx, 1);
+        assert_eq!(state.config.active_profile_idx(), 1);
+    }
+
+    fn config_with_profiles(names: &[&str], active: &str) -> Config {
+        let new = |name: &&str| Profile::default_with_name((*name).into(), String::new());
+        let mut config = Config {
+            profiles: names.iter().map(new).collect(),
+            ..Config::default()
+        };
+        config.global.selected_profile = active.into();
+        config
+    }
+
+    fn details(name: &str) -> ProfileDetails {
+        ProfileDetails {
+            name: name.into(),
+            description: "New description".into(),
+        }
+    }
+
+    #[test]
+    fn profile_changes_keep_the_active_profile_unless_it_is_deleted() {
+        use ProfileChange::{Create, Delete, Edit};
+        let names = ["A", "B", "C"];
+        for (active, change, expected, expected_active) in [
+            ("B", Create(details("D")), &["A", "B", "C", "D"][..], "B"),
+            ("B", Edit(0, details("D")), &["D", "B", "C"], "B"),
+            ("B", Edit(1, details("D")), &["A", "D", "C"], "D"),
+            ("B", Delete(0), &["B", "C"], "B"),
+            ("B", Delete(1), &["A", "C"], "C"),
+            ("B", Delete(2), &["A", "B"], "B"),
+            ("C", Delete(2), &["A", "B"], "B"),
+        ] {
+            let mut config = config_with_profiles(&names, active);
+            change_profile_list(&mut config, change.clone());
+            let result: Vec<_> = config.profiles.iter().map(|p| &p.profile_name).collect();
+            assert_eq!(result, expected, "{change:?}");
+            assert_eq!(
+                config.global.selected_profile, expected_active,
+                "{change:?}"
+            );
+            let described = |p: &Profile| p.profile_description == "New description";
+            assert_eq!(
+                config.profiles.iter().any(described),
+                !matches!(change, Delete(_)),
+            );
+        }
+    }
+
+    #[test]
+    fn duplicated_profile_leaves_only_the_switch_key_behind() {
+        let key = |code| {
+            Some(crate::config::HotkeyBinding::new(
+                code, true, false, false, false,
+            ))
+        };
+        let mut config = config_with_profiles(&["First"], "First");
+        let source = &mut config.profiles[0];
+        source.hotkey_profile_switch = key(59);
+        source.cycle_groups[0].hotkey_forward = key(60);
+        source.cycle_groups[0].hotkey_backward = key(61);
+        for pilot in ["Alice", "Bob"] {
+            source
+                .character_hotkeys
+                .insert(pilot.into(), key(62).unwrap());
+        }
+        let original = source.clone();
+
+        change_profile_list(&mut config, ProfileChange::Duplicate(0, details("Copy")));
+
+        // Every profile's switch key is live, but only the loaded profile's other keys are.
+        let expected = Profile {
+            profile_name: "Copy".into(),
+            profile_description: "New description".into(),
+            hotkey_profile_switch: None,
+            ..original.clone()
+        };
+        assert_eq!(config.profiles, [original, expected]);
     }
 
     #[test]
@@ -633,7 +740,7 @@ mod tests {
 
         assert!(!state.switch_profile(1));
 
-        assert_eq!(state.selected_profile_idx, 0);
+        assert_eq!(state.config.active_profile_idx(), 0);
         assert_eq!(state.config.global.selected_profile, "Mining");
         assert!(
             state
@@ -658,7 +765,7 @@ mod tests {
 
         assert!(!state.switch_profile(1));
 
-        assert_eq!(state.selected_profile_idx, 0);
+        assert_eq!(state.config.active_profile_idx(), 0);
         assert_eq!(state.config.global.selected_profile, "default");
         assert!(
             state
@@ -719,7 +826,7 @@ mod tests {
 
         assert!(state.discard_changes().is_err());
         assert_eq!(serde_json::to_value(&state.config).unwrap(), edited);
-        assert_eq!(state.selected_profile_idx, 1);
+        assert_eq!(state.config.active_profile_idx(), 1);
         assert_eq!(moved(&state), ["Second"]);
         assert!(state.settings_changed);
         assert!(
@@ -895,7 +1002,6 @@ mod tests {
         config.save_to(&path).unwrap();
         let mut state = SharedState::at_path(config, &path);
         state.config.global.selected_profile = "Second".into();
-        state.selected_profile_idx = 1;
         report_move(&mut state, 0);
         report_move(&mut state, 1);
         // Not a move, so only the action that saves every position stores it.
@@ -905,7 +1011,7 @@ mod tests {
         state.persist_config(SaveMode::AutoPositions).unwrap();
         let disk = Config::read_from(&path).unwrap();
         assert_eq!(disk.global.selected_profile, "First");
-        assert_eq!(state.selected_profile_idx, 1);
+        assert_eq!(state.config.active_profile_idx(), 1);
         assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 10);
         assert!(disk.profiles[1].character_thumbnails.is_empty());
         assert!(disk.profiles[2].character_thumbnails.is_empty());
