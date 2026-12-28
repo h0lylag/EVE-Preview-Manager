@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::process::Child;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
@@ -8,12 +7,12 @@ use tracing::{debug, error, info, warn};
 
 use crate::common::constants::manager_ui::*;
 use crate::common::ipc::{ConfigMessage, DaemonMessage};
-use crate::common::types::{Position, SourceIdentity};
 use crate::config::DaemonConfig;
 use crate::config::profile::{Config, Profile};
 use ipc_channel::ipc::IpcSender;
 
 use super::daemon::PendingLaunch;
+use super::layout::ProfileLayout;
 use super::{DaemonStatus, StatusMessage};
 
 /// Determines the behavior of `save_config`.
@@ -28,7 +27,7 @@ pub enum SaveMode {
     /// settings, and are saved.
     /// New or renamed identities without a saved match retain their current geometry.
     Implicit,
-    /// Save only spatial fields for profiles with pending automatic position saves.
+    /// Save only what moved on the screen, in profiles that save positions automatically.
     AutoPositions,
     /// Save only spatial fields across all profiles, regardless of auto-save settings.
     Positions,
@@ -51,21 +50,11 @@ pub struct SharedState {
     pub profile_editors_reload_pending: bool,
     pub should_quit: bool,
     pub last_save_attempt: Instant,
-    pub(super) pending_position_save: bool,
-    pub(super) spatial_dirty_profiles: HashSet<String>,
-    /// Sources first seen through `PositionsChanged` and not yet saved, by profile name.
-    /// An idle exit adds only these, so it never restores entries deleted from the file.
-    pub(super) discovered_sources: HashSet<(String, SourceIdentity)>,
-
     /// What the running daemon was started with, plus the moves it has reported since.
     /// `None` until a child has received its configuration, and again once it is gone.
     pub(super) applied_config: Option<DaemonConfig>,
-    /// The profiles as last loaded, saved or reported by a daemon. Only their positions and
-    /// sizes are used: where `config` has another one, it was set in the editor since.
-    pub(super) synced_profiles: Vec<Profile>,
-    /// What to forget once the daemon that is starting is up. Decided when it gets its settings,
-    /// because the profiles and the file can change before that.
-    pub(super) dropped_moves: Vec<DroppedMoves>,
+    /// Where the previews of each profile are in the file and on the screen.
+    pub(super) layouts: Vec<ProfileLayout>,
 
     // IPC
     pub ipc_config_tx: Option<IpcSender<ConfigMessage>>,
@@ -77,13 +66,15 @@ pub struct SharedState {
     pub last_heartbeat: Instant,
 }
 
-/// A profile whose unsaved moves the daemon that is starting doesn't show.
-pub(super) struct DroppedMoves {
-    /// Its geometry when the daemon got its settings. What still has it was not edited, saved or
-    /// reported since.
-    before: Profile,
-    /// The same profile in the file at that time.
-    saved: Profile,
+fn saves_automatically(config: &Config, layout: &ProfileLayout) -> bool {
+    config
+        .profile(layout.profile_name())
+        .is_some_and(|profile| profile.thumbnail_auto_save_position)
+}
+
+fn saved_profile_mut<'a>(disk: &'a mut Config, name: &str) -> Result<&'a mut Profile> {
+    disk.profile_mut(name)
+        .with_context(|| format!("Cannot save positions: profile '{name}' is not saved"))
 }
 
 /// Build what a daemon started now would receive. With automatic position saving off, geometry
@@ -94,11 +85,7 @@ fn startup_config(config: &Config, disk: Option<&Config>) -> Result<DaemonConfig
         .cloned()
         .context("The selected profile no longer exists")?;
     if !profile.thumbnail_auto_save_position
-        && let Some(saved) = disk.and_then(|disk| {
-            disk.profiles
-                .iter()
-                .find(|saved| saved.profile_name == profile.profile_name)
-        })
+        && let Some(saved) = disk.and_then(|disk| disk.profile(&profile.profile_name))
     {
         info!("Auto-save disabled: using explicit disk positions for daemon startup");
         profile.restore_saved_thumbnail_spatial(saved);
@@ -166,8 +153,7 @@ impl SharedState {
             .unwrap_or(0);
 
         Self {
-            synced_profiles: config.profiles.clone(),
-            dropped_moves: Vec::new(),
+            layouts: ProfileLayout::all_saved(&config),
             config,
             config_load_error: None,
             config_path: Config::path(),
@@ -182,9 +168,6 @@ impl SharedState {
             profile_editors_reload_pending: false,
             should_quit: false,
             last_save_attempt: Instant::now(),
-            pending_position_save: false,
-            spatial_dirty_profiles: HashSet::new(),
-            discovered_sources: HashSet::new(),
             applied_config: None,
 
             ipc_config_tx: None,
@@ -208,8 +191,8 @@ impl SharedState {
             .context("Daemon IPC command channel is unavailable")?;
         // Refresh and profile switching must not revive stale settings, so only geometry
         // comes from disk. An unreadable file leaves the geometry in memory.
-        let manual_positions = |profile: &&Profile| !profile.thumbnail_auto_save_position;
-        let disk = if self.config.profiles.iter().any(|p| manual_positions(&p)) {
+        let mut profiles = self.config.profiles.iter();
+        let disk = if profiles.any(|profile| !profile.thumbnail_auto_save_position) {
             Config::read_from(&self.config_path).ok()
         } else {
             None
@@ -226,46 +209,26 @@ impl SharedState {
             ));
         }
         self.applied_config = Some(daemon_config);
-        let saved_profiles = disk.map(|disk| disk.profiles).unwrap_or_default();
-        self.dropped_moves = self
-            .config
-            .profiles
-            .iter()
-            .filter(manual_positions)
-            .filter_map(|profile| {
-                let named = |other: &&Profile| other.profile_name == profile.profile_name;
-                Some(DroppedMoves {
-                    before: self.synced_profiles.iter().find(named)?.clone(),
-                    saved: saved_profiles.iter().find(named)?.clone(),
-                })
-            })
-            .collect();
+        if let Some(disk) = &disk {
+            self.forget_manual_moves(disk);
+        }
 
         debug!("Sent initial config to daemon");
         Ok(())
     }
 
-    /// A new daemon is up, so moves made under earlier ones and never saved are off the screen.
-    /// Forget them here too, or a later save would bring them back. Until now they were kept,
-    /// because a daemon can still fail after it got its settings.
-    pub(super) fn forget_dropped_moves(&mut self) {
-        let applied = self.applied_config.as_ref().map(|config| &config.profile);
-        for DroppedMoves { before, saved } in std::mem::take(&mut self.dropped_moves) {
-            let named = |other: &&mut Profile| other.profile_name == before.profile_name;
-            let (Some(profile), Some(synced)) = (
-                self.config.profiles.iter_mut().find(named),
-                self.synced_profiles.iter_mut().find(named),
-            ) else {
+    /// With automatic saving off, a daemon starts with the saved layout, so unsaved moves are off
+    /// the screen. Forget them here too, or a later save would bring them back.
+    fn forget_manual_moves(&mut self, disk: &Config) {
+        for profile in &mut self.config.profiles {
+            if profile.thumbnail_auto_save_position {
                 continue;
-            };
-            // On screen is what the daemon was given and has reported since.
-            let shown = applied
-                .filter(|applied| applied.profile_name == before.profile_name)
-                .unwrap_or(&saved);
-            profile.restore_unedited_thumbnail_spatial(shown, &before);
-            synced.restore_unedited_thumbnail_spatial(shown, &before);
-            if profile.thumbnail_spatial_matches(&saved) {
-                self.spatial_dirty_profiles.remove(&profile.profile_name);
+            }
+            let name = &profile.profile_name;
+            let saved = disk.profile(name);
+            let layout = self.layouts.iter_mut().find(|l| l.profile_name() == name);
+            if let (Some(saved), Some(layout)) = (saved, layout) {
+                layout.follow_file(profile, saved);
             }
         }
     }
@@ -282,9 +245,9 @@ impl SharedState {
     }
 
     /// Save on a clean exit. Pending setting edits keep the whole implicit save. Otherwise
-    /// only automatic positions, sources discovered since the last save and the window size
+    /// only automatic positions, previews first seen since the last save and the window size
     /// are patched into the file as it is now, so an idle Manager never writes back settings
-    /// it loaded earlier. Sources already saved keep their saved geometry.
+    /// it loaded earlier. Previews already saved keep their saved geometry.
     pub fn save_on_exit(&mut self) -> Result<()> {
         if self.settings_changed {
             return self.save_config(SaveMode::Implicit);
@@ -303,66 +266,66 @@ impl SharedState {
         let global = &mut disk_config.global;
         let mut changed = (global.window_width, global.window_height) != size;
         (global.window_width, global.window_height) = size;
-        for (profile_name, source) in &self.discovered_sources {
-            let custom = source.kind.is_custom();
-            let Some(settings) = self
-                .config
-                .profiles
-                .iter()
-                .find(|profile| profile.profile_name == *profile_name)
-                .and_then(|profile| {
-                    if custom {
-                        profile.custom_source_thumbnails.get(&source.name)
-                    } else {
-                        profile.character_thumbnails.get(&source.name)
-                    }
-                })
-            else {
-                continue;
-            };
-            let Some(disk_profile) = disk_config
-                .profiles
-                .iter_mut()
-                .find(|saved| saved.profile_name == *profile_name)
-            else {
-                continue;
-            };
-            let saved = if custom {
-                &disk_profile.custom_source_thumbnails
-            } else {
-                &disk_profile.character_thumbnails
-            };
-            // An unsaved custom rule's geometry waits for the save that adds the rule.
-            let unsaved_rule = custom
-                && !disk_profile
-                    .custom_windows
-                    .iter()
-                    .any(|rule| rule.alias == source.name);
-            if saved.contains_key(&source.name) || unsaved_rule {
-                continue;
+        for layout in &self.layouts {
+            if let Some(saved) = disk_config.profile_mut(layout.profile_name()) {
+                changed |= layout.store_new_previews(saved);
             }
-            changed |= disk_profile.update_thumbnail_spatial(
-                source,
-                Position::new(settings.x, settings.y),
-                settings.dimensions,
-            );
         }
         if changed {
             disk_config.save_to(&self.config_path)?;
         }
-        self.discovered_sources.clear();
         Ok(())
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
-        self.settings_changed || !self.spatial_dirty_profiles.is_empty()
+        self.settings_changed || self.layouts.iter().any(ProfileLayout::has_moves)
     }
 
     pub(super) fn has_automatic_position_changes(&self) -> bool {
-        self.config.profiles.iter().any(|profile| {
-            profile.thumbnail_auto_save_position
-                && self.spatial_dirty_profiles.contains(&profile.profile_name)
-        })
+        self.layouts
+            .iter()
+            .any(|layout| layout.has_moves() && saves_automatically(&self.config, layout))
+    }
+
+    /// Save what moved on the screen in profiles that save positions automatically. The rest of
+    /// the file stays as it is now, and geometry set in the editor waits for an explicit save.
+    fn save_moves(&mut self, mut disk: Config) -> Result<()> {
+        let automatic = |layout: &ProfileLayout| saves_automatically(&self.config, layout);
+        let mut changed = false;
+        for layout in &self.layouts {
+            if layout.has_moves() && automatic(layout) {
+                changed |= layout.store_moves(saved_profile_mut(&mut disk, layout.profile_name())?);
+            }
+        }
+        if changed {
+            disk.save_to(&self.config_path)?;
+        }
+        for layout in &mut self.layouts {
+            if automatic(layout) {
+                layout.mark_saved();
+            }
+        }
+        Ok(())
+    }
+
+    /// Save every position and size as it is in memory, and nothing else.
+    fn save_all_positions(&mut self, mut disk: Config) -> Result<()> {
+        for profile in &self.config.profiles {
+            let saved = saved_profile_mut(&mut disk, &profile.profile_name)?;
+            for (source, settings) in profile.thumbnails() {
+                if !saved.accepts_thumbnail(&source) {
+                    anyhow::bail!(
+                        "Cannot save positions: custom source '{}' in profile '{}' is not saved",
+                        source.name,
+                        profile.profile_name
+                    );
+                }
+                saved.update_thumbnail_spatial(&source, settings.position(), settings.dimensions);
+            }
+        }
+        disk.save_to(&self.config_path)?;
+        self.layouts = ProfileLayout::all_saved(&self.config);
+        Ok(())
     }
 
     /// Persist Manager-owned configuration without sending a daemon command.
@@ -374,122 +337,32 @@ impl SharedState {
         self.validate_config()?;
         let disk_config = self.read_config_for_reload()?;
 
-        if matches!(mode, SaveMode::AutoPositions | SaveMode::Positions) {
-            let mut config_to_save = disk_config;
-            let mut saved_profiles = Vec::new();
-            let mut geometry_changed = false;
-            for profile in &self.config.profiles {
-                if mode == SaveMode::AutoPositions
-                    && (!profile.thumbnail_auto_save_position
-                        || !self.spatial_dirty_profiles.contains(&profile.profile_name))
-                {
-                    continue;
-                }
-                let disk_profile = config_to_save
-                    .profiles
-                    .iter_mut()
-                    .find(|saved| saved.profile_name == profile.profile_name)
-                    .with_context(|| {
-                        format!(
-                            "Cannot save positions: profile '{}' is not saved",
-                            profile.profile_name
-                        )
-                    })?;
-                // Automatic saves store what is on the screen. Geometry edited here waits for an
-                // explicit save, so it can still be discarded.
-                let layout = match mode {
-                    SaveMode::AutoPositions => self
-                        .synced_profiles
-                        .iter()
-                        .find(|synced| synced.profile_name == profile.profile_name)
-                        .unwrap_or(profile),
-                    _ => profile,
-                };
-                for (custom, thumbnails) in [
-                    (false, &layout.character_thumbnails),
-                    (true, &layout.custom_source_thumbnails),
-                ] {
-                    for (name, settings) in thumbnails {
-                        if custom
-                            && !disk_profile.custom_source_thumbnails.contains_key(name)
-                            && !disk_profile
-                                .custom_windows
-                                .iter()
-                                .any(|rule| rule.alias == *name)
-                        {
-                            // An unsaved rule's geometry waits in memory for the explicit save
-                            // that persists the rule; it must not block every other source.
-                            if mode == SaveMode::AutoPositions {
-                                continue;
-                            }
-                            anyhow::bail!(
-                                "Cannot save positions: custom source '{name}' in profile '{}' is not saved",
-                                profile.profile_name
-                            );
-                        }
-                        let source = if custom {
-                            SourceIdentity::custom(name)
-                        } else {
-                            SourceIdentity::eve(name)
-                        };
-                        geometry_changed |= disk_profile.update_thumbnail_spatial(
-                            &source,
-                            Position::new(settings.x, settings.y),
-                            settings.dimensions,
-                        );
-                    }
-                }
-                saved_profiles.push(profile.profile_name.clone());
-            }
-            // An automatic save with nothing new to store leaves the file alone; the tray
-            // action keeps its unconditional write.
-            if !saved_profiles.is_empty() && (geometry_changed || mode == SaveMode::Positions) {
-                config_to_save.save_to(&self.config_path)?;
-            }
-            self.discovered_sources
-                .retain(|(profile, _)| !saved_profiles.contains(profile));
-            for name in saved_profiles {
-                self.spatial_dirty_profiles.remove(&name);
-                // These moves are saved now, so there is nothing left to forget.
-                self.dropped_moves
-                    .retain(|dropped| dropped.before.profile_name != name);
-                let named = |profile: &&Profile| profile.profile_name == name;
-                if mode == SaveMode::Positions
-                    && let Some(saved) = self.config.profiles.iter().find(named)
-                {
-                    self.synced_profiles.retain(|synced| !named(&synced));
-                    self.synced_profiles.push(saved.clone());
-                }
-            }
-            self.pending_position_save = self.has_automatic_position_changes();
-            return Ok(());
+        match mode {
+            SaveMode::AutoPositions => return self.save_moves(disk_config),
+            SaveMode::Positions => return self.save_all_positions(disk_config),
+            SaveMode::Explicit | SaveMode::Implicit => {}
         }
 
-        // Prepare config for saving
-        // If mode is IMPLICIT (e.g. on exit or settings change),
-        // we must ensure we don't accidentally persist transient window movements for profiles
-        // that have "Auto Save Positions" disabled.
         let mut config_to_save = self.config.clone();
 
         if mode == SaveMode::Implicit {
-            // Restore last explicitly saved positions from disk to prevent persistence of transient moves.
-            for profile in config_to_save.profiles.iter_mut() {
-                let named = |other: &&Profile| other.profile_name == profile.profile_name;
+            for profile in &mut config_to_save.profiles {
+                let name = &profile.profile_name;
                 if !profile.thumbnail_auto_save_position
-                    && let Some(disk_profile) = disk_config.profiles.iter().find(named)
-                    && let Some(synced) = self.synced_profiles.iter().find(named)
+                    && let Some(disk) = disk_config.profile(name)
+                    && let Some(layout) = self.layouts.iter().find(|l| l.profile_name() == name)
                 {
-                    profile.restore_unedited_thumbnail_spatial(disk_profile, synced);
+                    layout.undo_moves(profile, disk);
                 }
             }
         }
 
         // Write current state to disk. The Manager applies settings by restarting the daemon.
         config_to_save.save_to(&self.config_path)?;
-        self.synced_profiles.clone_from(&self.config.profiles);
-        if mode == SaveMode::Explicit {
-            self.dropped_moves.clear();
-        }
+        // Moves left out of the file are still unsaved.
+        self.layouts = std::iter::zip(config_to_save.profiles, self.config.profiles.clone())
+            .map(|(saved, reported)| ProfileLayout::new(saved, reported))
+            .collect();
 
         // Keep the selected index aligned with the in-memory selected profile name.
         self.selected_profile_idx = self
@@ -500,9 +373,6 @@ impl SharedState {
             .unwrap_or(0);
 
         self.settings_changed = false;
-        self.pending_position_save = false;
-        self.spatial_dirty_profiles.clear();
-        self.discovered_sources.clear();
         debug!("Configuration persisted without daemon synchronization");
         Ok(())
     }
@@ -603,8 +473,7 @@ impl SharedState {
     /// picks up the reloaded configuration when it connects.
     pub fn discard_changes(&mut self) -> Result<()> {
         let config = self.read_config_for_reload()?;
-        self.synced_profiles.clone_from(&config.profiles);
-        self.dropped_moves.clear();
+        self.layouts = ProfileLayout::all_saved(&config);
         self.config = config;
         self.profile_editors_reload_pending = true;
         self.config_load_error = None;
@@ -618,9 +487,6 @@ impl SharedState {
             .unwrap_or(0);
 
         self.settings_changed = false;
-        self.pending_position_save = false;
-        self.spatial_dirty_profiles.clear();
-        self.discovered_sources.clear();
         self.config_status_message = Some(StatusMessage {
             text: "Changes discarded".to_string(),
             color: COLOR_ERROR,
@@ -652,7 +518,27 @@ impl SharedState {
 mod tests {
     use super::{SaveMode, SharedState};
     use crate::common::ipc::ConfigMessage;
+    use crate::common::types::CharacterSettings;
     use crate::config::profile::{Config, Profile};
+
+    /// As after the daemon first reported this pilot's preview.
+    fn report_move(state: &mut SharedState, profile: usize) {
+        for profile in [
+            &mut state.config.profiles[profile],
+            &mut state.layouts[profile].reported,
+        ] {
+            let settings = CharacterSettings::new(10, 20, 30, 40);
+            profile
+                .character_thumbnails
+                .insert("Character".into(), settings);
+        }
+    }
+
+    /// The profiles with moves that no save has stored.
+    fn moved(state: &SharedState) -> Vec<&str> {
+        let layouts = state.layouts.iter().filter(|layout| layout.has_moves());
+        layouts.map(|layout| layout.profile_name()).collect()
+    }
 
     #[test]
     fn invalid_cycle_group_names_block_saves_and_startup_without_losing_edits() {
@@ -671,10 +557,7 @@ mod tests {
             .cycle_groups
             .push(CycleGroup::default_group());
         state.settings_changed = true;
-        state.pending_position_save = true;
-        state
-            .spatial_dirty_profiles
-            .insert(state.config.profiles[0].profile_name.clone());
+        report_move(&mut state, 0);
         let snapshot = serde_json::to_value(&state.config).unwrap();
         let error = state.validate_config().unwrap_err().to_string();
         assert!(error.contains("Other") && error.contains("Default"));
@@ -687,8 +570,8 @@ mod tests {
             assert!(state.persist_config(mode).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
             assert_eq!(serde_json::to_value(&state.config).unwrap(), snapshot);
-            assert!(state.settings_changed && state.pending_position_save);
-            assert_eq!(state.spatial_dirty_profiles.len(), 1);
+            assert!(state.settings_changed);
+            assert_eq!(moved(&state).len(), 1);
             assert!(state.config_load_error.is_none());
         }
         assert!(!state.switch_profile(1));
@@ -712,8 +595,7 @@ mod tests {
             .rename_cycle_group(1, "Repaired")
             .unwrap();
         state.save_config(SaveMode::Explicit).unwrap();
-        assert!(!state.settings_changed && !state.pending_position_save);
-        assert!(state.spatial_dirty_profiles.is_empty());
+        assert!(!state.has_unsaved_changes());
         assert!(
             Config::read_from(&path)
                 .unwrap()
@@ -833,16 +715,15 @@ mod tests {
         let mut state = SharedState::at_path(config.clone(), &path);
         state.config.global.window_width = 999;
         state.settings_changed = true;
-        state.pending_position_save = true;
-        state.spatial_dirty_profiles.insert("Second".into());
+        report_move(&mut state, 1);
         let edited = serde_json::to_value(&state.config).unwrap();
         std::fs::write(&path, b"{broken").unwrap();
 
         assert!(state.discard_changes().is_err());
         assert_eq!(serde_json::to_value(&state.config).unwrap(), edited);
         assert_eq!(state.selected_profile_idx, 1);
-        assert_eq!(state.spatial_dirty_profiles, ["Second".into()].into());
-        assert!(state.settings_changed && state.pending_position_save);
+        assert_eq!(moved(&state), ["Second"]);
+        assert!(state.settings_changed);
         assert!(
             state
                 .config_load_error
@@ -873,8 +754,7 @@ mod tests {
         }
         state.discard_changes().unwrap();
         assert!(state.config_load_error.is_none());
-        assert!(!state.settings_changed && !state.pending_position_save);
-        assert!(state.spatial_dirty_profiles.is_empty());
+        assert!(!state.has_unsaved_changes());
         assert_eq!(
             serde_json::to_value(&state.config).unwrap(),
             serde_json::to_value(config).unwrap()
@@ -900,10 +780,11 @@ mod tests {
                 }
                 let mut state = SharedState::at_path(Config::default(), &path);
                 state.settings_changed = true;
-                state.pending_position_save = true;
+                report_move(&mut state, 0);
                 assert!(state.save_config(mode).is_err());
                 assert!(state.config_load_error.is_some());
-                assert!(state.settings_changed && state.pending_position_save);
+                assert!(state.settings_changed);
+                assert_eq!(moved(&state).len(), 1);
                 if missing {
                     assert!(!path.exists());
                 } else {
@@ -915,7 +796,7 @@ mod tests {
 
     #[test]
     fn position_merge_preserves_saved_settings_and_source_identities() {
-        use crate::common::types::{CharacterSettings, Dimensions};
+        use crate::common::types::Dimensions;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let mut config = Config::default();
@@ -999,7 +880,6 @@ mod tests {
 
     #[test]
     fn automatic_position_saves_only_clear_eligible_profiles() {
-        use crate::common::types::CharacterSettings;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let mut config = Config {
@@ -1018,16 +898,12 @@ mod tests {
         let mut state = SharedState::at_path(config, &path);
         state.config.global.selected_profile = "Second".into();
         state.selected_profile_idx = 1;
-        for profile in &mut state.config.profiles {
-            profile
-                .character_thumbnails
-                .insert("Character".into(), CharacterSettings::new(10, 20, 30, 40));
-        }
-        state.synced_profiles.clone_from(&state.config.profiles);
-        state
-            .spatial_dirty_profiles
-            .extend(["First".into(), "Second".into()]);
-        state.pending_position_save = true;
+        report_move(&mut state, 0);
+        report_move(&mut state, 1);
+        // Not a move, so only the action that saves every position stores it.
+        state.config.profiles[2]
+            .character_thumbnails
+            .insert("Character".into(), CharacterSettings::new(10, 20, 30, 40));
         state.persist_config(SaveMode::AutoPositions).unwrap();
         let disk = Config::read_from(&path).unwrap();
         assert_eq!(disk.global.selected_profile, "First");
@@ -1035,8 +911,8 @@ mod tests {
         assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 10);
         assert!(disk.profiles[1].character_thumbnails.is_empty());
         assert!(disk.profiles[2].character_thumbnails.is_empty());
-        assert_eq!(state.spatial_dirty_profiles, ["Second".into()].into());
-        assert!(!state.pending_position_save);
+        assert_eq!(moved(&state), ["Second"]);
+        assert!(!state.has_automatic_position_changes());
         assert!(state.has_unsaved_changes());
         state.save_thumbnail_positions().unwrap();
         let disk = Config::read_from(&path).unwrap();
@@ -1051,7 +927,6 @@ mod tests {
 
     #[test]
     fn missing_position_targets_abort_the_entire_save() {
-        use crate::common::types::CharacterSettings;
         // Automatic saves skip an unsaved custom source instead; see
         // `unsaved_custom_source_does_not_block_automatic_position_saves`.
         for (mode, missing_profile) in [
@@ -1069,6 +944,9 @@ mod tests {
             if missing_profile {
                 let mut profile = Profile::default_with_name("Unsaved".into(), String::new());
                 profile.thumbnail_auto_save_position = true;
+                state
+                    .layouts
+                    .push(super::ProfileLayout::new(profile.clone(), profile.clone()));
                 state.config.profiles.push(profile);
             } else {
                 state.config.profiles[0]
@@ -1078,28 +956,20 @@ mod tests {
                     .custom_source_thumbnails
                     .insert("Unsaved".into(), CharacterSettings::new(1, 2, 3, 4));
             }
-            for profile in &mut state.config.profiles {
-                profile
-                    .character_thumbnails
-                    .insert("Valid".into(), CharacterSettings::new(10, 20, 30, 40));
-                state
-                    .spatial_dirty_profiles
-                    .insert(profile.profile_name.clone());
+            for profile in 0..state.config.profiles.len() {
+                report_move(&mut state, profile);
             }
             state.settings_changed = true;
-            state.pending_position_save = true;
-            let dirty = state.spatial_dirty_profiles.clone();
             assert!(state.persist_config(mode).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), original);
-            assert_eq!(state.spatial_dirty_profiles, dirty);
-            assert!(state.settings_changed && state.pending_position_save);
+            assert_eq!(moved(&state).len(), state.config.profiles.len());
+            assert!(state.settings_changed);
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn write_failure_retains_work_for_retry() {
-        use crate::common::types::CharacterSettings;
         use std::os::fd::AsRawFd;
         for mode in [
             SaveMode::AutoPositions,
@@ -1118,14 +988,7 @@ mod tests {
             let readonly_path =
                 std::path::PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
             let mut state = SharedState::at_path(config, &readonly_path);
-            state.config.profiles[0]
-                .character_thumbnails
-                .insert("Character".into(), CharacterSettings::new(10, 20, 30, 40));
-            state.synced_profiles.clone_from(&state.config.profiles);
-            state
-                .spatial_dirty_profiles
-                .insert(state.config.global.selected_profile.clone());
-            state.pending_position_save = true;
+            report_move(&mut state, 0);
             state.settings_changed = true;
             state.config.profiles[0]
                 .character_thumbnails
@@ -1137,8 +1000,8 @@ mod tests {
             assert!(state.config_load_error.is_none());
             assert_eq!(serde_json::to_value(&state.config).unwrap(), memory);
             assert_eq!(std::fs::read(&path).unwrap(), original);
-            assert!(state.settings_changed && state.pending_position_save);
-            assert!(!state.spatial_dirty_profiles.is_empty());
+            assert!(state.settings_changed);
+            assert_eq!(moved(&state).len(), 1);
             state.config_path = path.clone();
             state.persist_config(mode).unwrap();
             assert_eq!(
@@ -1149,15 +1012,14 @@ mod tests {
                 state.settings_changed,
                 matches!(mode, SaveMode::AutoPositions | SaveMode::Positions)
             );
-            assert!(!state.pending_position_save);
-            assert!(state.spatial_dirty_profiles.is_empty());
+            assert!(moved(&state).is_empty());
         }
     }
 
     // Return disk, edited, and expected implicit-save configurations. The expected value
     // is built directly so the regression does not share the production merge helper.
     fn customization_configs() -> (Config, Config, Config) {
-        use crate::common::types::{CharacterSettings, Dimensions, PreviewMode};
+        use crate::common::types::{Dimensions, PreviewMode};
         use crate::config::profile::{CycleGroup, CycleSlot};
         let mut saved = Config::default();
         let profile = &mut saved.profiles[0];
@@ -1253,12 +1115,9 @@ mod tests {
             let path = dir.path().join("config.json");
             let (saved, edited, expected) = customization_configs();
             saved.save_to(&path).unwrap();
+            // Everything that differs from the file was moved on the screen.
             let mut state = SharedState::at_path(edited.clone(), &path);
             state.settings_changed = true;
-            state
-                .spatial_dirty_profiles
-                .insert(edited.global.selected_profile.clone());
-            state.pending_position_save = true;
             state.save_config(mode).unwrap();
             let disk = Config::read_from(&path).unwrap();
             assert_eq!(
@@ -1280,8 +1139,9 @@ mod tests {
                 serde_json::to_value(&state.config).unwrap(),
                 serde_json::to_value(&edited).unwrap()
             );
-            assert!(!state.has_unsaved_changes());
-            assert!(!state.pending_position_save);
+            // Moves that automatic saving is off for stay unsaved.
+            assert_eq!(state.has_unsaved_changes(), mode == SaveMode::Implicit);
+            assert!(!state.has_automatic_position_changes());
             state.discard_changes().unwrap();
             assert_eq!(
                 serde_json::to_value(&state.config).unwrap(),
@@ -1297,7 +1157,8 @@ mod tests {
         let (saved, edited, expected) = customization_configs();
         saved.save_to(&path).unwrap();
         let disk_bytes = std::fs::read(&path).unwrap();
-        let mut state = SharedState::at_path(edited, &path);
+        let mut state = SharedState::at_path(saved, &path);
+        state.config = edited;
         let (tx, rx) = ipc_channel::ipc::channel().unwrap();
         state.ipc_config_tx = Some(tx);
         for profile in &expected.profiles {

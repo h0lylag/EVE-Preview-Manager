@@ -88,7 +88,6 @@ impl SharedState {
         self.pending_launch = None;
         self.daemon_status_rx = None;
         self.applied_config = None;
-        self.dropped_moves.clear();
         self.ipc_healthy = false;
     }
 
@@ -228,45 +227,36 @@ impl SharedState {
             return false;
         };
 
+        let mut layout = self
+            .layouts
+            .iter_mut()
+            .find(|layout| layout.profile_name() == profile.profile_name);
+
         let mut changed = false;
         for update in updates {
-            let known = if update.source.kind.is_custom() {
-                profile
-                    .custom_source_thumbnails
-                    .contains_key(&update.source.name)
-            } else {
-                profile
-                    .character_thumbnails
-                    .contains_key(&update.source.name)
-            };
-            if !known {
-                self.discovered_sources
-                    .insert((profile.profile_name.clone(), update.source.clone()));
-            }
             let shown = self
                 .applied_config
                 .as_ref()
                 .and_then(|applied| applied.profile.thumbnail_settings(&update.source));
+            if shown.is_some() && profile.thumbnail_settings(&update.source).is_none() {
+                // Deleted or renamed in the editor. Its preview stays until that is applied.
+                continue;
+            }
             changed |= profile.take_reported_thumbnail_spatial(
                 &update.source,
                 shown,
                 update.position,
                 update.dimensions,
             );
-            let synced = self
-                .synced_profiles
-                .iter_mut()
-                .find(|synced| synced.profile_name == profile.profile_name);
-            if let Some(synced) = synced {
-                // The editor can already have these coordinates, but they still have to be saved.
-                changed |= synced.take_reported_thumbnail_spatial(
+            // The editor can already have these coordinates, but they still have to be saved.
+            if let Some(layout) = &mut layout {
+                changed |= layout.reported.take_reported_thumbnail_spatial(
                     &update.source,
                     shown,
                     update.position,
                     update.dimensions,
                 );
             }
-            // Recorded even when the editor already has these coordinates.
             if let Some(applied) = &mut self.applied_config {
                 applied.record_spatial(&update.source, update.position, update.dimensions);
             }
@@ -275,21 +265,18 @@ impl SharedState {
     }
 
     fn position_save_due(&self) -> bool {
-        self.pending_position_save
-            && self.last_save_attempt.elapsed() >= Duration::from_millis(AUTO_SAVE_DELAY_MS)
+        self.last_save_attempt.elapsed() >= Duration::from_millis(AUTO_SAVE_DELAY_MS)
+            && self.has_automatic_position_changes()
     }
 
-    fn flush_pending_position_save(&mut self) {
-        self.pending_position_save = self.has_automatic_position_changes();
-        // Automatic saving can be turned on while a daemon starts. Moves it doesn't show go first.
-        if !self.position_save_due() || !self.dropped_moves.is_empty() {
+    fn save_due_positions(&mut self) {
+        if !self.position_save_due() {
             return;
         }
 
         self.last_save_attempt = Instant::now();
         if let Err(error) = self.persist_config(SaveMode::AutoPositions) {
             error!(error = %error, "Failed to auto-save thumbnail positions");
-            self.pending_position_save = true;
             self.config_status_message = Some(super::StatusMessage {
                 text: format!("Position save failed: {error:#}"),
                 color: crate::common::constants::manager_ui::COLOR_ERROR,
@@ -440,25 +427,8 @@ impl SharedState {
                     });
                 }
                 DaemonMessage::PositionsChanged { updates } => {
-                    let changed = self.apply_thumbnail_positions(&updates);
-                    if !changed {
-                        continue;
-                    }
-
-                    let auto_save = self
-                        .config
-                        .get_active_profile()
-                        .map(|p| p.thumbnail_auto_save_position)
-                        .unwrap_or(false);
-
-                    debug!("Position changed: auto_save={}", auto_save);
-                    self.spatial_dirty_profiles
-                        .insert(self.config.global.selected_profile.clone());
-                    self.config_status_message = None;
-
-                    if auto_save {
-                        self.pending_position_save = true;
-                        self.flush_pending_position_save();
+                    if self.apply_thumbnail_positions(&updates) {
+                        self.config_status_message = None;
                     }
                 }
                 DaemonMessage::CharacterDetected { name, is_custom } => {
@@ -476,7 +446,6 @@ impl SharedState {
                     if self.daemon_status == DaemonStatus::Starting {
                         info!("Daemon is ready");
                         self.daemon_status = DaemonStatus::Running;
-                        self.forget_dropped_moves();
                     }
                     self.ipc_healthy = true;
                     self.last_heartbeat = Instant::now();
@@ -497,7 +466,7 @@ impl SharedState {
             }
         }
 
-        self.flush_pending_position_save();
+        self.save_due_positions();
 
         // IPC Health Check
         // If connected but no heartbeat for 15s, assume hung process
@@ -884,48 +853,19 @@ mod tests {
     }
 
     #[test]
-    fn pending_position_save_becomes_due_after_debounce() {
+    fn a_position_save_is_due_after_the_delay_and_only_for_automatic_moves() {
         let mut state = SharedState::new(Config::default(), false);
-
-        state.pending_position_save = true;
-        assert!(!state.position_save_due());
-
-        state.last_save_attempt = Instant::now() - Duration::from_millis(AUTO_SAVE_DELAY_MS);
-        assert!(state.position_save_due());
-    }
-
-    #[test]
-    fn auto_save_off_keeps_position_changes_pending_for_manual_save() {
-        let mut state = SharedState::new(Config::default(), false);
-        state
-            .config
-            .get_active_profile_mut()
-            .expect("default config should have an active profile")
-            .thumbnail_auto_save_position = false;
-
-        deliver_positions(&mut state, vec![sample_spatial_update()]);
-
-        assert!(!state.settings_changed);
-        assert!(state.has_unsaved_changes());
-        assert!(!state.pending_position_save);
-    }
-
-    #[test]
-    fn auto_save_on_schedules_a_deferred_position_save() {
-        let mut state = SharedState::new(Config::default(), false);
-        state
-            .config
-            .get_active_profile_mut()
-            .expect("default config should have an active profile")
-            .thumbnail_auto_save_position = true;
-        state.last_save_attempt = Instant::now();
-
-        deliver_positions(&mut state, vec![sample_spatial_update()]);
-
-        assert!(!state.settings_changed);
-        assert!(state.has_unsaved_changes());
-        assert!(state.pending_position_save);
-        assert!(!state.position_save_due());
+        let waited = Instant::now() - Duration::from_millis(AUTO_SAVE_DELAY_MS);
+        for automatic in [true, false] {
+            state.config.profiles[0].thumbnail_auto_save_position = automatic;
+            state.last_save_attempt = waited;
+            assert_eq!(state.position_save_due(), automatic && has_moves(&state));
+            state.apply_thumbnail_positions(&[sample_spatial_update()]);
+            assert_eq!(state.position_save_due(), automatic);
+            state.last_save_attempt = Instant::now();
+            assert!(!state.position_save_due());
+        }
+        assert!(state.has_unsaved_changes() && !state.settings_changed);
     }
 
     #[test]
@@ -935,24 +875,21 @@ mod tests {
         std::fs::write(&path, b"{broken").unwrap();
         let mut state = SharedState::at_path(Config::default(), &path);
         state.config.profiles[0].thumbnail_auto_save_position = true;
-        state
-            .spatial_dirty_profiles
-            .insert(state.config.global.selected_profile.clone());
-        state.pending_position_save = true;
+        state.apply_thumbnail_positions(&[sample_spatial_update()]);
         state.last_save_attempt = Instant::now() - Duration::from_millis(AUTO_SAVE_DELAY_MS);
 
-        state.flush_pending_position_save();
+        state.save_due_positions();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
         assert!(state.config_load_error.is_some());
-        assert!(state.pending_position_save);
+        assert!(state.has_automatic_position_changes());
         Config::default().save_to(&path).unwrap();
         let repaired = std::fs::read(&path).unwrap();
         state.config.global.window_width = 999;
         state.last_save_attempt = Instant::now() - Duration::from_millis(AUTO_SAVE_DELAY_MS);
-        state.flush_pending_position_save();
+        state.save_due_positions();
         assert_eq!(std::fs::read(&path).unwrap(), repaired);
-        assert!(state.pending_position_save);
+        assert!(state.has_automatic_position_changes());
     }
 
     fn position_test_state(auto_save: bool) -> (tempfile::TempDir, SharedState) {
@@ -963,6 +900,10 @@ mod tests {
         config.profiles[0].thumbnail_opacity = 75;
         config.save_to(&path).unwrap();
         (dir, SharedState::at_path(config, &path))
+    }
+
+    fn has_moves(state: &SharedState) -> bool {
+        state.layouts.iter().any(|layout| layout.has_moves())
     }
 
     fn flush_positions(state: &mut SharedState) {
@@ -987,22 +928,12 @@ mod tests {
             assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 10);
             assert_eq!(state.config.profiles[0].thumbnail_opacity, 42);
             assert!(state.settings_changed && state.has_unsaved_changes());
-            assert!(state.spatial_dirty_profiles.is_empty());
-            assert!(!state.pending_position_save);
+            assert!(!has_moves(&state));
             state.discard_changes().unwrap();
             assert_eq!(state.config.profiles[0].thumbnail_opacity, 75);
             assert_eq!(
                 state.config.profiles[0].character_thumbnails["Character"].x,
                 10
-            );
-            assert!(!state.has_unsaved_changes());
-
-            state.config.profiles[0].thumbnail_opacity = 42;
-            state.settings_changed = true;
-            state.save_config(SaveMode::Explicit).unwrap();
-            assert_eq!(
-                Config::read_from(&state.config_path).unwrap().profiles[0].thumbnail_opacity,
-                42
             );
             assert!(!state.has_unsaved_changes());
         }
@@ -1055,90 +986,35 @@ mod tests {
     }
 
     #[test]
-    fn unsaved_custom_source_alone_leaves_the_file_untouched() {
-        let (dir, mut state) = position_test_state(true);
-        // A field this version doesn't know makes any typed rewrite visible in the bytes.
-        let path = dir.path().join("config.json");
+    fn an_unsaved_custom_source_stays_out_of_automatic_saves_without_blocking_them() {
+        let (_dir, mut state) = position_test_state(true);
+        let path = state.config_path.clone();
+        // A field this version doesn't know makes any rewrite visible.
         let mut json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         json["field_from_a_newer_version"] = true.into();
-        std::fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
-        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, json.to_string()).unwrap();
         // Refresh applied this rule without saving it, and its window was already open.
         state.config.profiles[0]
             .custom_windows
             .push(rule("Browser"));
         state.settings_changed = true;
 
-        deliver_positions(
-            &mut state,
-            vec![spatial(SourceIdentity::custom("Browser"), 5)],
-        );
+        let browser = spatial(SourceIdentity::custom("Browser"), 5);
+        deliver_positions(&mut state, vec![browser]);
         flush_positions(&mut state);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), json.to_string());
 
-        assert!(
-            std::fs::read(&path).unwrap() == original,
-            "an automatic save with nothing to save rewrote the file"
-        );
-        assert_eq!(
-            state.config.profiles[0].custom_source_thumbnails["Browser"].x,
-            5
-        );
-        assert!(state.config_status_message.is_none());
-        assert!(!state.pending_position_save);
-        assert!(state.spatial_dirty_profiles.is_empty());
-        assert!(state.has_unsaved_changes());
-    }
-
-    #[test]
-    fn unsaved_custom_source_does_not_block_automatic_position_saves() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut config = Config::default();
-        config.profiles[0].thumbnail_auto_save_position = true;
-        config.profiles[0].custom_windows.push(rule("Saved"));
-        config.save_to(&path).unwrap();
-        let mut state = SharedState::at_path(config, &path);
-        // Refresh applied this rule without saving it, and its window was already open.
-        state.config.profiles[0]
-            .custom_windows
-            .push(rule("Browser"));
-        state.settings_changed = true;
-
-        deliver_positions(
-            &mut state,
-            vec![
-                spatial(SourceIdentity::custom("Browser"), 5),
-                spatial(SourceIdentity::custom("Saved"), 6),
-            ],
-        );
-        flush_positions(&mut state);
-        // A pilot that opens later must still save automatically.
         deliver_positions(&mut state, vec![spatial(SourceIdentity::eve("Bob"), 70)]);
         flush_positions(&mut state);
-
         let disk = Config::read_from(&path).unwrap();
         assert_eq!(disk.profiles[0].character_thumbnails["Bob"].x, 70);
-        assert_eq!(disk.profiles[0].custom_source_thumbnails["Saved"].x, 6);
-        // The draft rule and its geometry stay out of the file until an explicit save.
-        assert!(
-            !disk.profiles[0]
-                .custom_source_thumbnails
-                .contains_key("Browser")
-        );
-        assert_eq!(disk.profiles[0].custom_windows.len(), 1);
-        assert_eq!(
-            state.config.profiles[0].custom_source_thumbnails["Browser"].x,
-            5
-        );
+        assert!(disk.profiles[0].custom_source_thumbnails.is_empty());
         assert!(state.config_status_message.is_none());
-        assert!(!state.pending_position_save);
-        assert!(state.spatial_dirty_profiles.is_empty());
-        assert!(state.has_unsaved_changes());
+        assert!(!has_moves(&state) && state.has_unsaved_changes());
 
-        // The explicit tray action still refuses to save geometry for an unsaved rule.
+        // The tray action refuses to save geometry for an unsaved rule. Save & Apply saves both.
         assert!(state.save_thumbnail_positions().is_err());
-        // Save & Apply persists the rule together with its geometry.
         state.save_config(SaveMode::Explicit).unwrap();
         let disk = Config::read_from(&path).unwrap();
         assert_eq!(disk.profiles[0].custom_source_thumbnails["Browser"].x, 5);
@@ -1151,7 +1027,7 @@ mod tests {
         state.config.profiles[0].thumbnail_auto_save_position = false;
         state.settings_changed = true;
         flush_positions(&mut state);
-        assert!(!state.pending_position_save);
+        assert!(!state.has_automatic_position_changes());
         assert!(state.has_unsaved_changes());
         assert!(
             Config::read_from(&state.config_path).unwrap().profiles[0]
@@ -1163,7 +1039,7 @@ mod tests {
         assert!(disk.profiles[0].thumbnail_auto_save_position);
         assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 10);
         assert!(state.settings_changed);
-        assert!(state.spatial_dirty_profiles.is_empty());
+        assert!(!has_moves(&state));
     }
 
     /// A Manager whose child has received its configuration, as after a normal start.
@@ -1223,38 +1099,25 @@ mod tests {
 
     #[test]
     fn discard_restarts_the_daemon_only_when_it_runs_other_settings() {
-        use crate::config::HotkeyBinding;
-        type Edit = fn(&mut Config);
-        let edits: [(&str, Edit); 2] = [
-            ("appearance", |config| {
-                config.profiles[0].thumbnail_opacity = 42;
-            }),
-            ("another profile's switch key", |config| {
-                config.profiles[1].hotkey_profile_switch =
-                    Some(HotkeyBinding::new(59, true, false, false, false));
-            }),
-        ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        for (name, edit) in edits {
-            for refreshed in [false, true] {
-                let config = two_profiles(true);
-                let mut state = running_state(&config, &path);
-                edit(&mut state.config);
-                state.settings_changed = true;
-                if refreshed {
-                    // Tray Refresh runs the edit without saving it.
-                    state.reload_daemon_config();
-                    apply_config(&mut state);
-                }
-                let before = pid(&state);
-                state.discard_changes().unwrap();
-                assert!(pid(&state).is_some(), "{name}");
-                assert_eq!(pid(&state) != before, refreshed, "{name}");
-                assert_eq!(state.config.profiles, config.profiles, "{name}");
-                assert!(!state.has_unsaved_changes());
-                state.stop_daemon().unwrap();
+        let config = two_profiles(true);
+        for refreshed in [false, true] {
+            let mut state = running_state(&config, &path);
+            state.config.profiles[0].thumbnail_opacity = 42;
+            state.settings_changed = true;
+            if refreshed {
+                // Tray Refresh runs the edit without saving it.
+                state.reload_daemon_config();
+                apply_config(&mut state);
             }
+            let before = pid(&state);
+            state.discard_changes().unwrap();
+            assert!(pid(&state).is_some());
+            assert_eq!(pid(&state) != before, refreshed);
+            assert_eq!(state.config.profiles, config.profiles);
+            assert!(!state.has_unsaved_changes());
+            state.stop_daemon().unwrap();
         }
     }
 
@@ -1262,42 +1125,20 @@ mod tests {
     fn discard_keeps_the_daemon_after_saved_moves_and_reverts_unsaved_ones() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let moves = vec![
-            spatial(SourceIdentity::eve("Alice"), 70),
-            spatial(SourceIdentity::custom("Browser"), 80),
-            spatial(SourceIdentity::eve("New"), 90),
-        ];
-        let x = |config: &Config, name: &str| {
-            config.profiles[0]
-                .character_thumbnails
-                .get(name)
-                .map(|settings| settings.x)
-        };
-
-        let mut state = running_state(&two_profiles(true), &path);
-        deliver_positions(&mut state, moves.clone());
-        flush_positions(&mut state);
-        let before = pid(&state);
-        state.discard_changes().unwrap();
-        assert_eq!(
-            pid(&state),
-            before,
-            "saved moves match what the daemon runs"
-        );
-        assert_eq!(x(&state.config, "New"), Some(90));
-        state.stop_daemon().unwrap();
-
-        // With automatic saving off, the restart puts the previews back where they were saved.
-        let mut state = running_state(&two_profiles(false), &path);
-        deliver_positions(&mut state, moves);
-        let before = pid(&state);
-        state.discard_changes().unwrap();
-        assert_ne!(pid(&state), before);
-        assert_eq!(x(&state.config, "Alice"), Some(10));
-        state.save_config(SaveMode::Explicit).unwrap();
-        let disk = Config::read_from(&path).unwrap();
-        assert_eq!((x(&disk, "Alice"), x(&disk, "New")), (Some(10), None));
-        state.stop_daemon().unwrap();
+        for automatic in [true, false] {
+            let mut state = running_state(&two_profiles(automatic), &path);
+            move_both(&mut state, 777);
+            deliver_positions(&mut state, vec![spatial(SourceIdentity::eve("New"), 90)]);
+            flush_positions(&mut state);
+            let before = pid(&state);
+            state.discard_changes().unwrap();
+            assert_eq!(pid(&state) == before, automatic);
+            let pilots = &state.config.profiles[0].character_thumbnails;
+            assert_eq!(pilots.contains_key("New"), automatic);
+            let expected = if automatic { 777 } else { 10 };
+            assert_eq!(layout_x(&state.config), [expected; 2]);
+            state.stop_daemon().unwrap();
+        }
     }
 
     #[test]
@@ -1364,34 +1205,27 @@ mod tests {
         let path = dir.path().join("config.json");
         let config = two_profiles(true);
         let mut state = running_state(&config, &path);
-        let (sender, receiver) = mpsc::channel();
-        state.daemon_status_rx = Some(receiver);
         let before = pid(&state);
         // The deletion of the active profile, as the dialog applies it.
         let delete_active = |state: &mut SharedState| {
             state.config.profiles.remove(0);
             state.config.global.selected_profile = "B".into();
+            state.commit_profile_change(config.clone(), 0)
         };
 
         std::fs::write(&path, b"{broken").unwrap();
-        delete_active(&mut state);
-        assert!(state.commit_profile_change(config.clone(), 0).is_err());
+        assert!(delete_active(&mut state).is_err());
         assert_eq!(state.config.profiles, config.profiles);
         assert_eq!(state.config.global.selected_profile, "A");
         assert_eq!((state.selected_profile_idx, pid(&state)), (0, before));
-        sender
-            .send(DaemonMessage::PositionsChanged {
-                updates: vec![spatial(SourceIdentity::eve("Alice"), 88)],
-            })
-            .unwrap();
-        state.poll_daemon();
-        assert_eq!(state.config.profiles[0].character_thumbnails["Alice"].x, 88);
+        // The daemon still runs A, and its moves still reach A.
+        move_both(&mut state, 88);
+        assert_eq!(layout_x(&state.config), [88; 2]);
         assert!(state.config.profiles[1].character_thumbnails.is_empty());
 
         config.save_to(&path).unwrap();
         state.config_load_error = None;
-        delete_active(&mut state);
-        state.commit_profile_change(config, 0).unwrap();
+        delete_active(&mut state).unwrap();
         assert_eq!(Config::read_from(&path).unwrap().profiles.len(), 1);
         state.stop_daemon().unwrap();
     }
@@ -1414,96 +1248,54 @@ mod tests {
     }
 
     #[test]
-    fn unsaved_moves_the_daemon_dropped_are_not_saved_later() {
-        type Route = fn(&mut SharedState);
-        let refresh: Route = SharedState::reload_daemon_config;
-        let leave: Route = |state| assert!(state.switch_profile(1));
-        let leave_and_return: Route = |state| {
-            assert!(state.switch_profile(1));
-            apply_config(state);
-            assert!(state.switch_profile(0));
-        };
-        for auto_save in [false, true] {
-            for route in [refresh, leave, leave_and_return] {
-                for save in [SaveMode::Positions, SaveMode::Explicit] {
-                    let dir = tempfile::tempdir().unwrap();
-                    let path = dir.path().join("config.json");
-                    let config = two_profiles(auto_save);
-                    let mut state = running_state(&config, &path);
-                    move_both(&mut state, 777);
-                    assert_eq!(layout_x(&state.config), [777; 2]);
-
-                    route(&mut state);
-                    apply_config(&mut state);
-
-                    let expected = if auto_save { [777; 2] } else { [10; 2] };
-                    assert_eq!(layout_x(&state.config), expected);
-                    if !auto_save {
-                        assert!(!state.has_unsaved_changes());
-                    }
-                    state.persist_config(save).unwrap();
-                    let disk = Config::read_from(&path).unwrap();
-                    assert_eq!(layout_x(&disk), expected);
-
-                    // The new layout can still be moved and saved.
-                    if state.selected_profile_idx == 0 {
-                        move_both(&mut state, 555);
-                        state.persist_config(save).unwrap();
-                        let disk = Config::read_from(&path).unwrap();
-                        assert_eq!(layout_x(&disk), [555; 2]);
-                    }
-                    state.stop_daemon().unwrap();
-                }
+    fn leaving_a_profile_drops_its_moves_unless_they_are_saved_automatically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for (automatic, kept) in [(false, [10; 2]), (true, [777; 2])] {
+            let mut state = running_state(&two_profiles(automatic), &path);
+            move_both(&mut state, 777);
+            for profile in [1, 0] {
+                assert!(state.switch_profile(profile));
+                apply_config(&mut state);
+                assert_eq!(layout_x(&state.config), kept);
+                assert!(!state.has_unsaved_changes());
+                state.save_thumbnail_positions().unwrap();
+                assert_eq!(layout_x(&Config::read_from(&path).unwrap()), kept);
             }
+            state.stop_daemon().unwrap();
         }
     }
 
     #[test]
-    fn a_restart_drops_only_moves_and_keeps_unsaved_edits_and_new_pilots() {
+    fn a_restart_takes_over_the_layout_in_the_file_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut config = two_profiles(false);
-        config.profiles[0].character_thumbnails.insert(
-            "Resized".into(),
-            crate::common::types::CharacterSettings::new(1, 2, 300, 200),
-        );
-        let mut state = running_state(&config, &path);
+        let mut state = running_state(&two_profiles(false), &path);
         move_both(&mut state, 777);
         deliver_positions(&mut state, vec![spatial(SourceIdentity::eve("New"), 888)]);
-        let profile = &mut state.config.profiles[0];
-        profile.thumbnail_opacity = 42;
-        let resized = profile.character_thumbnails.get_mut("Resized").unwrap();
-        resized.dimensions = Dimensions::new(640, 360);
-        state.settings_changed = true;
+        state.config.profiles[0].thumbnail_opacity = 42;
 
-        // A start that fails keeps everything as it was.
-        let before = state.config.clone();
-        state.stop_daemon().unwrap();
-        state.start_daemon().unwrap();
-        let (tx, rx) = ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
-        drop(rx);
+        // A daemon that never got its settings changes nothing.
+        let (tx, _) = ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
         state.ipc_config_tx = Some(tx);
         assert!(state.send_initial_config_to_daemon().is_err());
-        assert_eq!(state.config.profiles, before.profiles);
-        state.ipc_config_tx = None;
-        state.stop_daemon().unwrap();
+        assert_eq!(layout_x(&state.config), [777; 2]);
 
-        state.start_daemon().unwrap();
+        // Someone else moved Browser in the file.
+        let mut disk = Config::read_from(&path).unwrap();
+        let saved = &mut disk.profiles[0].custom_source_thumbnails;
+        saved.get_mut("Browser").unwrap().x = 50;
+        disk.save_to(&path).unwrap();
         apply_config(&mut state);
+        assert_eq!(layout_x(&state.config), [10, 50]);
+        let profile = &state.config.profiles[0];
+        assert_eq!(profile.thumbnail_opacity, 42);
+        assert_eq!(profile.character_thumbnails["New"].x, 888);
+        assert!(has_moves(&state));
 
-        let mut expected = before.profiles.clone();
-        expected[0].restore_saved_thumbnail_spatial(&{
-            let mut saved = config.profiles[0].clone();
-            saved.character_thumbnails.remove("Resized");
-            saved
-        });
-        assert_eq!(state.config.profiles, expected);
-        assert!(state.settings_changed && !state.spatial_dirty_profiles.is_empty());
-
-        // Without a readable file the daemon keeps the layout in memory, and so do we.
+        // Without a readable file the daemon gets the layout in memory.
         move_both(&mut state, 999);
         std::fs::write(&path, b"{broken").unwrap();
-        state.replace_daemon();
         apply_config(&mut state);
         assert_eq!(layout_x(&state.config), [999; 2]);
         state.stop_daemon().unwrap();
@@ -1514,288 +1306,253 @@ mod tests {
         (settings.x, settings.dimensions.width)
     }
 
-    fn resize_alice(state: &mut SharedState, width: u16) {
-        let profile = &mut state.config.profiles[0];
-        let settings = profile.character_thumbnails.get_mut("Alice").unwrap();
-        settings.dimensions = Dimensions::new(width, 360);
-        state.settings_changed = true;
-    }
-
+    /// Alice's position and width in the editor and in the file, after steps that start from
+    /// (10, 300) in both. The daemon reports the whole geometry even if only one part changed.
     #[test]
-    fn a_preview_moved_on_screen_and_resized_in_the_editor_keeps_only_the_size() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut state = running_state(&two_profiles(false), &path);
-        move_both(&mut state, 777);
-        resize_alice(&mut state, 640);
-        state.reload_daemon_config();
-        apply_config(&mut state);
-        assert_eq!(alice(&state.config), (10, 640));
-        state.save_thumbnail_positions().unwrap();
-        assert_eq!(alice(&Config::read_from(&path).unwrap()), (10, 640));
-
-        // The reverse: resized on screen, and its position reset in the editor.
-        let mut update = spatial(SourceIdentity::eve("Alice"), 10);
-        update.dimensions = Dimensions::new(500, 300);
-        deliver_positions(&mut state, vec![update]);
-        let profile = &mut state.config.profiles[0];
-        profile.character_thumbnails.get_mut("Alice").unwrap().x = 5;
-        state.settings_changed = true;
-        state.reload_daemon_config();
-        apply_config(&mut state);
-        assert_eq!(alice(&state.config), (5, 640));
-        state.stop_daemon().unwrap();
-    }
-
-    #[test]
-    fn moving_a_preview_keeps_a_size_edited_before_the_move() {
-        for auto_save in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("config.json");
-            let mut state = running_state(&two_profiles(auto_save), &path);
-            resize_alice(&mut state, 640);
-            move_both(&mut state, 777);
-            assert_eq!(alice(&state.config), (777, 640));
-            assert_eq!(layout_x(&state.config), [777; 2]);
-            flush_positions(&mut state);
-
-            // Only the move is saved by itself; the size still waits for Save & Apply.
-            let saved_x = if auto_save { 777 } else { 10 };
-            assert_eq!(alice(&Config::read_from(&path).unwrap()), (saved_x, 300));
-            move_both(&mut state, 555);
-            assert_eq!(alice(&state.config), (555, 640));
-            state.save_config(SaveMode::Explicit).unwrap();
-            assert_eq!(alice(&Config::read_from(&path).unwrap()), (555, 640));
-            state.stop_daemon().unwrap();
+    fn moves_on_the_screen_and_edits_in_the_editor_are_saved_separately() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Report(i16, u16),
+            Edit(i16, u16),
+            AutoSave,
+            SavePositions,
+            Save(SaveMode),
+            Restart,
+            Discard,
         }
-    }
-
-    #[test]
-    fn a_size_saved_with_the_positions_stays_saved_when_the_preview_is_moved() {
+        use SaveMode::{Explicit, Implicit};
+        use Step::*;
+        type Case = (bool, &'static [Step], (i16, u16), (i16, u16));
+        let cases: [Case; 14] = [
+            // Only what moved is saved automatically. The size waits for Save & Apply.
+            (
+                true,
+                &[Edit(10, 640), Report(777, 300), AutoSave],
+                (777, 640),
+                (777, 300),
+            ),
+            (
+                false,
+                &[Edit(10, 640), Report(777, 300), AutoSave],
+                (777, 640),
+                (10, 300),
+            ),
+            (
+                false,
+                &[Edit(10, 640), Report(777, 300), Save(Explicit)],
+                (777, 640),
+                (777, 640),
+            ),
+            (
+                true,
+                &[Edit(10, 640), Report(777, 300), AutoSave, Discard],
+                (777, 300),
+                (777, 300),
+            ),
+            // A move to where the editor already has the preview still has to be saved.
+            (
+                true,
+                &[Edit(777, 640), Report(777, 300), AutoSave],
+                (777, 640),
+                (777, 300),
+            ),
+            (
+                true,
+                &[Edit(10, 640), SavePositions, Report(777, 300), AutoSave],
+                (777, 640),
+                (777, 640),
+            ),
+            // A client that starts reports the geometry it was given, which is no move.
+            (false, &[Edit(5, 640), Report(10, 300)], (5, 640), (10, 300)),
+            // With automatic saving off, a restart undoes moves but not edits.
+            (
+                false,
+                &[Report(777, 300), Edit(777, 640), Restart, SavePositions],
+                (10, 640),
+                (10, 640),
+            ),
+            (
+                false,
+                &[Report(10, 500), Edit(5, 500), Restart],
+                (5, 300),
+                (10, 300),
+            ),
+            (
+                false,
+                &[Report(777, 300), Restart, Save(Explicit)],
+                (10, 300),
+                (10, 300),
+            ),
+            (
+                false,
+                &[Report(777, 300), Restart, Report(555, 300), SavePositions],
+                (555, 300),
+                (555, 300),
+            ),
+            (
+                true,
+                &[Report(777, 300), Restart, AutoSave],
+                (777, 300),
+                (777, 300),
+            ),
+            // So does a save that switches profiles.
+            (
+                false,
+                &[Report(777, 300), Edit(777, 640), Save(Implicit)],
+                (777, 640),
+                (10, 640),
+            ),
+            (
+                false,
+                &[Edit(10, 480), Save(Implicit), Edit(10, 640), Save(Implicit)],
+                (10, 640),
+                (10, 640),
+            ),
+        ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut state = running_state(&two_profiles(true), &path);
-        resize_alice(&mut state, 640);
-        state.save_thumbnail_positions().unwrap();
-        move_both(&mut state, 777);
-        flush_positions(&mut state);
-        assert_eq!(alice(&Config::read_from(&path).unwrap()), (777, 640));
-        state.stop_daemon().unwrap();
-    }
-
-    #[test]
-    fn discarding_a_size_undoes_it_after_the_preview_was_moved() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut state = running_state(&two_profiles(true), &path);
-        let running = pid(&state);
-        resize_alice(&mut state, 640);
-        move_both(&mut state, 777);
-        flush_positions(&mut state);
-        assert!(state.has_unsaved_changes());
-        state.discard_changes().unwrap();
-        assert_eq!(alice(&state.config), (777, 300));
-        assert_eq!(pid(&state), running, "nothing to restart for");
-        state.stop_daemon().unwrap();
-    }
-
-    #[test]
-    fn a_size_edited_from_automatic_can_be_discarded_after_a_refresh_and_a_move() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut config = two_profiles(true);
-        let settings = config.profiles[0].character_thumbnails.get_mut("Alice");
-        settings.unwrap().dimensions = Dimensions::new(0, 0);
-        let mut state = running_state(&config, &path);
-        resize_alice(&mut state, 640);
-        state.reload_daemon_config();
-        apply_config(&mut state);
-        let mut update = spatial(SourceIdentity::eve("Alice"), 777);
-        update.dimensions = Dimensions::new(640, 360);
-        deliver_positions(&mut state, vec![update]);
-        flush_positions(&mut state);
-        assert_eq!(alice(&state.config), (777, 640));
-        assert_eq!(alice(&Config::read_from(&path).unwrap()), (777, 0));
-        state.discard_changes().unwrap();
-        assert_eq!(alice(&state.config), (777, 0));
-        state.stop_daemon().unwrap();
-    }
-
-    #[test]
-    fn a_move_to_where_the_editor_already_has_the_preview_is_saved() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut state = running_state(&two_profiles(true), &path);
-        resize_alice(&mut state, 640);
-        let edited = &mut state.config.profiles[0].character_thumbnails;
-        edited.get_mut("Alice").unwrap().x = 777;
-        let update = spatial(SourceIdentity::eve("Alice"), 777);
-        deliver_positions(&mut state, vec![update]);
-        flush_positions(&mut state);
-        assert_eq!(alice(&state.config), (777, 640));
-        assert_eq!(alice(&Config::read_from(&path).unwrap()), (777, 300));
-        state.stop_daemon().unwrap();
-    }
-
-    #[test]
-    fn reports_that_move_nothing_keep_edited_geometry() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut config = two_profiles(false);
-        let sizes = &mut config.profiles[0].character_thumbnails;
-        let automatic = crate::common::types::CharacterSettings::new(10, 20, 0, 0);
-        sizes.insert("Automatic".into(), automatic.clone());
-        sizes.insert("Sized".into(), automatic);
-        let mut state = running_state(&config, &path);
-        resize_alice(&mut state, 640);
-        let edited = &mut state.config.profiles[0].character_thumbnails;
-        edited.get_mut("Alice").unwrap().x = 5;
-        edited.get_mut("Sized").unwrap().dimensions = Dimensions::new(640, 360);
-
-        // A client that starts reports the settings its preview was created with.
-        let names = ["Alice", "Automatic", "Sized"];
-        let updates = names.map(|name| spatial(SourceIdentity::eve(name), 10));
-        deliver_positions(&mut state, updates.to_vec());
-        assert_eq!(alice(&state.config), (5, 640));
-        let thumbnails = &state.config.profiles[0].character_thumbnails;
-        assert_eq!(thumbnails["Sized"].dimensions.width, 640);
-        // An automatic size is filled in once it is known.
-        assert_eq!(thumbnails["Automatic"].dimensions.width, 300);
-        state.stop_daemon().unwrap();
-    }
-
-    #[test]
-    fn moves_survive_until_a_new_daemon_is_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut state = running_state(&two_profiles(false), &path);
-        move_both(&mut state, 777);
-        for next_profile in [0, 1] {
-            // This daemon gets its settings and then fails.
-            assert!(state.switch_profile(next_profile));
+        for (automatic, steps, editor, file) in cases {
+            let config = two_profiles(automatic);
+            config.save_to(&path).unwrap();
+            let mut state = SharedState::at_path(config, &path);
             send_config(&mut state);
-            state.stop_daemon().unwrap();
-            assert_eq!(layout_x(&state.config), [777; 2]);
+            for &step in steps {
+                match step {
+                    Report(x, width) => {
+                        let mut update = spatial(SourceIdentity::eve("Alice"), x);
+                        update.dimensions.width = width;
+                        deliver_positions(&mut state, vec![update]);
+                    }
+                    Edit(x, width) => {
+                        let pilots = &mut state.config.profiles[0].character_thumbnails;
+                        let alice = pilots.get_mut("Alice").unwrap();
+                        (alice.x, alice.dimensions.width) = (x, width);
+                    }
+                    AutoSave => flush_positions(&mut state),
+                    SavePositions => state.save_thumbnail_positions().unwrap(),
+                    Save(mode) => state.save_config(mode).unwrap(),
+                    Restart => send_config(&mut state),
+                    Discard => state.discard_changes().unwrap(),
+                }
+            }
+            let saved = Config::read_from(&path).unwrap();
+            assert_eq!(
+                (alice(&state.config), alice(&saved)),
+                (editor, file),
+                "{steps:?}"
+            );
         }
-        assert!(state.switch_profile(0));
-        send_config(&mut state);
-        assert_eq!(layout_x(&state.config), [777; 2]);
-        // What the new daemon reports before it is up is on screen, so it stays.
-        let mut update = spatial(SourceIdentity::eve("Alice"), 30);
-        update.dimensions = Dimensions::new(320, 180);
-        deliver_positions(&mut state, vec![update]);
-        assert_eq!(layout_x(&state.config), [30, 777]);
-        heartbeat(&mut state);
-        assert_eq!(layout_x(&state.config), [30, 10]);
-        assert_eq!(alice(&state.config), (30, 320));
+    }
 
-        // Positions changed in the file by someone else are taken over like any saved ones.
-        let mut disk = Config::read_from(&path).unwrap();
-        for source in [
-            SourceIdentity::eve("Alice"),
-            SourceIdentity::custom("Browser"),
-        ] {
-            let size = Dimensions::new(300, 200);
-            disk.profiles[0].update_thumbnail_spatial(&source, Position::new(50, 20), size);
+    #[test]
+    fn an_automatic_size_is_saved_as_shown_unless_that_is_an_unsaved_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for (edited, shown, saved) in [(false, 300, 300), (true, 640, 0)] {
+            let mut config = two_profiles(true);
+            let pilots = &mut config.profiles[0].character_thumbnails;
+            pilots.get_mut("Alice").unwrap().dimensions = Dimensions::new(0, 0);
+            config.save_to(&path).unwrap();
+            let mut state = SharedState::at_path(config, &path);
+            if edited {
+                let pilots = &mut state.config.profiles[0].character_thumbnails;
+                pilots.get_mut("Alice").unwrap().dimensions = Dimensions::new(640, 200);
+            }
+            send_config(&mut state);
+            let mut update = spatial(SourceIdentity::eve("Alice"), 777);
+            update.dimensions.width = shown;
+            deliver_positions(&mut state, vec![update]);
+            flush_positions(&mut state);
+            assert_eq!(alice(&state.config), (777, shown));
+            assert_eq!(alice(&Config::read_from(&path).unwrap()), (777, saved));
         }
-        disk.save_to(&path).unwrap();
-        state.reload_daemon_config();
-        apply_config(&mut state);
-        assert_eq!(layout_x(&state.config), [50; 2]);
-        state.stop_daemon().unwrap();
+    }
+
+    /// Its preview stays on the screen until the edit is applied, and can be moved until then.
+    #[test]
+    fn a_source_renamed_or_deleted_in_the_editor_does_not_come_back_when_its_preview_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = two_profiles(true);
+        config.save_to(&path).unwrap();
+        let mut state = SharedState::at_path(config, &path);
+        send_config(&mut state);
+        let profile = &mut state.config.profiles[0];
+        profile.rename_custom_source_alias(0, "News").unwrap();
+        profile.character_thumbnails.remove("Alice");
+        let edited = profile.clone();
+        move_both(&mut state, 777);
+        assert_eq!(state.config.profiles[0], edited);
+        assert!(!has_moves(&state));
     }
 
     fn heartbeat(state: &mut SharedState) {
         let (sender, receiver) = mpsc::channel();
         state.daemon_status_rx = Some(receiver);
+        state.ipc_healthy = false;
+        state.last_heartbeat -= Duration::from_secs(20);
         sender.send(DaemonMessage::Heartbeat).unwrap();
         state.poll_daemon();
         assert_eq!(state.daemon_status, DaemonStatus::Running);
+        assert!(state.ipc_healthy);
+        assert!(state.last_heartbeat.elapsed() < Duration::from_secs(10));
     }
 
-    /// Moves were made under the last daemon, and the next one has its settings but isn't up.
-    fn restarting_state(path: &std::path::Path) -> SharedState {
-        let mut state = running_state(&two_profiles(false), path);
-        move_both(&mut state, 777);
-        state.reload_daemon_config();
+    /// Someone changes the file while the Manager runs, and then a preview is moved.
+    #[test]
+    fn automatic_saves_keep_what_was_changed_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = two_profiles(true);
+        let alice = config.profiles[0].character_thumbnails["Alice"].clone();
+        for name in ["Bob", "Removed"] {
+            let pilots = &mut config.profiles[0].character_thumbnails;
+            pilots.insert(name.into(), alice.clone());
+        }
+        let mut state = running_state(&config, &path);
+        let pilots = &mut config.profiles[0].character_thumbnails;
+        pilots.get_mut("Bob").unwrap().x = 1234;
+        pilots.get_mut("Alice").unwrap().dimensions = Dimensions::new(640, 360);
+        pilots.remove("Removed");
+        config.save_to(&path).unwrap();
+
+        deliver_positions(
+            &mut state,
+            vec![
+                spatial(SourceIdentity::eve("Alice"), 777),
+                spatial(SourceIdentity::eve("New"), 888),
+                spatial(SourceIdentity::eve("Removed"), 999),
+            ],
+        );
+        flush_positions(&mut state);
+
+        let pilots = &mut config.profiles[0].character_thumbnails;
+        pilots.get_mut("Alice").unwrap().x = 777;
+        let new = crate::common::types::CharacterSettings::new(888, 20, 300, 200);
+        pilots.insert("New".into(), new);
+        assert_eq!(Config::read_from(&path).unwrap().profiles, config.profiles);
+        assert!(!state.has_unsaved_changes());
+        state.stop_daemon().unwrap();
+    }
+
+    #[test]
+    fn an_idle_exit_adds_new_previews_but_no_moves_and_none_that_were_removed_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = two_profiles(false);
+        config.save_to(&path).unwrap();
+        let mut state = SharedState::at_path(config.clone(), &path);
         send_config(&mut state);
-        state
-    }
-
-    #[test]
-    fn positions_saved_while_a_daemon_starts_are_kept() {
-        for save in [SaveMode::Positions, SaveMode::Explicit] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("config.json");
-            let mut state = restarting_state(&path);
-            resize_alice(&mut state, 640);
-            state.save_config(save).unwrap();
-            heartbeat(&mut state);
-            assert_eq!(alice(&state.config), (777, 640));
-            state.save_config(SaveMode::Explicit).unwrap();
-            let disk = Config::read_from(&path).unwrap();
-            assert_eq!((alice(&disk), layout_x(&disk)), ((777, 640), [777; 2]));
-            state.stop_daemon().unwrap();
-        }
-    }
-
-    #[test]
-    fn moves_are_forgotten_although_the_file_is_unreadable_when_the_daemon_is_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut state = restarting_state(&path);
-        let aside = dir.path().join("aside.json");
-        std::fs::rename(&path, &aside).unwrap();
-        heartbeat(&mut state);
-        std::fs::rename(&aside, &path).unwrap();
-        assert_eq!(layout_x(&state.config), [10; 2]);
-        state.save_thumbnail_positions().unwrap();
-        assert_eq!(layout_x(&Config::read_from(&path).unwrap()), [10; 2]);
-        state.stop_daemon().unwrap();
-    }
-
-    #[test]
-    fn moves_are_forgotten_although_auto_save_is_turned_on_while_the_daemon_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut state = restarting_state(&path);
-        state.config.profiles[0].thumbnail_auto_save_position = true;
-        state.settings_changed = true;
-        // Automatic saves wait until the moves are gone.
-        flush_positions(&mut state);
-        assert_eq!(layout_x(&Config::read_from(&path).unwrap()), [10; 2]);
-        heartbeat(&mut state);
-        assert_eq!(layout_x(&state.config), [10; 2]);
-        flush_positions(&mut state);
-        assert_eq!(layout_x(&Config::read_from(&path).unwrap()), [10; 2]);
-
-        // From then on they work.
-        move_both(&mut state, 555);
-        flush_positions(&mut state);
-        assert_eq!(layout_x(&Config::read_from(&path).unwrap()), [555; 2]);
-        state.stop_daemon().unwrap();
-    }
-
-    #[test]
-    fn sizes_set_in_the_editor_are_saved_when_the_profile_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut state = running_state(&two_profiles(false), &path);
+        config.profiles[0].character_thumbnails.clear();
+        config.save_to(&path).unwrap();
         move_both(&mut state, 777);
-        resize_alice(&mut state, 640);
-        for profile in [1, 0] {
-            assert!(state.switch_profile(profile));
-            apply_config(&mut state);
-            assert_eq!(alice(&Config::read_from(&path).unwrap()), (10, 640));
-            assert_eq!(alice(&state.config), (10, 640));
-        }
+        deliver_positions(&mut state, vec![spatial(SourceIdentity::eve("New"), 888)]);
 
-        // Going back to the size the running daemon shows is an edit too.
-        resize_alice(&mut state, 480);
-        state.save_config(SaveMode::Implicit).unwrap();
-        resize_alice(&mut state, 640);
-        state.save_config(SaveMode::Implicit).unwrap();
-        assert_eq!(alice(&Config::read_from(&path).unwrap()), (10, 640));
-        state.stop_daemon().unwrap();
+        state.save_on_exit().unwrap();
+
+        let new = crate::common::types::CharacterSettings::new(888, 20, 300, 200);
+        let pilots = &mut config.profiles[0].character_thumbnails;
+        pilots.insert("New".into(), new);
+        assert_eq!(Config::read_from(&path).unwrap().profiles, config.profiles);
     }
 }

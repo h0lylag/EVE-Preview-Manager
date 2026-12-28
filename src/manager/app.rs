@@ -945,100 +945,35 @@ mod tests {
     fn idle_exit_keeps_newer_settings_and_writes_only_a_changed_window_size() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        Config::default().save_to(&path).unwrap();
-        let exit_with = |width: u16| {
-            let mut state = SharedState::at_path(Config::load_from(&path).unwrap(), &path);
-            // Another writer saves a newer setting while this Manager sits idle.
-            let mut newer = Config::read_from(&path).unwrap();
-            newer.profiles[0].thumbnail_enabled = !newer.profiles[0].thumbnail_enabled;
-            newer.save_to(&path).unwrap();
+        // Another writer changes the file while this Manager sits idle.
+        let exit_after = |width: u16, newer: Option<&[u8]>| {
+            Config::default().save_to(&path).unwrap();
+            let mut state = SharedState::at_path(Config::default(), &path);
             state.config.global.window_width = width;
-            let mut app = test_app(Config::default());
-            app.state = Arc::new(Mutex::new(state));
-            app.on_exit(None);
-            newer
-        };
-
-        let newer = exit_with(Config::default().global.window_width + 50);
-        let saved = Config::read_from(&path).unwrap();
-        assert_eq!(
-            saved.profiles[0].thumbnail_enabled,
-            newer.profiles[0].thumbnail_enabled
-        );
-        assert_eq!(saved.global.window_width, newer.global.window_width + 50);
-
-        // An unchanged size leaves the file's bytes alone.
-        let width = saved.global.window_width;
-        let state = SharedState::at_path(Config::load_from(&path).unwrap(), &path);
-        let before = std::fs::read(&path).unwrap();
-        let mut app = test_app(Config::default());
-        app.state = Arc::new(Mutex::new(state));
-        app.on_exit(None);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-
-        // A file that can no longer be read is never replaced from memory.
-        for bytes in [None, Some(b"{broken".as_slice())] {
-            let mut state = SharedState::at_path(Config::load_from(&path).unwrap(), &path);
-            state.config.global.window_width = width + 1;
-            match bytes {
+            match newer {
                 Some(bytes) => std::fs::write(&path, bytes).unwrap(),
                 None => std::fs::remove_file(&path).unwrap(),
             }
             let mut app = test_app(Config::default());
             app.state = Arc::new(Mutex::new(state));
             app.on_exit(None);
-            assert_eq!(std::fs::read(&path).ok().as_deref(), bytes);
-            Config::default().save_to(&path).unwrap();
-        }
-    }
-
-    #[test]
-    fn idle_exit_keeps_new_pilots_without_saving_drags() {
-        use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
-        use crate::common::types::{Dimensions, Position, SourceIdentity};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut config = Config::default();
-        config.profiles[0].thumbnail_auto_save_position = false;
-        let size = Dimensions::new(240, 135);
-        for name in ["Alice", "Carol"] {
-            config.profiles[0].update_thumbnail_spatial(
-                &SourceIdentity::eve(name),
-                Position::new(10, 10),
-                size,
-            );
-        }
-        config.save_to(&path).unwrap();
-
-        let mut state = SharedState::at_path(Config::load_from(&path).unwrap(), &path);
-        // An unsaved drag of a saved pilot, and a pilot discovered since startup.
-        let (sender, receiver) = std::sync::mpsc::channel();
-        state.daemon_status_rx = Some(receiver);
-        let updates = [("Alice", 500), ("Bob", 300)]
-            .map(|(name, x)| {
-                ThumbnailSpatialUpdate::new(SourceIdentity::eve(name), Position::new(x, 40), size)
-            })
-            .to_vec();
-        sender
-            .send(DaemonMessage::PositionsChanged { updates })
-            .unwrap();
-        state.poll_daemon();
-        // Another writer changes a setting and deletes Carol while this Manager is idle.
-        let mut newer = Config::read_from(&path).unwrap();
+            std::fs::read(&path).ok()
+        };
+        let mut newer = Config::default();
+        let width = newer.global.window_width;
         newer.profiles[0].thumbnail_enabled = !newer.profiles[0].thumbnail_enabled;
-        newer.profiles[0].character_thumbnails.remove("Carol");
-        newer.save_to(&path).unwrap();
+        let json = serde_json::to_vec(&newer).unwrap();
 
-        let mut app = test_app(Config::default());
-        app.state = Arc::new(Mutex::new(state));
-        app.on_exit(None);
+        assert_eq!(exit_after(width, Some(&json)), Some(json.clone()));
+        exit_after(width + 50, Some(&json));
+        let saved = Config::read_from(&path).unwrap();
+        assert_eq!(saved.profiles, newer.profiles);
+        assert_eq!(saved.global.window_width, width + 50);
 
-        let saved = &Config::read_from(&path).unwrap().profiles[0];
-        let position = |name: &str| saved.character_thumbnails.get(name).map(|t| (t.x, t.y));
-        assert_eq!(position("Alice"), Some((10, 10)));
-        assert_eq!(position("Bob"), Some((300, 40)));
-        assert_eq!(position("Carol"), None);
-        assert_eq!(saved.thumbnail_enabled, newer.profiles[0].thumbnail_enabled);
+        // A file that can no longer be read is never replaced from memory.
+        for bytes in [None, Some(b"{broken".as_slice())] {
+            assert_eq!(exit_after(width + 50, bytes).as_deref(), bytes);
+        }
     }
 
     fn test_app(config: Config) -> ManagerApp {

@@ -491,50 +491,52 @@ impl Profile {
     }
 
     /// Go back to the geometry in `saved`, except for positions and sizes that differ from
-    /// `synced`: those were set in the editor. The two are judged separately, because one
+    /// `reported`: those were set in the editor. The two are judged separately, because one
     /// preview can be moved on screen and resized in the editor.
-    pub(crate) fn restore_unedited_thumbnail_spatial(&mut self, saved: &Self, synced: &Self) {
-        for (current, saved, synced) in [
+    pub(crate) fn restore_unedited_thumbnail_spatial(&mut self, saved: &Self, reported: &Self) {
+        for (current, saved, reported) in [
             (
                 &mut self.character_thumbnails,
                 &saved.character_thumbnails,
-                &synced.character_thumbnails,
+                &reported.character_thumbnails,
             ),
             (
                 &mut self.custom_source_thumbnails,
                 &saved.custom_source_thumbnails,
-                &synced.custom_source_thumbnails,
+                &reported.custom_source_thumbnails,
             ),
         ] {
             for (name, settings) in current {
-                let (Some(saved), Some(synced)) = (saved.get(name), synced.get(name)) else {
+                let (Some(saved), Some(reported)) = (saved.get(name), reported.get(name)) else {
                     continue;
                 };
-                if settings.position() == synced.position() {
+                if settings.position() == reported.position() {
                     (settings.x, settings.y) = (saved.x, saved.y);
                 }
-                if settings.dimensions == synced.dimensions {
+                if settings.dimensions == reported.dimensions {
                     settings.dimensions = saved.dimensions;
                 }
             }
         }
     }
 
-    /// Whether every preview has the position and size it has in `saved`.
-    pub(crate) fn thumbnail_spatial_matches(&self, saved: &Self) -> bool {
-        let matches = |ours: &HashMap<String, CharacterSettings>,
-                       saved: &HashMap<String, CharacterSettings>| {
-            ours.iter().all(|(name, ours)| {
-                saved.get(name).is_some_and(|saved| {
-                    ours.position() == saved.position() && ours.dimensions == saved.dimensions
-                })
-            })
-        };
-        matches(&self.character_thumbnails, &saved.character_thumbnails)
-            && matches(
-                &self.custom_source_thumbnails,
-                &saved.custom_source_thumbnails,
-            )
+    /// The settings of every preview, pilots and custom sources alike.
+    pub(crate) fn thumbnails(&self) -> impl Iterator<Item = (SourceIdentity, &CharacterSettings)> {
+        let pilots = self.character_thumbnails.iter();
+        let custom = self.custom_source_thumbnails.iter();
+        pilots
+            .map(|(name, settings)| (SourceIdentity::eve(name), settings))
+            .chain(custom.map(|(name, settings)| (SourceIdentity::custom(name), settings)))
+    }
+
+    /// Whether a preview of `source` can be saved here. A custom source belongs to a rule.
+    pub(crate) fn accepts_thumbnail(&self, source: &SourceIdentity) -> bool {
+        !source.kind.is_custom()
+            || self.custom_source_thumbnails.contains_key(&source.name)
+            || self
+                .custom_windows
+                .iter()
+                .any(|rule| rule.alias == source.name)
     }
 
     pub(crate) fn thumbnail_settings(&self, source: &SourceIdentity) -> Option<&CharacterSettings> {
@@ -967,10 +969,16 @@ impl Config {
         Ok(config)
     }
 
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.profile_name == name)
+    }
+
+    pub fn profile_mut(&mut self, name: &str) -> Option<&mut Profile> {
+        self.profiles.iter_mut().find(|p| p.profile_name == name)
+    }
+
     pub fn get_active_profile(&self) -> Option<&Profile> {
-        self.profiles
-            .iter()
-            .find(|p| p.profile_name == self.global.selected_profile)
+        self.profile(&self.global.selected_profile)
     }
 
     pub fn get_active_profile_mut(&mut self) -> Option<&mut Profile> {
