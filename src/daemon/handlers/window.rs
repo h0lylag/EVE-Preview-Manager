@@ -527,8 +527,7 @@ fn refresh_tracked_window(
         }
 
         let effective_character_name = thumbnail.effective_character_name().to_string();
-        // After a rename that failed part way, the geometry may not be this pilot's.
-        if !effective_character_name.is_empty() && !thumbnail.has_mixed_geometry() {
+        if !effective_character_name.is_empty() {
             let mut settings = if identity.is_eve() {
                 ctx.daemon_config
                     .character_thumbnails
@@ -802,10 +801,9 @@ fn apply_eve_rename(
         .expect("Checked contains_key");
     thumbnail.sync_remembered_character_name(remembered.clone());
     let old_name = thumbnail.character_name.clone();
-    let retrying = thumbnail.rename_pending();
 
     // Repeated property notifications must not interrupt a click or drag.
-    if old_name == new_character_name && !retrying {
+    if old_name == new_character_name {
         return Ok(());
     }
     // Restore the old identity's layout before capturing geometry or applying the
@@ -833,11 +831,7 @@ fn apply_eve_rename(
     let current_pos = Position::new(geom.x, geom.y);
 
     let new_settings = ctx.daemon_config.handle_character_change(
-        if thumbnail.has_mixed_geometry() {
-            ""
-        } else {
-            &old_name
-        },
+        &old_name,
         new_character_name,
         current_pos,
         thumbnail.dimensions.width,

@@ -14,37 +14,6 @@ use crate::manager::{
     state::SharedState, utils::load_tray_icon_pixmap, window_lifecycle::ShowWindowSignal,
 };
 
-/// The desktop's tray service, as ksni last reported it.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TrayWatcher {
-    pub(crate) online: bool,
-    /// Counts the reports, so that a wait can tell whether another came in the meantime.
-    reports: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl Default for TrayWatcher {
-    fn default() -> Self {
-        Self {
-            online: true,
-            reports: 0,
-        }
-    }
-}
-
-/// Whether the desktop has a tray service now.
-///
-/// ksni starts following the service only after it registered the icon, so it misses a loss in
-/// between.
-#[cfg(target_os = "linux")]
-pub(crate) async fn tray_service_exists() -> zbus::Result<bool> {
-    let connection = zbus::Connection::session().await?;
-    let bus = zbus::fdo::DBusProxy::new(&connection).await?;
-    let service = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher")?;
-    Ok(bus.name_has_owner(service).await?)
-}
-
 /// System tray icon integration handling menu events and status updates
 #[cfg(target_os = "linux")]
 pub struct AppTray {
@@ -54,39 +23,12 @@ pub struct AppTray {
     pub(crate) show_window_signal: ShowWindowSignal,
     /// Whether the desktop shows the icon.
     pub(crate) ready: Arc<AtomicBool>,
-    pub(crate) watcher: watch::Sender<TrayWatcher>,
-    /// The profile names in the last menu, and whether it had the hidden row.
-    pub(crate) last_menu: Mutex<(Vec<String>, bool)>,
+    /// Whether the desktop has a tray service, as ksni last reported it.
+    pub(crate) online: watch::Sender<bool>,
 }
 
 #[cfg(target_os = "linux")]
 impl AppTray {
-    /// Whether the menu that names these profiles has a hidden row at the end.
-    ///
-    /// ksni compares each new menu with the previous one, and gives the rows new ids only if
-    /// their number changed. With the old ids, a click on a menu the desktop has not redrawn yet
-    /// would act on the new profile in that place. When as many profiles have other names, adding
-    /// or removing a hidden row makes ksni ignore such a click.
-    fn hidden_row(&self, profile_names: &[String]) -> bool {
-        let mut last = self.last_menu.lock().unwrap_or_else(|e| e.into_inner());
-        if last.0 != profile_names {
-            let hidden_row = if last.0.len() == profile_names.len() {
-                !last.1
-            } else {
-                last.1
-            };
-            *last = (profile_names.to_vec(), hidden_row);
-        }
-        last.1
-    }
-
-    fn report_watcher(&self, online: bool) {
-        self.watcher.send_modify(|watcher| {
-            watcher.online = online;
-            watcher.reports += 1;
-        });
-    }
-
     fn request_show_window(&self) {
         self.show_window_signal.request();
         self.ctx.request_repaint();
@@ -129,13 +71,13 @@ impl ksni::Tray for AppTray {
     /// The tray thread sets `ready` once the icon is registered.
     fn watcher_online(&self) {
         tracing::info!("The system tray is back");
-        self.report_watcher(true);
+        self.online.send_replace(true);
     }
 
     fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
         tracing::warn!(?reason, "The system tray is gone");
         self.ready.store(false, Ordering::Release);
-        self.report_watcher(false);
+        self.online.send_replace(false);
         // Keep the icon's service running for when the tray returns.
         true
     }
@@ -159,9 +101,7 @@ impl ksni::Tray for AppTray {
             }
         };
 
-        let hidden_row = self.hidden_row(&profile_names);
-
-        let mut menu = vec![
+        vec![
             // Show Window item
             StandardItem {
                 label: "Show Window".into(),
@@ -245,17 +185,7 @@ impl ksni::Tray for AppTray {
                 ..Default::default()
             }
             .into(),
-        ];
-        if hidden_row {
-            menu.push(
-                StandardItem {
-                    visible: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        menu
+        ]
     }
 }
 
@@ -304,8 +234,7 @@ mod tests {
                 is_flatpak: false,
                 show_window_signal: ShowWindowSignal::default(),
                 ready: Arc::default(),
-                watcher: watch::Sender::default(),
-                last_menu: Mutex::default(),
+                online: watch::Sender::default(),
             };
             let menu = profile_menu(&tray);
             let labels: Vec<_> = menu.options.iter().map(|item| item.label.clone()).collect();
@@ -327,77 +256,5 @@ mod tests {
             let current = profile_menu(&tray);
             assert_eq!(current.options[current.selected].label, expected);
         }
-    }
-
-    /// ksni reports a returning service before it registers the icon with it, which can fail.
-    #[test]
-    fn a_returning_tray_service_does_not_make_the_icon_ready_by_itself() {
-        let tray = AppTray {
-            state: Arc::new(Mutex::new(SharedState::new(config(&["A"]), false))),
-            ctx: egui::Context::default(),
-            is_flatpak: false,
-            show_window_signal: ShowWindowSignal::default(),
-            ready: Arc::new(AtomicBool::new(true)),
-            watcher: watch::Sender::default(),
-            last_menu: Mutex::default(),
-        };
-        let at_start = *tray.watcher.borrow();
-
-        assert!(tray.watcher_offline(ksni::OfflineReason::No));
-        assert!(!tray.ready.load(Ordering::Acquire));
-        tray.watcher_online();
-        assert!(!tray.ready.load(Ordering::Acquire));
-
-        // Back online, but not as if nothing had happened.
-        assert!(tray.watcher.borrow().online);
-        assert_ne!(*tray.watcher.borrow(), at_start);
-    }
-
-    /// ksni gives its rows new ids, so clicks on an older menu go nowhere, only when the number
-    /// of rows changes. Otherwise a click lands on whatever now has that row.
-    #[test]
-    fn a_menu_naming_other_profiles_has_another_number_of_rows() {
-        let state = Arc::new(Mutex::new(SharedState::new(config(&["A", "B"]), false)));
-        let tray = AppTray {
-            state: state.clone(),
-            ctx: egui::Context::default(),
-            is_flatpak: false,
-            show_window_signal: ShowWindowSignal::default(),
-            ready: Arc::default(),
-            watcher: watch::Sender::default(),
-            last_menu: Mutex::default(),
-        };
-        // Show these profiles and count the rows. ksni gives each profile its own.
-        let rows = |names: &[&str]| -> usize {
-            state.lock().unwrap().config = config(names);
-            let rows = tray.menu().into_iter().map(|item| match item {
-                ksni::MenuItem::RadioGroup(group) => group.options.len(),
-                _ => 1,
-            });
-            rows.sum()
-        };
-        let lists: [&[&str]; 7] = [
-            &["A", "B"],
-            &["A", "C"],
-            &["C", "A"],
-            &["A", "B", "C"],
-            &["A", "B", "D"],
-            &["A", "D"],
-            &["D"],
-        ];
-        for from in lists {
-            for to in lists {
-                // Another list of the same length first, so both states of the hidden row occur.
-                for other in [from.to_vec(), vec!["Other"; from.len()]] {
-                    rows(&other);
-                    let before = rows(from);
-                    assert_eq!(rows(to) != before, to != from, "{from:?} to {to:?}");
-                    assert_eq!(rows(to), rows(to));
-                }
-            }
-        }
-        let before = rows(&["A", "B"]);
-        state.lock().unwrap().selected_profile_idx = 1;
-        assert_eq!(rows(&["A", "B"]), before);
     }
 }

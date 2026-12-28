@@ -27,7 +27,6 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "x1
 egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 ipc-channel = "0.23.0"
 ksni = "0.3.6"
-zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1.54.2", features = ["rt", "macros", "net", "sync", "signal", "time"] }
 png = "0.18.1"
 jiff = { version = "1.1.1", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }

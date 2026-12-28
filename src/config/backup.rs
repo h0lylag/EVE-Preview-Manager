@@ -328,9 +328,11 @@ impl BackupManager {
 
         let restored_config: Config = serde_json::from_slice(&config_contents)
             .context("Backup archive contains an invalid configuration")?;
-        restored_config
-            .validate_structure()
-            .context("Backup archive contains an unusable configuration")?;
+        if restored_config.profiles.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Backup configuration does not contain any profiles"
+            ));
+        }
 
         Ok(config_contents)
     }
@@ -1044,31 +1046,22 @@ mod tests {
     }
 
     #[test]
-    fn restore_rejects_unusable_profiles_without_modifying_current_config() -> Result<()> {
+    fn restore_rejects_config_without_profiles_without_modifying_current_config() -> Result<()> {
         let (_temp_dir, config_path) = setup_config(b"{\"original\": true}");
-        let mut dangling = Config::default();
-        dangling.global.selected_profile = "Gone".into();
-        for (filename, config) in [
-            (
-                "manual_backup_no_profiles.tar.gz",
-                b"{\"profiles\": []}".to_vec(),
-            ),
-            (
-                "manual_backup_no_selection.tar.gz",
-                serde_json::to_vec(&dangling)?,
-            ),
-        ] {
-            write_backup_archive(
-                &config_path,
-                filename,
-                &[(crate::common::constants::config::FILENAME, &config)],
-            );
+        let filename = "manual_backup_no_profiles.tar.gz";
+        write_backup_archive(
+            &config_path,
+            filename,
+            &[(
+                crate::common::constants::config::FILENAME,
+                b"{\"profiles\": []}",
+            )],
+        );
 
-            BackupManager::restore_backup(filename, Some(&config_path))
-                .expect_err("a configuration without a usable profile must not be restored");
+        BackupManager::restore_backup(filename, Some(&config_path))
+            .expect_err("a configuration without profiles must not be restored");
 
-            assert_eq!(fs::read_to_string(&config_path)?, "{\"original\": true}");
-        }
+        assert_eq!(fs::read_to_string(&config_path)?, "{\"original\": true}");
         Ok(())
     }
 

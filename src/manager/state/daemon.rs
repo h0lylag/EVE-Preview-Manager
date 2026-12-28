@@ -85,7 +85,6 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<Ex
 impl SharedState {
     fn clear_daemon_ipc_state(&mut self) {
         self.ipc_config_tx = None;
-        self.ipc_status_rx = None;
         self.pending_launch = None;
         self.daemon_status_rx = None;
         self.applied_config = None;
@@ -861,9 +860,6 @@ mod tests {
         drop(config_receiver);
         let (status_sender, status_receiver) =
             ipc_channel::ipc::channel::<DaemonMessage>().unwrap();
-        let (_legacy_status_sender, legacy_status_receiver) =
-            ipc_channel::ipc::channel::<DaemonMessage>().unwrap();
-        state.ipc_status_rx = Some(legacy_status_receiver);
         queue_bootstrap(&mut state, (config_sender, status_receiver));
 
         state.poll_daemon();
@@ -872,7 +868,6 @@ mod tests {
         assert!(state.daemon.is_none());
         assert!(!state.ipc_healthy);
         assert!(state.ipc_config_tx.is_none());
-        assert!(state.ipc_status_rx.is_none());
         assert!(state.pending_launch.is_none());
         assert!(state.daemon_status_rx.is_none());
         assert!(
@@ -1441,14 +1436,7 @@ mod tests {
         assert_eq!(state.config.profiles[0].character_thumbnails["Alice"].x, 88);
         assert!(state.config.profiles[1].character_thumbnails.is_empty());
 
-        // The new file can be visible although the save reported an error.
-        state.config = config.clone();
-        delete_active(&mut state);
-        state.config.save_to(&path).unwrap();
-        let error = state.commit_profile_change(config.clone(), 0).unwrap_err();
-        assert!(format!("{error:#}").contains("differ from the ones shown"));
-        assert_eq!(state.config.profiles, config.profiles);
-
+        config.save_to(&path).unwrap();
         state.config_load_error = None;
         delete_active(&mut state);
         state.commit_profile_change(config, 0).unwrap();

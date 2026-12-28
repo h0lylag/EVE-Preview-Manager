@@ -106,10 +106,7 @@ fn commit_thumbnail_positions(ctx: &mut EventContext<'_, '_>, source_windows: &[
                 .get(source_window)
                 .map(|thumbnail| Snapshot {
                     source_window: *source_window,
-                    // After a rename that failed part way, the size may not be this pilot's.
-                    source: thumbnail
-                        .effective_source_identity()
-                        .filter(|_| !thumbnail.has_mixed_geometry()),
+                    source: thumbnail.effective_source_identity(),
                     position: thumbnail.current_position,
                     dimensions: thumbnail.dimensions,
                 })

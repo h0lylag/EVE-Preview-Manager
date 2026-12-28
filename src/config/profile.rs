@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity};
 
@@ -174,30 +174,6 @@ pub struct Config {
     #[serde(default = "default_profiles")]
     pub profiles: Vec<Profile>,
 }
-
-/// Why a configuration that parses still cannot be used.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnusableConfig {
-    NoProfiles,
-    /// The selection names none of the profiles, so nothing says which one to run.
-    MissingSelection {
-        selected: String,
-        available: Vec<String>,
-    },
-}
-
-impl std::fmt::Display for UnusableConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoProfiles => f.write_str("Configuration does not contain any profiles"),
-            Self::MissingSelection { selected, .. } => {
-                write!(f, "The selected profile '{selected}' does not exist")
-            }
-        }
-    }
-}
-
-impl std::error::Error for UnusableConfig {}
 
 /// Global application settings (applies to all profiles)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -888,21 +864,11 @@ impl Config {
 
     /// Check that the Manager and daemon can agree on one existing profile. Names that are
     /// merely invalid pass, because the editors can repair those in place.
-    pub fn validate_structure(&self) -> std::result::Result<(), UnusableConfig> {
-        if self.profiles.is_empty() {
-            return Err(UnusableConfig::NoProfiles);
-        }
-        if self.get_active_profile().is_none() {
-            return Err(UnusableConfig::MissingSelection {
-                selected: self.global.selected_profile.clone(),
-                available: self
-                    .profiles
-                    .iter()
-                    .map(|profile| profile.profile_name.clone())
-                    .collect(),
-            });
-        }
-        Ok(())
+    pub fn validate_structure(&self) -> Result<()> {
+        self.get_active_profile().map(|_| ()).with_context(|| {
+            let selected = &self.global.selected_profile;
+            format!("The selected profile '{selected}' does not exist")
+        })
     }
 
     pub fn validate_profile_names(&self) -> std::result::Result<(), String> {
@@ -980,31 +946,25 @@ impl Config {
     }
 
     /// Read existing configuration at a specific path, including on reload, without creating or
-    /// replacing any files.
-    /// Fails with [`UnusableConfig`] when the file parses but no profile can be run from it.
+    /// replacing any files. If the selected profile doesn't exist, the first one is selected.
     pub fn read_from(config_path: &std::path::Path) -> Result<Self> {
-        let config = Self::parse_file(config_path)?;
-        config
-            .validate_structure()
-            .with_context(|| format!("Cannot use the configuration in {:?}", config_path))?;
-
-        info!(path = ?config_path, profile_count = config.profiles.len(), "Loaded config");
-        Ok(config)
-    }
-
-    /// Repair a dangling selection in the file by choosing one of its profiles.
-    pub fn select_profile_in(config_path: &std::path::Path, profile_name: &str) -> Result<()> {
-        let mut config = Self::parse_file(config_path)?;
-        config.global.selected_profile = profile_name.to_string();
-        config.save_to(config_path)
-    }
-
-    fn parse_file(config_path: &std::path::Path) -> Result<Self> {
         let contents = fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read config from {:?}", config_path))?;
 
-        serde_json::from_str(&contents)
-            .with_context(|| format!("Failed to parse JSON from {:?}", config_path))
+        let mut config: Config = serde_json::from_str(&contents)
+            .with_context(|| format!("Failed to parse JSON from {:?}", config_path))?;
+
+        let Some(first) = config.profiles.first() else {
+            anyhow::bail!("{config_path:?} does not contain any profiles");
+        };
+        if config.get_active_profile().is_none() {
+            let (missing, first) = (&config.global.selected_profile, first.profile_name.clone());
+            warn!(%missing, %first, "The selected profile does not exist; using the first one");
+            config.global.selected_profile = first;
+        }
+
+        info!(path = ?config_path, profile_count = config.profiles.len(), "Loaded config");
+        Ok(config)
     }
 
     pub fn get_active_profile(&self) -> Option<&Profile> {
@@ -1534,6 +1494,22 @@ mod tests {
             profile.character_thumbnails
         );
         assert_eq!(without_source.character_hotkeys, profile.character_hotkeys);
+    }
+
+    #[test]
+    fn a_missing_selected_profile_falls_back_to_the_first_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let profiles =
+            ["a", "b"].map(|name| Profile::default_with_name(name.into(), String::new()));
+        for (selected, loaded) in [("b", "b"), ("gone", "a"), ("B", "a")] {
+            let json = serde_json::json!({
+                "global": { "selected_profile": selected }, "profiles": profiles
+            });
+            fs::write(&path, json.to_string()).unwrap();
+            let config = Config::load_from(&path).unwrap();
+            assert_eq!(config.global.selected_profile, loaded);
+        }
     }
 
     #[test]

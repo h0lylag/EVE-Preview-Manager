@@ -11,7 +11,7 @@ use crate::common::ipc::{ConfigMessage, DaemonMessage};
 use crate::common::types::{Position, SourceIdentity};
 use crate::config::DaemonConfig;
 use crate::config::profile::{Config, Profile};
-use ipc_channel::ipc::{IpcReceiver, IpcSender};
+use ipc_channel::ipc::IpcSender;
 
 use super::daemon::PendingLaunch;
 use super::{DaemonStatus, StatusMessage};
@@ -69,7 +69,6 @@ pub struct SharedState {
 
     // IPC
     pub ipc_config_tx: Option<IpcSender<ConfigMessage>>,
-    pub ipc_status_rx: Option<IpcReceiver<DaemonMessage>>,
     pub(super) pending_launch: Option<PendingLaunch>,
     pub daemon_status_rx: Option<Receiver<DaemonMessage>>,
 
@@ -189,7 +188,6 @@ impl SharedState {
             applied_config: None,
 
             ipc_config_tx: None,
-            ipc_status_rx: None,
             pending_launch: None,
             daemon_status_rx: None,
 
@@ -592,29 +590,12 @@ impl SharedState {
     /// selection go back to `previous`, so moves from the running daemon still reach the profile
     /// it was started with.
     pub fn commit_profile_change(&mut self, previous: Config, previous_idx: usize) -> Result<()> {
-        let Err(error) = self.save_config(SaveMode::Implicit) else {
-            return Ok(());
-        };
-        self.config = previous;
-        self.selected_profile_idx = previous_idx;
-
-        // A save can fail after the new file is in place, when its directory cannot be synced.
-        let profiles = |config: &Config| {
-            let names: Vec<_> = config
-                .profiles
-                .iter()
-                .map(|profile| profile.profile_name.clone())
-                .collect();
-            (config.global.selected_profile.clone(), names)
-        };
-        if Config::read_from(&self.config_path)
-            .is_ok_and(|disk| profiles(&disk) != profiles(&self.config))
-        {
-            return Err(error.context(
-                "The profiles in the file differ from the ones shown here; use Discard Changes to load the file",
-            ));
+        let saved = self.save_config(SaveMode::Implicit);
+        if saved.is_err() {
+            self.config = previous;
+            self.selected_profile_idx = previous_idx;
         }
-        Err(error)
+        saved
     }
 
     /// Reload the file, dropping unsaved edits and moves. The daemon restarts only if it is
