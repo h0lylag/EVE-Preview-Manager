@@ -837,7 +837,7 @@ mod display_tests {
         };
         let display = config.build_display_config();
         let font = FontRenderer::resolve_from_config(&conn, "sans-serif", 12.0).unwrap();
-        let mut cycle = CycleState::new(config.profile.cycle_groups.clone());
+        let mut cycle = CycleState::new(&config.profile).unwrap();
         let mut sources = SourceRegistry::default();
         let mut thumbnails = HashMap::new();
         let windows = Windows {

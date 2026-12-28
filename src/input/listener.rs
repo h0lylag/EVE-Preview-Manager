@@ -19,14 +19,12 @@ pub struct Shortcut {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyCommand {
-    /// Cycle forward in the named group
-    Forward(String),
-    /// Cycle backward in the named group
-    Backward(String),
-    /// Cycle forward through logged-out clients without remembered character identity
-    LoggedOutUnidentifiedForward,
-    /// Cycle backward through logged-out clients without remembered character identity
-    LoggedOutUnidentifiedBackward,
+    CycleGroup {
+        name: String,
+        direction: CycleDirection,
+    },
+    /// Cycle through the logged-out clients that never had a character
+    CycleUnidentified(CycleDirection),
     /// Switch to the next of these sources, which share one shortcut
     ActivateSources(Vec<SourceIdentity>),
     /// Ask the Manager for the named profile
@@ -34,6 +32,12 @@ pub enum HotkeyCommand {
     ToggleSkip,
     /// Hide or show all previews until the daemon stops
     TogglePreviews,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CycleDirection {
+    Forward,
+    Backward,
 }
 
 /// A command with the X server time of the key press behind it

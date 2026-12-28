@@ -672,7 +672,7 @@ mod tests {
         let display = config.build_display_config();
         let mut previews = HashMap::new();
         let mut session = SessionState::new();
-        let mut cycle = CycleState::new(config.profile.cycle_groups.clone());
+        let mut cycle = CycleState::new(&config.profile).unwrap();
         let mut sources = SourceRegistry::default();
         let mut drag = GroupDragState::default();
         let (tx, rx) = ipc::channel().unwrap();
@@ -5680,7 +5680,8 @@ mod tests {
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn cycling_goes_on_from_the_pilot_a_focused_client_changed_to() {
         use crate::config::profile::CycleSlot;
-        use crate::daemon::{activation, cycle_state::LoggedOutCycling};
+        use crate::daemon::activation;
+        use crate::input::listener::CycleDirection;
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Focus {
             Changed,
@@ -5727,10 +5728,9 @@ mod tests {
                         handle_event(events, retitled).unwrap();
                     }
 
-                    let (sources, live) = (&*events.sources, LoggedOutCycling::LiveOnly);
                     let forward = events
                         .cycle_state
-                        .cycle_forward(sources, &group, live, false)
+                        .cycle_group(events.sources, &group, CycleDirection::Forward)
                         .unwrap();
                     let expected = if next == "Alice" { alice } else { charlie };
                     assert_eq!(forward.0, expected, "rendered={rendered} {focus:?}");

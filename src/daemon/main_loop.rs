@@ -13,17 +13,17 @@ use x11rb::protocol::xproto::*;
 use crate::common::constants::eve;
 use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage};
 use crate::common::types::SourceIdentity;
-use crate::config::profile::{LoggedOutUnidentifiedCycleMode, Profile};
 use crate::config::{DaemonConfig, HotkeyBackendType, HotkeyBinding};
 use crate::input::listener::{
-    AllowedWindows, HotkeyCommand, Shortcut, TimestampedCommand, report_input_problem,
+    AllowedWindows, CycleDirection, HotkeyCommand, Shortcut, TimestampedCommand,
+    report_input_problem,
 };
 use crate::input::{evdev_backend, x11_backend};
 use crate::x11::{AppContext, CachedAtoms};
 use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
 
 use super::activation::{self, ActivationOrigin};
-use super::cycle_state::{CycleActivation, CycleState, LoggedOutCycling};
+use super::cycle_state::{CycleActivation, CycleState};
 use super::dispatcher::{EventContext, handle_event};
 use super::font;
 use super::group_drag::GroupDragState;
@@ -161,13 +161,6 @@ fn initialize_x11() -> Result<(
     Ok((conn, screen_num, atoms, formats, compositor))
 }
 
-fn initialize_cycle_state(profile: &Profile) -> Result<CycleState> {
-    profile
-        .validate_cycle_group_names()
-        .map_err(anyhow::Error::msg)?;
-    Ok(CycleState::new(profile.cycle_groups.clone()))
-}
-
 /// The shortcuts of the profile. Of two with the same keys, evdev uses the first and X11 the last.
 fn shortcuts(daemon_config: &DaemonConfig) -> Vec<Shortcut> {
     let profile = &daemon_config.profile;
@@ -179,28 +172,28 @@ fn shortcuts(daemon_config: &DaemonConfig) -> Vec<Shortcut> {
         }));
     };
 
+    use CycleDirection::{Backward, Forward};
     for group in &profile.cycle_groups {
-        let name = &group.name;
-        add(
-            group.hotkey_forward.as_ref(),
-            HotkeyCommand::Forward(name.clone()),
-        );
-        add(
-            group.hotkey_backward.as_ref(),
-            HotkeyCommand::Backward(name.clone()),
-        );
+        for (binding, direction) in [
+            (&group.hotkey_forward, Forward),
+            (&group.hotkey_backward, Backward),
+        ] {
+            let name = group.name.clone();
+            add(
+                binding.as_ref(),
+                HotkeyCommand::CycleGroup { name, direction },
+            );
+        }
     }
+    let unidentified_forward = &profile.hotkey_logged_out_unidentified_cycle_forward;
+    let unidentified_backward = &profile.hotkey_logged_out_unidentified_cycle_backward;
     add(
-        profile
-            .hotkey_logged_out_unidentified_cycle_forward
-            .as_ref(),
-        HotkeyCommand::LoggedOutUnidentifiedForward,
+        unidentified_forward.as_ref(),
+        HotkeyCommand::CycleUnidentified(Forward),
     );
     add(
-        profile
-            .hotkey_logged_out_unidentified_cycle_backward
-            .as_ref(),
-        HotkeyCommand::LoggedOutUnidentifiedBackward,
+        unidentified_backward.as_ref(),
+        HotkeyCommand::CycleUnidentified(Backward),
     );
     add(
         profile.hotkey_toggle_skip.as_ref(),
@@ -521,7 +514,7 @@ async fn run_connected(
     };
     debug!("Received initial configuration");
 
-    let mut cycle_state = initialize_cycle_state(&daemon_config.profile)?;
+    let mut cycle_state = CycleState::new(&daemon_config.profile)?;
     let display_config = daemon_config.build_display_config();
     let sigusr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
         .context("Failed to register SIGUSR1 handler")?;
@@ -595,62 +588,16 @@ fn handle_command(
     command: &HotkeyCommand,
     focused: Option<Window>,
 ) -> Option<CycleActivation> {
-    let logged_out = if ctx.daemon_config.profile.hotkey_logged_out_cycle {
-        LoggedOutCycling::IncludeRemembered
-    } else {
-        LoggedOutCycling::LiveOnly
-    };
-    let append_unidentified = ctx
-        .daemon_config
-        .profile
-        .hotkey_logged_out_unidentified_cycle_mode
-        == LoggedOutUnidentifiedCycleMode::AppendToGroups;
-
     // Commands that do not switch windows return early, so None means that a switch found none.
     let target = match command {
-        HotkeyCommand::Forward(group) => {
-            if append_unidentified {
-                ctx.cycle_state.cycle_forward_with_unidentified(
-                    ctx.sources,
-                    group,
-                    logged_out,
-                    ctx.daemon_config.profile.hotkey_cycle_reset_index,
-                )
-            } else {
-                ctx.cycle_state.cycle_forward(
-                    ctx.sources,
-                    group,
-                    logged_out,
-                    ctx.daemon_config.profile.hotkey_cycle_reset_index,
-                )
-            }
+        HotkeyCommand::CycleGroup { name, direction } => {
+            ctx.cycle_state.cycle_group(ctx.sources, name, *direction)
         }
-        HotkeyCommand::Backward(group) => {
-            if append_unidentified {
-                ctx.cycle_state.cycle_backward_with_unidentified(
-                    ctx.sources,
-                    group,
-                    logged_out,
-                    ctx.daemon_config.profile.hotkey_cycle_reset_index,
-                )
-            } else {
-                ctx.cycle_state.cycle_backward(
-                    ctx.sources,
-                    group,
-                    logged_out,
-                    ctx.daemon_config.profile.hotkey_cycle_reset_index,
-                )
-            }
+        HotkeyCommand::CycleUnidentified(direction) => {
+            ctx.cycle_state.cycle_unidentified(ctx.sources, *direction)
         }
-        HotkeyCommand::LoggedOutUnidentifiedForward => ctx
-            .cycle_state
-            .cycle_unidentified_logged_out_forward(ctx.sources),
-        HotkeyCommand::LoggedOutUnidentifiedBackward => ctx
-            .cycle_state
-            .cycle_unidentified_logged_out_backward(ctx.sources),
         HotkeyCommand::ActivateSources(sharing) => {
-            ctx.cycle_state
-                .activate_next_in_group(ctx.sources, sharing, logged_out)
+            ctx.cycle_state.activate_next_of(ctx.sources, sharing)
         }
         HotkeyCommand::SwitchProfile(name) => {
             info!(target_profile = %name, "Requesting profile switch via IPC");
@@ -708,11 +655,18 @@ mod tests {
     //! Run display tests serially on isolated Xvfb with EPM_X11_TESTS=1 and an outer timeout.
     use super::*;
     use crate::common::types::{Dimensions, PreviewMode};
-    use crate::config::profile::{CycleSlot, Profile};
+    use crate::config::profile::{CycleSlot, LoggedOutUnidentifiedCycleMode, Profile};
     use crate::daemon::font::FontRenderer;
     use crate::daemon::source_registry::TrackedSource;
     use crate::x11::CachedFormats;
     use x11rb::wrapper::ConnectionExt as _;
+
+    fn cycle_command(group: &str, direction: CycleDirection) -> HotkeyCommand {
+        HotkeyCommand::CycleGroup {
+            name: group.into(),
+            direction,
+        }
+    }
 
     /// What setting up evdev shortcuts on `device` tells the Manager. The result does not depend
     /// on whether this machine lets the test read its input devices.
@@ -776,10 +730,13 @@ mod tests {
         profile.hotkey_toggle_previews = key(6);
         let group = profile.cycle_groups[0].name.clone();
         let mut expected = vec![
-            (1, HotkeyCommand::Forward(group.clone())),
-            (2, HotkeyCommand::Backward(group)),
-            (3, HotkeyCommand::LoggedOutUnidentifiedForward),
-            (4, HotkeyCommand::LoggedOutUnidentifiedBackward),
+            (1, cycle_command(&group, CycleDirection::Forward)),
+            (2, cycle_command(&group, CycleDirection::Backward)),
+            (3, HotkeyCommand::CycleUnidentified(CycleDirection::Forward)),
+            (
+                4,
+                HotkeyCommand::CycleUnidentified(CycleDirection::Backward),
+            ),
             (5, HotkeyCommand::ToggleSkip),
             (6, HotkeyCommand::TogglePreviews),
             (7, HotkeyCommand::SwitchProfile("Mining".to_string())),
@@ -974,6 +931,7 @@ mod tests {
                         .daemon_config
                         .profile
                         .hotkey_logged_out_unidentified_cycle_mode = mode;
+                    *events.cycle_state = CycleState::new(&events.daemon_config.profile).unwrap();
                     let alice = SourceIdentity::eve("Alice");
                     events
                         .sources
@@ -996,25 +954,25 @@ mod tests {
                         target
                     };
                     assert_eq!(
-                        run(HotkeyCommand::LoggedOutUnidentifiedForward),
+                        run(HotkeyCommand::CycleUnidentified(CycleDirection::Forward)),
                         Some((20, None))
                     );
                     assert_eq!(
-                        run(HotkeyCommand::LoggedOutUnidentifiedForward),
+                        run(HotkeyCommand::CycleUnidentified(CycleDirection::Forward)),
                         Some((30, None))
                     );
                     assert_eq!(
-                        run(HotkeyCommand::LoggedOutUnidentifiedForward),
+                        run(HotkeyCommand::CycleUnidentified(CycleDirection::Forward)),
                         Some((20, None))
                     );
                     assert_eq!(
-                        run(HotkeyCommand::LoggedOutUnidentifiedBackward),
+                        run(HotkeyCommand::CycleUnidentified(CycleDirection::Backward)),
                         Some((30, None))
                     );
                     let group = events.daemon_config.profile.cycle_groups[0].name.clone();
                     for (command, unidentified_window) in [
-                        (HotkeyCommand::Forward(group.clone()), 20),
-                        (HotkeyCommand::Backward(group), 30),
+                        (cycle_command(&group, CycleDirection::Forward), 20),
+                        (cycle_command(&group, CycleDirection::Backward), 30),
                     ] {
                         assert!(events.cycle_state.set_current_by_window_with_identity(
                             events.sources,
@@ -1048,21 +1006,21 @@ mod tests {
                 .collect(),
             ..Profile::default()
         };
-        let mut cycle = initialize_cycle_state(&profile).unwrap();
+        let mut cycle = CycleState::new(&profile).unwrap();
         let mut sources = SourceRegistry::default();
         sources.register(1, TrackedSource::eve("Alice"));
         sources.register(2, TrackedSource::eve("Bob"));
         assert_eq!(
-            cycle.cycle_forward(&sources, "Fleet", LoggedOutCycling::LiveOnly, false),
+            cycle.cycle_group(&sources, "Fleet", CycleDirection::Forward),
             Some((1, Some(SourceIdentity::eve("Alice"))))
         );
         assert_eq!(
-            cycle.cycle_forward(&sources, "Other", LoggedOutCycling::LiveOnly, false),
+            cycle.cycle_group(&sources, "Other", CycleDirection::Forward),
             Some((2, Some(SourceIdentity::eve("Bob"))))
         );
         for invalid in ["Fleet", "fleet", "", " Fleet "] {
             profile.cycle_groups[1].name = invalid.into();
-            assert!(initialize_cycle_state(&profile).is_err());
+            assert!(CycleState::new(&profile).is_err());
         }
     }
 
@@ -1111,7 +1069,7 @@ mod tests {
             app_ctx: ctx,
             eve_clients: &mut HashMap::new(),
             session_state: &mut SessionState::new(),
-            cycle_state: &mut CycleState::new(config.profile.cycle_groups.clone()),
+            cycle_state: &mut CycleState::new(&config.profile).unwrap(),
             sources: &mut SourceRegistry::default(),
             group_drag_state: &mut GroupDragState::default(),
             status_tx: &tx,
@@ -1272,11 +1230,10 @@ mod tests {
                 let group = events.daemon_config.profile.cycle_groups[0].name.clone();
                 for _ in 0..3 {
                     assert_eq!(
-                        events.cycle_state.cycle_forward(
+                        events.cycle_state.cycle_group(
                             events.sources,
                             &group,
-                            LoggedOutCycling::LiveOnly,
-                            false
+                            CycleDirection::Forward
                         ),
                         Some((custom, Some(custom_alice.clone())))
                     );
@@ -1288,19 +1245,16 @@ mod tests {
                 toggle(events);
                 assert!(events.cycle_state.is_skipped(Some(&custom_alice)));
                 assert_eq!(
-                    events.cycle_state.cycle_forward(
-                        events.sources,
-                        &group,
-                        LoggedOutCycling::LiveOnly,
-                        false
-                    ),
+                    events
+                        .cycle_state
+                        .cycle_group(events.sources, &group, CycleDirection::Forward),
                     Some((eve, Some(alice.clone())))
                 );
                 toggle(events);
                 assert!(!events.cycle_state.is_skipped(Some(&custom_alice)));
 
                 // Remembered identity works independently of the logged-out cycling option.
-                events.daemon_config.profile.hotkey_logged_out_cycle = false;
+                assert!(!events.daemon_config.profile.hotkey_logged_out_cycle);
                 // Logging out keeps Alice as the window's history.
                 events.sources.register(eve, TrackedSource::eve(""));
                 focus(ctx, Some(eve));
@@ -1616,7 +1570,7 @@ mod tests {
             let font = FontRenderer::resolve_from_config(ctx.conn, "sans-serif", 12.0).unwrap();
             let a = window(ctx, ctx.screen.root);
             let b = window(ctx, ctx.screen.root);
-            let mut cycle = CycleState::new(config.profile.cycle_groups.clone());
+            let mut cycle = CycleState::new(&config.profile).unwrap();
             let mut sources = SourceRegistry::default();
             let mut thumbnails = HashMap::new();
             for (src, name) in [(a, "Alice"), (b, "Bob")] {
@@ -1768,7 +1722,7 @@ mod tests {
                                     .unwrap();
                                 hotkey_tx
                                     .blocking_send(TimestampedCommand {
-                                        command: HotkeyCommand::Forward(group.clone()),
+                                        command: cycle_command(&group, CycleDirection::Forward),
                                         timestamp: e.time,
                                     })
                                     .unwrap();
@@ -2036,7 +1990,7 @@ mod tests {
                 .check()
                 .unwrap();
             let command = || TimestampedCommand {
-                command: HotkeyCommand::Forward("missing".into()),
+                command: cycle_command("missing", CycleDirection::Forward),
                 timestamp: 0,
             };
             let (hotkey_tx, hotkey_rx) = mpsc::channel(128);
@@ -2061,7 +2015,7 @@ mod tests {
                 config_tx.send(ConfigMessage::Shutdown).unwrap();
                 heartbeats
             });
-            let mut cycle = CycleState::new(config.profile.cycle_groups.clone());
+            let mut cycle = CycleState::new(&config.profile).unwrap();
             let mut events = EventContext {
                 app_ctx: ctx,
                 daemon_config: &mut config,

@@ -722,7 +722,7 @@ mod tests {
             };
             let display = config.build_display_config();
             let mut thumbnails = HashMap::new();
-            let mut cycle = CycleState::new(Vec::new());
+            let mut cycle = CycleState::new(&config.profile).unwrap();
             let mut sources = SourceRegistry::default();
             let mut session = SessionState::new();
             let mut members = Vec::new();
@@ -818,7 +818,7 @@ mod tests {
                     if [ErrorKind::Drawable, ErrorKind::Window].contains(&packet.error_kind)));
                 assert!(finish_thumbnail_update(&mut ctx, source, Err(error.into())).is_err());
                 assert_eq!(ctx.eve_clients.len(), 2);
-                assert_eq!(ctx.sources.len(), 2);
+                assert_eq!(ctx.sources.windows().count(), 2);
                 assert_eq!(ctx.sources.remembered_character(source), Some("Lost"));
                 assert_eq!(ctx.group_drag_state.anchor(), Some(anchor));
                 assert!(
