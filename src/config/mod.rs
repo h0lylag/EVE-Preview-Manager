@@ -12,9 +12,9 @@ use anyhow::{Context, Result};
 
 pub mod backup;
 pub mod hotkey_binding;
+mod migration;
 pub mod profile;
 pub mod runtime;
-pub mod serialization;
 
 pub use hotkey_binding::HotkeyBinding;
 pub use profile::HotkeyBackendType;

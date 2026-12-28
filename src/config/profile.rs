@@ -16,14 +16,8 @@ use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdenti
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CycleGroup {
     pub name: String,
-    // Rename to "cycle_list" for JSON, but accept "characters" (legacy) and "slots" (intermediate) for compat
-    #[serde(
-        default,
-        rename = "cycle_list",
-        alias = "characters",
-        alias = "slots",
-        deserialize_with = "deserialize_slots"
-    )]
+    // Older versions wrote "characters" and "slots".
+    #[serde(default, alias = "characters", alias = "slots")]
     pub cycle_list: Vec<CycleSlot>,
     pub hotkey_forward: Option<crate::config::HotkeyBinding>,
     pub hotkey_backward: Option<crate::config::HotkeyBinding>,
@@ -46,56 +40,6 @@ impl CycleGroup {
             hotkey_backward: None,
         }
     }
-}
-
-// Helper for migrating legacy string list to CycleSlot::Eve
-fn deserialize_slots<'de, D>(deserializer: D) -> Result<Vec<CycleSlot>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    // For binary formats (IPC), strict typing is enforced and we don't need migration logic.
-    // Migration is only relevant for JSON config files.
-    if !deserializer.is_human_readable() {
-        return Vec::<CycleSlot>::deserialize(deserializer);
-    }
-
-    use serde::de::{self, Visitor};
-    use std::fmt;
-
-    struct SlotsVisitor;
-
-    impl<'de> Visitor<'de> for SlotsVisitor {
-        type Value = Vec<CycleSlot>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a list of strings or CycleSlot objects")
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: de::SeqAccess<'de>,
-        {
-            let mut slots = Vec::new();
-
-            #[derive(Deserialize)]
-            #[serde(untagged)]
-            enum Helper {
-                Legacy(String),
-                Modern(CycleSlot),
-            }
-
-            while let Some(elem) = seq.next_element::<Helper>()? {
-                match elem {
-                    Helper::Legacy(s) => slots.push(CycleSlot::Eve(s)),
-                    Helper::Modern(slot) => slots.push(slot),
-                }
-            }
-
-            Ok(slots)
-        }
-    }
-
-    deserializer.deserialize_seq(SlotsVisitor)
 }
 
 /// Rule for identifying and naming arbitrary application windows
@@ -171,7 +115,10 @@ pub enum LoggedOutUnidentifiedCycleMode {
 pub struct Config {
     #[serde(default)]
     pub global: GlobalSettings,
-    #[serde(default = "default_profiles")]
+    #[serde(
+        default = "default_profiles",
+        deserialize_with = "crate::config::migration::deserialize_profiles"
+    )]
     pub profiles: Vec<Profile>,
 }
 
@@ -197,106 +144,145 @@ pub struct GlobalSettings {
 }
 
 /// Profile - A complete set of visual and behavioral settings
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
+    #[serde(default = "default_profile_name")]
     pub profile_name: String,
+    #[serde(default)]
     pub profile_description: String,
 
     // Thumbnail default dimensions
     /// Default thumbnail width for new characters
+    #[serde(default = "default_thumbnail_width")]
     pub thumbnail_default_width: u16,
     /// Default thumbnail height for new characters
+    #[serde(default = "default_thumbnail_height")]
     pub thumbnail_default_height: u16,
     /// Whether new previews with no saved coordinates should use a fixed top-left screen position
+    #[serde(default)]
     pub thumbnail_default_position_enabled: bool,
     /// Stored fixed top-left screen position for new previews with no saved coordinates
+    #[serde(default)]
     pub thumbnail_default_position: Position,
 
     // Thumbnail visual settings
     /// Enable/disable thumbnail rendering entirely (daemon still runs for hotkeys)
+    #[serde(default = "default_thumbnail_enabled")]
     pub thumbnail_enabled: bool,
     pub thumbnail_opacity: u8,
+    #[serde(default = "default_border_enabled", alias = "thumbnail_border")]
     pub thumbnail_active_border: bool,
+    #[serde(alias = "thumbnail_border_size")]
     pub thumbnail_active_border_size: u16,
+    #[serde(alias = "thumbnail_border_color")]
     pub thumbnail_active_border_color: String,
+    #[serde(default = "default_inactive_border_enabled")]
     pub thumbnail_inactive_border: bool,
+    #[serde(default = "default_border_size")]
     pub thumbnail_inactive_border_size: u16,
+    #[serde(default = "default_inactive_border_color")]
     pub thumbnail_inactive_border_color: String,
     pub thumbnail_text_size: u16,
     pub thumbnail_text_x: i16,
     pub thumbnail_text_y: i16,
+    #[serde(default = "default_text_font_family")]
     pub thumbnail_text_font: String,
     pub thumbnail_text_color: String,
 
     // Thumbnail behavior settings
     /// Automatically save thumbnail positions when dragged
     /// If disabled, positions can be manually saved via system tray menu
+    #[serde(default = "default_auto_save_thumbnail_positions")]
     pub thumbnail_auto_save_position: bool,
+    #[serde(default = "default_snap_threshold")]
     pub thumbnail_snap_threshold: u16,
+    #[serde(default)]
     pub thumbnail_hide_not_focused: bool,
     /// Hide the sole tracked EVE client preview.
+    #[serde(default)]
     pub thumbnail_hide_when_single_client: bool,
     /// Hide the confirmed active EVE or custom-source preview.
+    #[serde(default)]
     pub thumbnail_hide_active: bool,
     /// When a new character logs in without saved coordinates, inherit the previous character's thumbnail position
     /// This keeps thumbnails in place when swapping characters on the same EVE client
+    #[serde(default = "default_preserve_thumbnail_position_on_swap")]
     pub thumbnail_preserve_position_on_swap: bool,
     /// When an EVE client logs out, keep showing the last known character name in its thumbnail label
+    #[serde(default = "default_show_logged_out_character_name")]
     pub thumbnail_show_logged_out_character_name: bool,
 
     // Client behavior settings
+    #[serde(default)]
     pub client_minimize_on_switch: bool,
     /// When minimized, show "MINIMIZED" text overlay
+    #[serde(default)]
     pub client_minimize_show_overlay: bool,
 
     // Hotkey settings (per-profile)
     /// Hotkey backend selection (X11 or evdev)
+    #[serde(default = "default_hotkey_backend")]
     pub hotkey_backend: HotkeyBackendType,
 
     /// Selected input device for hotkey monitoring (by-id name, None = all devices)
     /// Only used by evdev backend
+    #[serde(default)]
     pub hotkey_input_device: Option<String>,
 
     // REMOVED LEGACY FIELDS in favor of cycle_groups
     // hotkey_cycle_forward, hotkey_cycle_backward, hotkey_cycle_group are now inside CycleGroup
     /// Multiple cycle groups, each with its own source list and hotkeys.
+    #[serde(default)]
     pub cycle_groups: Vec<CycleGroup>,
 
     /// Include logged-out characters in hotkey cycle if they were previously logged in during this session
+    #[serde(default)]
     pub hotkey_logged_out_cycle: bool,
     /// Whether unidentified clients also participate in normal cycle groups
+    #[serde(default = "default_logged_out_unidentified_cycle_mode")]
     pub hotkey_logged_out_unidentified_cycle_mode: LoggedOutUnidentifiedCycleMode,
     /// Dedicated forward hotkey for unidentified logged-out clients
+    #[serde(default)]
     pub hotkey_logged_out_unidentified_cycle_forward: Option<crate::config::HotkeyBinding>,
     /// Dedicated backward hotkey for unidentified logged-out clients
+    #[serde(default)]
     pub hotkey_logged_out_unidentified_cycle_backward: Option<crate::config::HotkeyBinding>,
 
     /// Require a tracked source window to be focused for hotkeys to work.
+    #[serde(default)]
     pub hotkey_require_eve_focus: bool,
 
     /// Reset cycle index to the beginning when switching between cycle groups
+    #[serde(default)]
     pub hotkey_cycle_reset_index: bool,
 
     /// Hotkey to switch to this profile (global)
+    #[serde(default)]
     pub hotkey_profile_switch: Option<crate::config::HotkeyBinding>,
 
     /// Hotkey to temporarily skip the current source in the cycle.
+    #[serde(default)]
     pub hotkey_toggle_skip: Option<crate::config::HotkeyBinding>,
 
     /// Hotkey to toggle visibility of all thumbnails (ephemeral)
+    #[serde(default)]
     pub hotkey_toggle_previews: Option<crate::config::HotkeyBinding>,
 
     /// EVE character hotkey assignments (character_name -> binding).
     /// Custom source hotkeys live on their CustomWindowRule entries.
+    #[serde(default)]
     pub character_hotkeys: HashMap<String, crate::config::HotkeyBinding>,
 
     // Per-profile character positions and dimensions
+    #[serde(default)]
     pub character_thumbnails: HashMap<String, CharacterSettings>,
 
     /// Per-profile custom source positions and dimensions (separate from characters)
+    #[serde(default)]
     pub custom_source_thumbnails: HashMap<String, CharacterSettings>,
 
     /// Custom window matching rules for external applications
+    #[serde(default)]
     pub custom_windows: Vec<CustomWindowRule>,
 }
 
@@ -392,58 +378,64 @@ pub(crate) fn default_auto_save_thumbnail_positions() -> bool {
     true
 }
 
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            profile_name: crate::common::constants::defaults::behavior::PROFILE_NAME.to_string(),
+            profile_description: crate::common::constants::defaults::behavior::PROFILE_DESCRIPTION
+                .to_string(),
+            thumbnail_default_width: default_thumbnail_width(),
+            thumbnail_default_height: default_thumbnail_height(),
+            thumbnail_default_position_enabled: false,
+            thumbnail_default_position: Position::default(),
+            thumbnail_enabled: default_thumbnail_enabled(),
+            thumbnail_opacity: crate::common::constants::defaults::thumbnail::OPACITY_PERCENT,
+            thumbnail_active_border: crate::common::constants::defaults::border::ENABLED,
+            thumbnail_active_border_size: crate::common::constants::defaults::border::SIZE,
+            thumbnail_active_border_color: crate::common::constants::defaults::border::ACTIVE_COLOR
+                .to_string(),
+            thumbnail_inactive_border: default_inactive_border_enabled(),
+            thumbnail_inactive_border_size: crate::common::constants::defaults::border::SIZE,
+            thumbnail_inactive_border_color: default_inactive_border_color(),
+            thumbnail_text_size: crate::common::constants::defaults::text::SIZE,
+            thumbnail_text_x: crate::common::constants::defaults::text::OFFSET_X,
+            thumbnail_text_y: crate::common::constants::defaults::text::OFFSET_Y,
+            thumbnail_text_font: default_text_font_family(),
+            thumbnail_text_color: crate::common::constants::defaults::text::COLOR.to_string(),
+            thumbnail_auto_save_position: default_auto_save_thumbnail_positions(),
+            thumbnail_snap_threshold: default_snap_threshold(),
+            thumbnail_hide_not_focused:
+                crate::common::constants::defaults::behavior::HIDE_WHEN_NO_FOCUS,
+            thumbnail_hide_when_single_client: false,
+            thumbnail_hide_active: false,
+            thumbnail_preserve_position_on_swap: default_preserve_thumbnail_position_on_swap(),
+            thumbnail_show_logged_out_character_name: default_show_logged_out_character_name(),
+            client_minimize_on_switch:
+                crate::common::constants::defaults::behavior::MINIMIZE_CLIENTS_ON_SWITCH,
+            client_minimize_show_overlay: false, // Default: off (clean minimized look)
+            hotkey_backend: default_hotkey_backend(), // Default: X11 (secure, no permissions)
+            hotkey_input_device: None, // Default: no device selected (only used by evdev backend)
+            hotkey_logged_out_cycle: false, // Default: off
+            hotkey_logged_out_unidentified_cycle_mode: default_logged_out_unidentified_cycle_mode(),
+            hotkey_logged_out_unidentified_cycle_forward: None,
+            hotkey_logged_out_unidentified_cycle_backward: None,
+            hotkey_require_eve_focus:
+                crate::common::constants::defaults::behavior::HOTKEY_REQUIRE_EVE_FOCUS,
+            hotkey_cycle_reset_index: false,
+            hotkey_profile_switch: None,
+            hotkey_toggle_skip: None,     // User must configure
+            hotkey_toggle_previews: None, // User must configure
+            cycle_groups: vec![CycleGroup::default_group()],
+            character_hotkeys: HashMap::new(),
+            character_thumbnails: HashMap::new(),
+            custom_source_thumbnails: HashMap::new(),
+            custom_windows: Vec::new(),
+        }
+    }
+}
+
 fn default_profiles() -> Vec<Profile> {
-    vec![Profile {
-        profile_name: crate::common::constants::defaults::behavior::PROFILE_NAME.to_string(),
-        profile_description: crate::common::constants::defaults::behavior::PROFILE_DESCRIPTION
-            .to_string(),
-        thumbnail_default_width: default_thumbnail_width(),
-        thumbnail_default_height: default_thumbnail_height(),
-        thumbnail_default_position_enabled: false,
-        thumbnail_default_position: Position::default(),
-        thumbnail_enabled: default_thumbnail_enabled(),
-        thumbnail_opacity: crate::common::constants::defaults::thumbnail::OPACITY_PERCENT,
-        thumbnail_active_border: crate::common::constants::defaults::border::ENABLED,
-        thumbnail_active_border_size: crate::common::constants::defaults::border::SIZE,
-        thumbnail_active_border_color: crate::common::constants::defaults::border::ACTIVE_COLOR
-            .to_string(),
-        thumbnail_inactive_border: default_inactive_border_enabled(),
-        thumbnail_inactive_border_size: crate::common::constants::defaults::border::SIZE,
-        thumbnail_inactive_border_color: default_inactive_border_color(),
-        thumbnail_text_size: crate::common::constants::defaults::text::SIZE,
-        thumbnail_text_x: crate::common::constants::defaults::text::OFFSET_X,
-        thumbnail_text_y: crate::common::constants::defaults::text::OFFSET_Y,
-        thumbnail_text_font: default_text_font_family(),
-        thumbnail_text_color: crate::common::constants::defaults::text::COLOR.to_string(),
-        thumbnail_auto_save_position: default_auto_save_thumbnail_positions(),
-        thumbnail_snap_threshold: default_snap_threshold(),
-        thumbnail_hide_not_focused:
-            crate::common::constants::defaults::behavior::HIDE_WHEN_NO_FOCUS,
-        thumbnail_hide_when_single_client: false,
-        thumbnail_hide_active: false,
-        thumbnail_preserve_position_on_swap: default_preserve_thumbnail_position_on_swap(),
-        thumbnail_show_logged_out_character_name: default_show_logged_out_character_name(),
-        client_minimize_on_switch:
-            crate::common::constants::defaults::behavior::MINIMIZE_CLIENTS_ON_SWITCH,
-        client_minimize_show_overlay: false, // Default: off (clean minimized look)
-        hotkey_backend: default_hotkey_backend(), // Default: X11 (secure, no permissions)
-        hotkey_input_device: None, // Default: no device selected (only used by evdev backend)
-        hotkey_logged_out_cycle: false, // Default: off
-        hotkey_logged_out_unidentified_cycle_mode: default_logged_out_unidentified_cycle_mode(),
-        hotkey_logged_out_unidentified_cycle_forward: None,
-        hotkey_logged_out_unidentified_cycle_backward: None,
-        hotkey_require_eve_focus:
-            crate::common::constants::defaults::behavior::HOTKEY_REQUIRE_EVE_FOCUS,
-        hotkey_cycle_reset_index: false,
-        hotkey_profile_switch: None,
-        hotkey_toggle_skip: None,     // User must configure
-        hotkey_toggle_previews: None, // User must configure
-        cycle_groups: vec![CycleGroup::default_group()],
-        character_hotkeys: HashMap::new(),
-        character_thumbnails: HashMap::new(),
-        custom_source_thumbnails: HashMap::new(),
-        custom_windows: Vec::new(),
-    }]
+    vec![Profile::default()]
 }
 
 impl Default for GlobalSettings {
@@ -464,10 +456,11 @@ impl Default for GlobalSettings {
 impl Profile {
     /// Create a new profile with default values and the given name
     pub fn default_with_name(name: String, description: String) -> Self {
-        let mut profile = default_profiles().into_iter().next().unwrap();
-        profile.profile_name = name;
-        profile.profile_description = description;
-        profile
+        Self {
+            profile_name: name,
+            profile_description: description,
+            ..Self::default()
+        }
     }
 
     /// Restore saved geometry for matching identities, retaining current settings and map keys.
@@ -834,12 +827,6 @@ impl Profile {
         }
 
         true
-    }
-}
-
-impl Default for Profile {
-    fn default() -> Self {
-        default_profiles().into_iter().next().unwrap()
     }
 }
 
@@ -1634,7 +1621,7 @@ mod tests {
             );
         }
 
-        let deserialized: Profile = serde_json::from_value(json_value).unwrap();
+        let deserialized = crate::config::migration::read_profile(json_value).unwrap();
         assert!(deserialized.thumbnail_default_position_enabled);
         assert_eq!(
             deserialized.thumbnail_default_position,
@@ -1808,7 +1795,7 @@ mod tests {
             obj.remove("hotkey_logged_out_unidentified_cycle_backward");
         }
 
-        let deserialized: Profile = serde_json::from_value(json_value).unwrap();
+        let deserialized = crate::config::migration::read_profile(json_value).unwrap();
         assert!(!deserialized.thumbnail_default_position_enabled);
         assert_eq!(deserialized.thumbnail_default_position, Position::default());
         assert_eq!(
@@ -1876,10 +1863,8 @@ mod tests {
             );
         }
 
-        let legacy_json = serde_json::to_string(&json_value).unwrap();
-
-        let profile: Profile =
-            serde_json::from_str(&legacy_json).expect("Failed to deserialize legacy profile");
+        let profile = crate::config::migration::read_profile(json_value)
+            .expect("Failed to deserialize legacy profile");
 
         // Verify migration
         assert_eq!(profile.cycle_groups.len(), 1);
@@ -2021,7 +2006,7 @@ mod tests {
             .unwrap()
             .remove("thumbnail_hide_when_single_client");
         old.as_object_mut().unwrap().remove("thumbnail_hide_active");
-        let restored: Profile = serde_json::from_value(old.clone()).unwrap();
+        let restored = crate::config::migration::read_profile(old.clone()).unwrap();
         assert!(!restored.thumbnail_hide_when_single_client && !restored.thumbnail_hide_active);
         for single in [false, true] {
             for active in [false, true] {
@@ -2033,7 +2018,7 @@ mod tests {
                 let json = serde_json::to_value(&profile).unwrap();
                 assert_eq!(json["thumbnail_hide_when_single_client"], single);
                 assert_eq!(json["thumbnail_hide_active"], active);
-                let restored: Profile = serde_json::from_value(json).unwrap();
+                let restored = crate::config::migration::read_profile(json).unwrap();
                 assert_eq!(restored.thumbnail_hide_when_single_client, single);
                 assert_eq!(restored.thumbnail_hide_active, active);
             }
@@ -2041,7 +2026,7 @@ mod tests {
         for key in ["thumbnail_hide_when_single_client", "thumbnail_hide_active"] {
             let mut invalid = old.clone();
             invalid[key] = serde_json::json!("true");
-            assert!(serde_json::from_value::<Profile>(invalid).is_err());
+            assert!(crate::config::migration::read_profile(invalid).is_err());
         }
     }
 }
