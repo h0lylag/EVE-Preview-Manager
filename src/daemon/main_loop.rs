@@ -1928,6 +1928,10 @@ mod tests {
                     assert_eq!(skipped_pilot(ctx, resources, font, tx), Some("Bob"));
                 }
                 // The user went somewhere else in the meantime.
+                let outside = window(ctx, ctx.screen.root);
+                set_input_focus(ctx, outside);
+                focus(ctx, Some(outside));
+                assert_eq!(skipped_pilot(ctx, resources, font, tx), None);
                 set_input_focus(ctx, charlie);
                 assert_eq!(skipped_pilot(ctx, resources, font, tx), Some("Charlie"));
             });

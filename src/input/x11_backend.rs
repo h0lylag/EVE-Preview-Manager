@@ -559,22 +559,19 @@ impl GrabReport {
             return;
         }
         self.reported = failed.to_vec();
-        if failed.is_empty() {
-            return;
-        }
-        let mut names: Vec<&str> = failed
+        let mut names: Vec<String> = failed
             .iter()
-            .filter_map(|binding| self.names.get(binding).map(String::as_str))
+            .filter_map(|binding| self.names.get(binding).cloned())
             .collect();
         names.sort_unstable();
         names.dedup();
-        let message = format!(
-            "Shortcuts in use by another application: {}",
-            names.join(", ")
-        );
-        warn!("{message}");
+        if names.is_empty() {
+            info!("All shortcuts work again");
+        } else {
+            warn!(shortcuts = ?names, "Shortcuts in use by another application");
+        }
         if let Some(status_tx) = &self.status_tx
-            && let Err(error) = status_tx.send(DaemonMessage::Error(message))
+            && let Err(error) = status_tx.send(DaemonMessage::RefusedShortcuts(names))
         {
             warn!(%error, "Failed to report refused key grabs to the Manager");
         }
@@ -1034,7 +1031,7 @@ mod tests {
             reported: Vec::new(),
         };
         let next = || match status_rx.try_recv_timeout(Duration::from_millis(100)) {
-            Ok(DaemonMessage::Error(text)) => Some(text),
+            Ok(DaemonMessage::RefusedShortcuts(names)) => Some(names),
             Ok(other) => panic!("unexpected message: {other:?}"),
             Err(_) => None,
         };
@@ -1042,25 +1039,16 @@ mod tests {
         report.update(&[]);
         assert_eq!(next(), None);
         report.update(&[ctrl_f2, f1]);
-        assert_eq!(
-            next().as_deref(),
-            Some("Shortcuts in use by another application: Ctrl+F2, F1")
-        );
+        assert_eq!(next(), Some(vec!["Ctrl+F2".into(), "F1".into()]));
         // A re-grab after the Manager loses focus refuses the same keys: no repeat.
         report.update(&[ctrl_f2, f1]);
         assert_eq!(next(), None);
         report.update(&[f1]);
-        assert_eq!(
-            next().as_deref(),
-            Some("Shortcuts in use by another application: F1")
-        );
+        assert_eq!(next(), Some(vec!["F1".into()]));
+        report.update(&[]);
+        assert_eq!(next(), Some(vec![]));
         report.update(&[]);
         assert_eq!(next(), None);
-        report.update(&[f1]);
-        assert_eq!(
-            next().as_deref(),
-            Some("Shortcuts in use by another application: F1")
-        );
     }
 
     #[test]

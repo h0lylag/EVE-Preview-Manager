@@ -421,6 +421,18 @@ impl SharedState {
                         color: STATUS_STOPPED,
                     });
                 }
+                DaemonMessage::RefusedShortcuts(names) => {
+                    const WARNING: &str = "Shortcuts in use by another application: ";
+                    let shown = self.status_message.as_ref();
+                    if !names.is_empty() {
+                        self.status_message = Some(super::types::StatusMessage {
+                            text: format!("{WARNING}{}", names.join(", ")),
+                            color: STATUS_STOPPED,
+                        });
+                    } else if shown.is_some_and(|shown| shown.text.starts_with(WARNING)) {
+                        self.status_message = None;
+                    }
+                }
                 DaemonMessage::Status(msg) => {
                     info!("Daemon Status: {}", msg);
                     self.status_message = Some(crate::manager::state::StatusMessage {
@@ -601,11 +613,26 @@ mod tests {
         let mut state = SharedState::new(Config::default(), false);
         let (sender, receiver) = mpsc::channel();
         state.daemon_status_rx = Some(receiver);
-        let text = "Shortcuts in use by another application: F1".to_string();
-        sender.send(DaemonMessage::Error(text.clone())).unwrap();
-        state.poll_daemon();
-        let status = state.status_message.expect("the error should be shown");
-        assert_eq!((status.text, status.color), (text, STATUS_STOPPED));
+        let mut shown_after = |message| {
+            sender.send(message).unwrap();
+            state.poll_daemon();
+            let status = state.status_message.as_ref();
+            status.map(|status| (status.text.clone(), status.color))
+        };
+        let refused = |names: &[&str]| {
+            DaemonMessage::RefusedShortcuts(names.iter().map(|name| (*name).into()).collect())
+        };
+        let warning = "Shortcuts in use by another application: Ctrl+F2, F1".to_string();
+        assert_eq!(
+            shown_after(refused(&["Ctrl+F2", "F1"])),
+            Some((warning, STATUS_STOPPED))
+        );
+        assert_eq!(shown_after(refused(&[])), None);
+
+        // Shortcuts that work again say nothing about another problem.
+        let error = Some(("No fonts".to_string(), STATUS_STOPPED));
+        assert_eq!(shown_after(DaemonMessage::Error("No fonts".into())), error);
+        assert_eq!(shown_after(refused(&[])), error);
     }
 
     fn deliver_positions(state: &mut SharedState, updates: Vec<ThumbnailSpatialUpdate>) {

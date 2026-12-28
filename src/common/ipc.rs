@@ -62,6 +62,8 @@ pub enum DaemonMessage {
     },
     /// Daemon encountered an error
     Error(String),
+    /// The shortcuts another application holds, sent when they change. Empty once all of them work.
+    RefusedShortcuts(Vec<String>),
     /// Generic status update for the Manager UI
     Status(String),
     RequestProfileSwitch(String),
