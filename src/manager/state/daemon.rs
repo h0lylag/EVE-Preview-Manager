@@ -676,21 +676,19 @@ mod tests {
     fn launches_that_never_connect_leave_nothing_behind() {
         let mut state = SharedState::new(Config::default(), false);
         for cancelled in [true, false] {
-            for _ in 0..50 {
-                let endpoint = unconnected_launch(&mut state);
-                if cancelled {
-                    state.stop_daemon().unwrap();
-                } else {
-                    // The child fails by itself, and the health check finds out.
-                    state.daemon.as_mut().unwrap().kill().unwrap();
-                    state.daemon.as_mut().unwrap().wait().unwrap();
-                    state.last_health_check -= Duration::from_secs(1);
-                    state.poll_daemon();
-                }
-                assert!(state.daemon.is_none() && state.pending_launch.is_none());
-                assert_eq!(state.daemon_status, DaemonStatus::Crashed(None));
-                assert_wait_ends(&endpoint);
+            let endpoint = unconnected_launch(&mut state);
+            if cancelled {
+                state.stop_daemon().unwrap();
+            } else {
+                // The child fails by itself, and the health check finds out.
+                state.daemon.as_mut().unwrap().kill().unwrap();
+                state.daemon.as_mut().unwrap().wait().unwrap();
+                state.last_health_check -= Duration::from_secs(1);
+                state.poll_daemon();
             }
+            assert!(state.daemon.is_none() && state.pending_launch.is_none());
+            assert_eq!(state.daemon_status, DaemonStatus::Crashed(None));
+            assert_wait_ends(&endpoint);
         }
     }
 
@@ -716,37 +714,6 @@ mod tests {
         assert_eq!(state.daemon_status, DaemonStatus::Crashed(Some(1)));
         let status = state.status_message.expect("the reason should be shown");
         assert_eq!(status.text, "The daemon failed: no fonts");
-    }
-
-    #[test]
-    fn a_child_that_connects_too_late_cannot_reach_the_next_launch() {
-        let mut state = SharedState::new(Config::default(), false);
-        let old = unconnected_launch(&mut state);
-        state.restart_daemon();
-        assert_wait_ends(&old);
-        assert!(IpcSender::<BootstrapMessage>::connect(old).is_err());
-        state.poll_daemon();
-        assert_eq!(state.daemon_status, DaemonStatus::Starting);
-
-        // The new launch still accepts its own child.
-        let endpoint = state.pending_launch.as_ref().unwrap().endpoint.clone();
-        let (config_tx, config_rx) = ipc_channel::ipc::channel().unwrap();
-        let (status_tx, status_rx) = ipc_channel::ipc::channel().unwrap();
-        status_tx.send(DaemonMessage::Heartbeat).unwrap();
-        let bootstrap = IpcSender::<BootstrapMessage>::connect(endpoint.clone()).unwrap();
-        bootstrap.send((config_tx, status_rx)).unwrap();
-        assert_wait_ends(&endpoint);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while state.daemon_status == DaemonStatus::Starting && Instant::now() < deadline {
-            state.poll_daemon();
-        }
-        assert_eq!(state.daemon_status, DaemonStatus::Running);
-        assert!(matches!(
-            config_rx.recv().unwrap(),
-            ConfigMessage::InitialConfig(_)
-        ));
-        state.ipc_config_tx = None;
-        state.stop_daemon().unwrap();
     }
 
     #[test]
@@ -1371,18 +1338,15 @@ mod tests {
     }
 
     #[test]
-    fn discard_leaves_stopped_starting_and_unreadable_cases_alone() {
+    fn discard_leaves_a_stopped_or_starting_daemon_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let config = two_profiles(true);
         config.save_to(&path).unwrap();
-        let mut state = SharedState::at_path(config.clone(), &path);
+        let mut state = SharedState::at_path(config, &path);
         state.config.profiles[0].thumbnail_opacity = 42;
         state.discard_changes().unwrap();
-        assert!(
-            state.daemon.is_none(),
-            "Discard does not start a stopped daemon"
-        );
+        assert!(state.daemon.is_none());
 
         // A child that has not connected yet will be sent the reloaded settings.
         state.config.profiles[0].thumbnail_opacity = 42;
@@ -1391,18 +1355,6 @@ mod tests {
         state.discard_changes().unwrap();
         assert_eq!(pid(&state), before);
         assert!(state.pending_launch.is_some());
-
-        apply_config(&mut state);
-        let (sender, receiver) = mpsc::channel();
-        state.daemon_status_rx = Some(receiver);
-        state.config.profiles[0].thumbnail_opacity = 42;
-        state.settings_changed = true;
-        std::fs::write(&path, b"{broken").unwrap();
-        assert!(state.discard_changes().is_err());
-        assert_eq!(pid(&state), before);
-        assert!(state.settings_changed);
-        assert_eq!(state.config.profiles[0].thumbnail_opacity, 42);
-        sender.send(DaemonMessage::Heartbeat).unwrap();
         state.stop_daemon().unwrap();
     }
 

@@ -476,10 +476,11 @@ mod tests {
     fn test_handle_character_change_both_names() {
         let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
 
-        state.character_thumbnails.insert(
-            "NewChar".to_string(),
-            CharacterSettings::new(500, 600, 240, 135),
-        );
+        let mut sent = CharacterSettings::new(500, 600, 240, 135);
+        sent.override_text_color = Some("#FF112233".into());
+        state
+            .character_thumbnails
+            .insert("NewChar".to_string(), sent.clone());
 
         let current_pos = Position::new(100, 200);
         let result = state.handle_character_change("OldChar", "NewChar", current_pos, 480, 270);
@@ -490,29 +491,8 @@ mod tests {
         assert_eq!(old_settings.dimensions.width, 480);
         assert_eq!(old_settings.dimensions.height, 270);
 
-        assert_eq!(result.unwrap().position(), Position::new(500, 600));
-
-        let new_settings = state.character_thumbnails.get("NewChar").unwrap();
-        assert_eq!(new_settings.x, 500);
-        assert_eq!(new_settings.y, 600);
-    }
-
-    /// The configuration file can hold older settings, such as before a tray Refresh that applied
-    /// unsaved edits.
-    #[test]
-    fn a_swap_keeps_the_settings_the_manager_sent() {
-        let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
-        let mut sent = CharacterSettings::new(500, 600, 240, 135);
-        sent.override_text_color = Some("#FF112233".into());
-        state
-            .character_thumbnails
-            .insert("NewChar".into(), sent.clone());
-
-        let shown = state
-            .handle_character_change("OldChar", "NewChar", Position::new(1, 2), 480, 270)
-            .unwrap();
-
-        assert_eq!(shown.override_text_color, sent.override_text_color);
+        assert_eq!(result.unwrap(), sent);
+        assert_eq!(state.character_thumbnails["NewChar"], sent);
     }
 
     #[test]

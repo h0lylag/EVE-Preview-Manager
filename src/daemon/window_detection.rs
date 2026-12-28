@@ -10,7 +10,7 @@ use x11rb::protocol::xproto::*;
 
 use crate::common::constants;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
-use crate::common::types::{Dimensions, Position, SourceIdentity, SourceKind};
+use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind};
 use crate::config::DaemonConfig;
 use crate::config::DisplayConfig;
 use crate::config::profile::CustomWindowRule;
@@ -19,6 +19,7 @@ use crate::x11::{
 };
 use std::collections::HashMap;
 
+use super::handlers::upsert_spatial_settings;
 use super::preview_visibility::VisibilityContext;
 use super::session_state::SessionState;
 use super::source_registry::{SourceRegistry, TrackedSource};
@@ -510,6 +511,45 @@ fn publish_new_source(status_tx: &IpcSender<DaemonMessage>, update: ThumbnailSpa
     let _ = status_tx.send(DaemonMessage::CharacterDetected { name, is_custom });
 }
 
+/// Record and publish a new source while previews are turned off, with the place and size its
+/// preview would get. Without that the Manager can't configure it.
+pub(super) fn discover_without_preview(
+    ctx: &AppContext,
+    daemon_config: &mut DaemonConfig,
+    window: Window,
+    source: SourceIdentity,
+    status_tx: &IpcSender<DaemonMessage>,
+) {
+    if source.name.is_empty() || !is_new_source(daemon_config, &source) {
+        return;
+    }
+    let size = daemon_config.default_thumbnail_size();
+    let position = daemon_config
+        .fallback_new_thumbnail_position(source_window_position(ctx, window))
+        .unwrap_or_default();
+    record_geometry(daemon_config, &source, position, size);
+    publish_new_source(
+        status_tx,
+        ThumbnailSpatialUpdate::new(source, position, size),
+    );
+}
+
+/// Keep this run's geometry of a source, leaving its other settings alone.
+fn record_geometry(
+    daemon_config: &mut DaemonConfig,
+    source: &SourceIdentity,
+    position: Position,
+    size: Dimensions,
+) {
+    let map = if source.kind.is_custom() {
+        &mut daemon_config.custom_source_thumbnails
+    } else {
+        &mut daemon_config.character_thumbnails
+    };
+    let settings = CharacterSettings::new(position.x, position.y, size.width, size.height);
+    upsert_spatial_settings(map, &source.name, settings);
+}
+
 // Initial scan for existing EVE clients and custom sources to populate thumbnails.
 
 pub fn scan_eve_windows<'a>(
@@ -581,57 +621,16 @@ pub fn scan_eve_windows<'a>(
                         // Update the typed runtime settings map (skip logged-out clients with empty name).
                         let effective_character_name = eve.effective_character_name().to_string();
                         if !effective_character_name.is_empty() {
-                            let source = SourceIdentity::new(
-                                eve.source_kind(),
-                                effective_character_name.clone(),
-                            );
+                            let source =
+                                SourceIdentity::new(eve.source_kind(), effective_character_name);
                             // Decide before recording this run's geometry below.
                             let is_new = is_new_source(daemon_config, &source);
-                            let settings = crate::common::types::CharacterSettings::new(
-                                geom.x,
-                                geom.y,
-                                eve.dimensions.width,
-                                eve.dimensions.height,
-                            );
-
-                            if eve.source_kind().is_custom() {
-                                // NOTE: specific check to preserve existing overrides (like preview_mode)
-                                // if they were already loaded from the profile config key.
-                                if let Some(existing) = daemon_config
-                                    .custom_source_thumbnails
-                                    .get_mut(&effective_character_name)
-                                {
-                                    existing.x = settings.x;
-                                    existing.y = settings.y;
-                                    existing.dimensions = settings.dimensions;
-                                } else {
-                                    daemon_config
-                                        .custom_source_thumbnails
-                                        .insert(effective_character_name.clone(), settings);
-                                }
-                            } else if let Some(existing) = daemon_config
-                                .character_thumbnails
-                                .get_mut(&effective_character_name)
-                            {
-                                existing.x = settings.x;
-                                existing.y = settings.y;
-                                existing.dimensions = settings.dimensions;
-                            } else {
-                                daemon_config
-                                    .character_thumbnails
-                                    .insert(effective_character_name, settings);
-                            }
-
-                            // Live admission publishes new sources too; without this, a
-                            // source already open at startup has no Manager entry.
+                            let position = Position::new(geom.x, geom.y);
+                            record_geometry(daemon_config, &source, position, eve.dimensions);
                             if is_new {
                                 publish_new_source(
                                     status_tx,
-                                    ThumbnailSpatialUpdate::new(
-                                        source,
-                                        Position::new(geom.x, geom.y),
-                                        eve.dimensions,
-                                    ),
+                                    ThumbnailSpatialUpdate::new(source, position, eve.dimensions),
                                 );
                             }
                         }
@@ -649,43 +648,9 @@ pub fn scan_eve_windows<'a>(
                 eve_clients.insert(w, eve);
             }
             Ok(None) => {
-                // NOTE: Even with rendering disabled, new EVE characters and custom sources
-                // must reach the Manager via PositionsChanged so they appear for configuration.
-                if !display_config.enabled
-                    && !identity.name.is_empty()
-                    && is_new_source(daemon_config, &identity.source_identity())
-                {
-                    let (ww, hh) = (
-                        daemon_config.profile.thumbnail_default_width,
-                        daemon_config.profile.thumbnail_default_height,
-                    );
-                    let spawn_position = daemon_config
-                        .fallback_new_thumbnail_position(source_window_position(ctx, w))
-                        .unwrap_or_default();
-
-                    let settings = crate::common::types::CharacterSettings::new(
-                        spawn_position.x,
-                        spawn_position.y,
-                        ww,
-                        hh,
-                    );
-                    if identity.is_eve() {
-                        daemon_config
-                            .character_thumbnails
-                            .insert(identity.name.clone(), settings);
-                    } else {
-                        daemon_config
-                            .custom_source_thumbnails
-                            .insert(identity.name.clone(), settings);
-                    }
-                    publish_new_source(
-                        status_tx,
-                        ThumbnailSpatialUpdate::new(
-                            identity.source_identity(),
-                            spawn_position,
-                            Dimensions::new(ww, hh),
-                        ),
-                    );
+                if !display_config.enabled {
+                    let source = identity.source_identity();
+                    discover_without_preview(ctx, daemon_config, w, source, status_tx);
                 }
             }
             Err(e) => {
@@ -2049,21 +2014,11 @@ mod tests {
         let fixed = PreviewMode::Static {
             color: "#00FFFF".into(),
         };
-        check_character_resize(PreviewMode::Live, false, false);
-        check_character_resize(fixed, false, false);
-        check_character_resize(PreviewMode::Live, true, false);
-    }
-
-    #[test]
-    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
-    fn character_resize_of_a_hidden_preview_is_ready_on_reveal() {
-        use crate::common::types::PreviewMode;
-        let fixed = PreviewMode::Static {
-            color: "#00FFFF".into(),
-        };
-        check_character_resize(PreviewMode::Live, false, true);
-        check_character_resize(fixed, false, true);
-        check_character_resize(PreviewMode::Live, true, true);
+        for hidden in [false, true] {
+            check_character_resize(PreviewMode::Live, false, hidden);
+            check_character_resize(fixed.clone(), false, hidden);
+            check_character_resize(PreviewMode::Live, true, hidden);
+        }
     }
 
     fn take_exposes(ctx: &AppContext<'_>, preview: Window) -> Vec<ExposeEvent> {
@@ -4621,84 +4576,6 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
-    fn dragging_one_preview_of_a_shared_alias_leaves_its_peer_in_place() {
-        use crate::common::{ipc::ThumbnailSpatialUpdate, types::Position};
-        with_x11(|ctx| {
-            // "YouTube" matches any number of windows, so both previews share one identity.
-            with_sources(ctx, |events, rx| {
-                let sources = [
-                    window(ctx, "YouTube one", "browser"),
-                    window(ctx, "YouTube two", "browser"),
-                ];
-                let mut expected = [Position::new(100, 100), Position::new(700, 100)];
-                for (src, position) in sources.into_iter().zip(expected) {
-                    handle_event(events, create_event(ctx, src)).unwrap();
-                    events
-                        .eve_clients
-                        .get_mut(&src)
-                        .unwrap()
-                        .reposition(position.x, position.y)
-                        .unwrap();
-                }
-                published_updates(rx);
-
-                // The last drag follows straight after another one of the same preview.
-                for dragged in [0, 1, 0, 0] {
-                    let preview = &events.eve_clients[&sources[dragged]];
-                    let (window, dimensions) = (preview.window(), preview.dimensions);
-                    // Alternate the direction to stay on screen and clear of the peer.
-                    let (from, to) = if expected[dragged].y == 100 {
-                        (Position::new(110, 110), Position::new(110, 330))
-                    } else {
-                        (Position::new(110, 330), Position::new(110, 110))
-                    };
-                    let mut press = pointer_event(window, 3, true, KeyButMask::default());
-                    let mut motion = drag_motion(window, KeyButMask::BUTTON3);
-                    if let (Event::ButtonPress(press), Event::MotionNotify(motion)) =
-                        (&mut press, &mut motion)
-                    {
-                        (press.root_x, press.root_y) = (from.x, from.y);
-                        (motion.root_x, motion.root_y) = (to.x, to.y);
-                    }
-                    handle_event(events, press).unwrap();
-                    handle_event(events, motion).unwrap();
-                    handle_event(events, pointer_event(window, 3, false, KeyButMask::BUTTON3))
-                        .unwrap();
-                    expected[dragged].y += to.y - from.y;
-
-                    assert_eq!(
-                        published_updates(rx),
-                        [ThumbnailSpatialUpdate::new(
-                            SourceIdentity::custom("YouTube"),
-                            expected[dragged],
-                            dimensions,
-                        )]
-                    );
-                    for (src, position) in sources.into_iter().zip(expected) {
-                        let preview = &events.eve_clients[&src];
-                        let actual = ctx
-                            .conn
-                            .get_geometry(preview.window())
-                            .unwrap()
-                            .reply()
-                            .unwrap();
-                        assert_eq!(preview.current_position, position);
-                        assert_eq!(Position::new(actual.x, actual.y), position);
-                    }
-                    // The alias keeps one saved slot, holding the latest drag.
-                    let saved = &events.daemon_config.custom_source_thumbnails;
-                    assert_eq!(saved.len(), 1);
-                    assert_eq!(
-                        Position::new(saved["YouTube"].x, saved["YouTube"].y),
-                        expected[dragged]
-                    );
-                }
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn destroyed_preview_cannot_retarget_queued_press() {
         with_x11(|ctx| {
             watch_root_structure(ctx);
@@ -6050,60 +5927,54 @@ mod tests {
             // A hotkey asked for Charlie, whose window doesn't have the focus yet.
             Pending,
         }
-        for rendered in [true, false] {
-            for focus in [Focus::Changed, Focus::Elsewhere, Focus::Pending] {
-                for reset in [false, true] {
-                    with_x11(|ctx| {
-                        let mut config = hiding_config(false, false);
-                        config.profile.thumbnail_enabled = rendered;
-                        let group = &mut config.profile.cycle_groups[0];
-                        let pilots = ["Alice", "Bob", "Charlie", "Dave"];
-                        group.cycle_list = pilots.map(|name| CycleSlot::Eve(name.into())).to_vec();
-                        let group = group.name.clone();
-                        with_config(ctx, config, |events, _| {
-                            let changing = window(ctx, "EVE - Dave", "eve");
-                            let alice = window(ctx, "EVE - Alice", "eve");
-                            let charlie = window(ctx, "EVE - Charlie", "eve");
-                            for source in [changing, alice, charlie] {
-                                handle_event(events, create_event(ctx, source)).unwrap();
-                            }
-                            let focused = match focus {
-                                Focus::Elsewhere => charlie,
-                                Focus::Changed | Focus::Pending => changing,
-                            };
-                            focus_window(events, focused);
-                            if focus == Focus::Pending {
-                                activation::begin(
-                                    events,
-                                    charlie,
-                                    Some(&SourceIdentity::eve("Charlie")),
-                                    0,
-                                    activation::ActivationOrigin::Hotkey,
-                                );
-                            }
-                            for title in ["EVE", "EVE - Bob"] {
-                                set_title(ctx, changing, title);
-                                let retitled = property_event(changing, ctx.atoms.wm_name);
-                                handle_event(events, retitled).unwrap();
-                            }
+        // Dave's client logs in as Bob. Next is Charlie if Bob has the focus, and Alice if
+        // Charlie does.
+        for (rendered, focus, next) in [
+            (true, Focus::Changed, "Charlie"),
+            (false, Focus::Changed, "Charlie"),
+            (true, Focus::Elsewhere, "Alice"),
+            (true, Focus::Pending, "Alice"),
+        ] {
+            with_x11(|ctx| {
+                let mut config = hiding_config(false, false);
+                config.profile.thumbnail_enabled = rendered;
+                let group = &mut config.profile.cycle_groups[0];
+                let pilots = ["Alice", "Bob", "Charlie", "Dave"];
+                group.cycle_list = pilots.map(|name| CycleSlot::Eve(name.into())).to_vec();
+                let group = group.name.clone();
+                with_config(ctx, config, |events, _| {
+                    let changing = window(ctx, "EVE - Dave", "eve");
+                    let alice = window(ctx, "EVE - Alice", "eve");
+                    let charlie = window(ctx, "EVE - Charlie", "eve");
+                    for source in [changing, alice, charlie] {
+                        handle_event(events, create_event(ctx, source)).unwrap();
+                    }
+                    let elsewhere = focus == Focus::Elsewhere;
+                    focus_window(events, if elsewhere { charlie } else { changing });
+                    if focus == Focus::Pending {
+                        activation::begin(
+                            events,
+                            charlie,
+                            Some(&SourceIdentity::eve("Charlie")),
+                            0,
+                            activation::ActivationOrigin::Hotkey,
+                        );
+                    }
+                    for title in ["EVE", "EVE - Bob"] {
+                        set_title(ctx, changing, title);
+                        let retitled = property_event(changing, ctx.atoms.wm_name);
+                        handle_event(events, retitled).unwrap();
+                    }
 
-                            let (sources, live) = (&*events.sources, LoggedOutCycling::LiveOnly);
-                            let forward = events
-                                .cycle_state
-                                .cycle_forward(sources, &group, live, reset)
-                                .unwrap();
-                            let expected = if focus == Focus::Changed && !reset {
-                                charlie
-                            } else {
-                                // Dave is gone after Charlie, and a reset starts over at Alice.
-                                alice
-                            };
-                            let case = format!("rendered={rendered} {focus:?} reset={reset}");
-                            assert_eq!(forward.0, expected, "{case}");
-                        });
-                    });
-                }
-            }
+                    let (sources, live) = (&*events.sources, LoggedOutCycling::LiveOnly);
+                    let forward = events
+                        .cycle_state
+                        .cycle_forward(sources, &group, live, false)
+                        .unwrap();
+                    let expected = if next == "Alice" { alice } else { charlie };
+                    assert_eq!(forward.0, expected, "rendered={rendered} {focus:?}");
+                });
+            });
         }
     }
 

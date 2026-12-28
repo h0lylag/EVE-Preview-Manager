@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use ipc_channel::ipc::IpcSender;
 use std::collections::HashMap;
 use std::os::unix::io::AsRawFd;
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
@@ -106,104 +105,31 @@ fn run_x11_listener(
         ..GrabReport::default()
     };
 
-    // Register cycle hotkeys
-    let cycle_hotkeys = Arc::new(config.cycle_hotkeys);
-    for (command, cycle_hotkey) in cycle_hotkeys.iter() {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(cycle_hotkey) {
-            report
-                .names
-                .insert((keycode, modmask), cycle_hotkey.display_name());
-            hotkey_map.insert((keycode, modmask), command.clone());
-            debug!(
-                binding = %cycle_hotkey.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                command = ?command,
-                "Registered cycle hotkey"
-            );
-        } else {
-            warn!(binding = %cycle_hotkey.display_name(), "Failed to map cycle hotkey to X11");
-        }
+    let mut register = |binding: &HotkeyBinding, command: CycleCommand| {
+        let name = binding.display_name();
+        let Some(key) = evdev_to_x11_key(binding) else {
+            warn!(binding = %name, ?command, "Failed to map hotkey to X11");
+            return;
+        };
+        debug!(binding = %name, x11_keycode = key.0, modmask = ?key.1, ?command, "Registered hotkey");
+        report.names.insert(key, name);
+        hotkey_map.insert(key, command);
+    };
+    // A key bound twice keeps its last command.
+    for (command, binding) in &config.cycle_hotkeys {
+        register(binding, command.clone());
     }
-
-    // Register toggle skip hotkey
-    if let Some(ref skip_key) = config.toggle_skip_key {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(skip_key) {
-            report
-                .names
-                .insert((keycode, modmask), skip_key.display_name());
-            hotkey_map.insert((keycode, modmask), CycleCommand::ToggleSkip);
-            debug!(
-                binding = %skip_key.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                "Registered toggle skip hotkey"
-            );
-        } else {
-            warn!(binding = %skip_key.display_name(), "Failed to map toggle skip key to X11");
-        }
+    if let Some(binding) = &config.toggle_skip_key {
+        register(binding, CycleCommand::ToggleSkip);
     }
-
-    // Register toggle previews hotkey
-    if let Some(ref toggle_previews_key) = config.toggle_previews_key {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(toggle_previews_key) {
-            report
-                .names
-                .insert((keycode, modmask), toggle_previews_key.display_name());
-            hotkey_map.insert((keycode, modmask), CycleCommand::TogglePreviews);
-            debug!(
-                binding = %toggle_previews_key.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                "Registered toggle previews hotkey"
-            );
-        } else {
-            warn!(binding = %toggle_previews_key.display_name(), "Failed to map toggle previews key to X11");
-        }
+    if let Some(binding) = &config.toggle_previews_key {
+        register(binding, CycleCommand::TogglePreviews);
     }
-
-    // Register character hotkeys
-    let character_hotkeys = Arc::new(config.character_hotkeys);
-    for char_hotkey in character_hotkeys.iter() {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(char_hotkey) {
-            report
-                .names
-                .insert((keycode, modmask), char_hotkey.display_name());
-            hotkey_map.insert(
-                (keycode, modmask),
-                CycleCommand::CharacterHotkey(char_hotkey.clone()),
-            );
-            debug!(
-                binding = %char_hotkey.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                "Registered character hotkey"
-            );
-        } else {
-            warn!(binding = %char_hotkey.display_name(), "Failed to map character hotkey to X11");
-        }
+    for binding in &config.character_hotkeys {
+        register(binding, CycleCommand::CharacterHotkey(binding.clone()));
     }
-
-    // Register profile hotkeys
-    let profile_hotkeys = Arc::new(config.profile_hotkeys);
-    for profile_hotkey in profile_hotkeys.iter() {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(profile_hotkey) {
-            report
-                .names
-                .insert((keycode, modmask), profile_hotkey.display_name());
-            hotkey_map.insert(
-                (keycode, modmask),
-                CycleCommand::ProfileHotkey(profile_hotkey.clone()),
-            );
-            debug!(
-                binding = %profile_hotkey.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                "Registered profile hotkey"
-            );
-        } else {
-            warn!(binding = %profile_hotkey.display_name(), "Failed to map profile hotkey to X11");
-        }
+    for binding in &config.profile_hotkeys {
+        register(binding, CycleCommand::ProfileHotkey(binding.clone()));
     }
 
     let failed = grab_hotkeys(&conn, root, hotkey_map.keys())?;

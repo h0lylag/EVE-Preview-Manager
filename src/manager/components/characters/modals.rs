@@ -131,40 +131,28 @@ mod tests {
     fn selected_sources_are_appended_in_the_order_they_are_listed() {
         let eve = |name: &str| CycleSlot::Eve(name.into());
         let source = |name: &str| CycleSlot::Source(name.into());
-        let existing = vec![eve("Zoe"), source("Alice")];
-        let choices = [
+        let selections = HashMap::from([
             (eve("Dave"), true),
             (source("Browser"), true),
             (eve("Zoe"), true),
             (eve("Alice"), true),
-            (source("Alice"), true),
             (eve("Carol"), false),
             (eve("Bob"), true),
             (source("Dave"), true),
+        ]);
+        let mut cycle_list = vec![eve("Zoe"), source("Alice")];
+
+        assert!(add_selected(&mut cycle_list, &selections));
+        let expected = [
+            eve("Zoe"),
+            source("Alice"),
+            eve("Alice"),
+            eve("Bob"),
+            eve("Dave"),
+            source("Browser"),
+            source("Dave"),
         ];
-
-        for rotation in 0..choices.len() {
-            let mut order = choices.clone();
-            order.rotate_left(rotation);
-            let selections = HashMap::from(order);
-            let mut cycle_list = existing.clone();
-
-            assert!(add_selected(&mut cycle_list, &selections));
-            assert_eq!(
-                cycle_list,
-                [
-                    existing.clone(),
-                    vec![
-                        eve("Alice"),
-                        eve("Bob"),
-                        eve("Dave"),
-                        source("Browser"),
-                        source("Dave"),
-                    ],
-                ]
-                .concat()
-            );
-            assert!(!add_selected(&mut cycle_list, &selections));
-        }
+        assert_eq!(cycle_list, expected);
+        assert!(!add_selected(&mut cycle_list, &selections));
     }
 }

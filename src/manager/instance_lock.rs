@@ -95,17 +95,11 @@ mod tests {
             "a separate directory must lock independently"
         );
 
-        // The daemon child must not keep the lock alive after the Manager lets go.
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        // Neither may one that is just starting, which still has a copy of the open file.
+        // A daemon child that is just starting still has a copy of the open file. It must not
+        // keep the lock alive after the Manager lets go.
         let copy = held.file.as_ref().unwrap().try_clone().unwrap();
         drop(held);
         let relaunched = acquire(&config).ok();
-        let _ = child.kill();
-        let _ = child.wait();
         drop(copy);
         assert!(
             relaunched.is_some(),

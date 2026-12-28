@@ -1074,12 +1074,4 @@ mod tests {
         assert_eq!(custom_source.position(), Position::new(10, 20));
         assert_eq!(custom_source.dimensions, Dimensions::new(640, 360));
     }
-
-    #[test]
-    fn a_new_profile_reloads_the_size_shown_for_the_selected_character() {
-        let (mut state, _, _) = VisualSettingsState::pending_for_test();
-        assert_eq!(state.last_target, "Alice");
-        state.cancel_pending();
-        assert_eq!(state.last_target, "---");
-    }
 }

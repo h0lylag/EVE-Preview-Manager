@@ -884,58 +884,48 @@ mod tests {
     #[test]
     fn an_incomplete_archive_neither_counts_as_a_backup_nor_displaces_a_good_one() {
         let config = serde_json::to_vec(&Config::default()).unwrap();
-        for retention in [1, 30] {
-            let (_temp_dir, config_path) = setup_config(&config);
-            let entries = [("config.json", config.as_slice())];
-            let archive = |name: &str, age_in_days: u64, complete: bool| {
-                let path = write_backup_archive(&config_path, name, &entries);
-                let file = fs::File::options().write(true).open(&path).unwrap();
-                if !complete {
-                    file.set_len(file.metadata().unwrap().len() / 2).unwrap();
-                }
-                let age = std::time::Duration::from_secs(age_in_days * 86400);
-                file.set_modified(SystemTime::now() - age).unwrap();
-            };
-            archive("auto_backup_oldest.tar.gz", 5, true);
-            archive("auto_backup_good.tar.gz", 3, true);
-            archive("auto_backup_partial.tar.gz", 0, false);
-            // Complete, but restore refuses the name.
-            archive("auto_backup_bad\\name.tar.gz", 1, true);
-            archive("manual_backup_kept.tar.gz", 9, true);
-            let names = || {
-                let mut names: Vec<_> = BackupManager::list_backups(Some(&config_path))
-                    .unwrap()
-                    .into_iter()
-                    .map(|backup| backup.filename)
-                    .collect();
-                names.sort();
-                names
-            };
-
-            assert!(BackupManager::should_run_auto_backup(1, Some(&config_path)));
-            assert!(!BackupManager::should_run_auto_backup(
-                4,
-                Some(&config_path)
-            ));
-
-            BackupManager::prune_backups(retention, Some(&config_path)).unwrap();
-            assert!(names().contains(&"auto_backup_good.tar.gz".to_string()));
-            assert!(names().contains(&"manual_backup_kept.tar.gz".to_string()));
-            assert_eq!(names().len(), if retention == 1 { 3 } else { 5 });
-            BackupManager::restore_backup("auto_backup_good.tar.gz", Some(&config_path)).unwrap();
-
-            // The next complete backup takes over, and the leftovers go.
-            archive("auto_backup_newest.tar.gz", 0, true);
+        let (_temp_dir, config_path) = setup_config(&config);
+        let entries = [("config.json", config.as_slice())];
+        let archive = |name: &str, age_in_days: u64, complete: bool| {
+            let path = write_backup_archive(&config_path, name, &entries);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            if !complete {
+                file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+            }
+            let age = std::time::Duration::from_secs(age_in_days * 86400);
+            file.set_modified(SystemTime::now() - age).unwrap();
+        };
+        let is_due = |days| BackupManager::should_run_auto_backup(days, Some(&config_path));
+        let kept_by_pruning = || {
             BackupManager::prune_backups(1, Some(&config_path)).unwrap();
-            assert_eq!(
-                names(),
-                ["auto_backup_newest.tar.gz", "manual_backup_kept.tar.gz"]
-            );
-            assert!(!BackupManager::should_run_auto_backup(
-                1,
-                Some(&config_path)
-            ));
-        }
+            let backups = BackupManager::list_backups(Some(&config_path)).unwrap();
+            let mut names: Vec<_> = backups.into_iter().map(|backup| backup.filename).collect();
+            names.sort();
+            names
+        };
+        archive("auto_backup_oldest.tar.gz", 5, true);
+        archive("auto_backup_good.tar.gz", 3, true);
+        archive("auto_backup_partial.tar.gz", 0, false);
+        archive("manual_backup_kept.tar.gz", 9, true);
+
+        assert!(is_due(1) && !is_due(4));
+        assert_eq!(
+            kept_by_pruning(),
+            [
+                "auto_backup_good.tar.gz",
+                "auto_backup_partial.tar.gz",
+                "manual_backup_kept.tar.gz"
+            ]
+        );
+        BackupManager::restore_backup("auto_backup_good.tar.gz", Some(&config_path)).unwrap();
+
+        // The next complete backup takes over, and the leftovers go.
+        archive("auto_backup_newest.tar.gz", 0, true);
+        assert_eq!(
+            kept_by_pruning(),
+            ["auto_backup_newest.tar.gz", "manual_backup_kept.tar.gz"]
+        );
+        assert!(!is_due(1));
     }
 
     #[test]

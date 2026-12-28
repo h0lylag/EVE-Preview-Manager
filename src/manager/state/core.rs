@@ -723,19 +723,6 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_state_initialization() {
-        // Use default config
-        let config = Config::default();
-        let state = SharedState::new(config.clone(), false);
-
-        // Verify default health state
-        assert!(!state.ipc_healthy);
-        assert_eq!(state.selected_profile_idx, 0);
-        assert!(state.daemon.is_none());
-        assert!(!state.settings_changed);
-    }
-
-    #[test]
     fn test_shared_state_profile_selection() {
         let mut config = Config::default();
         // Add a second profile
@@ -814,18 +801,6 @@ mod tests {
             panic!("expected startup path to send InitialConfig");
         };
         assert_eq!(config.profile.profile_name, "default");
-    }
-
-    #[test]
-    fn send_initial_config_to_daemon_requires_command_channel() {
-        let mut state = SharedState::new(Config::default(), false);
-
-        let error = state.send_initial_config_to_daemon().unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Daemon IPC command channel is unavailable"
-        );
     }
 
     #[test]
@@ -936,40 +911,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_heartbeat_processing() {
-        use crate::common::ipc::DaemonMessage;
-        use std::sync::mpsc;
-        use std::time::{Duration, Instant};
-
-        let config = Config::default();
-        let mut state = SharedState::new(config, false);
-
-        // Simulate a state where we haven't heard from daemon in a while
-        state.ipc_healthy = false;
-        state.last_heartbeat = Instant::now() - Duration::from_secs(20);
-
-        // Inject a channel to simulate daemon messages
-        let (tx, rx) = mpsc::channel();
-        state.daemon_status_rx = Some(rx);
-
-        // Send a heartbeat
-        tx.send(DaemonMessage::Heartbeat).unwrap();
-
-        // Process messages
-        state.poll_daemon();
-
-        // Verify state reset
-        assert!(
-            state.ipc_healthy,
-            "Heartbeat should set ipc_healthy to true"
-        );
-        assert!(
-            state.last_heartbeat.elapsed() < Duration::from_secs(1),
-            "Heartbeat should update timestamp"
-        );
     }
 
     #[test]

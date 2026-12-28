@@ -11,11 +11,11 @@ use x11rb::protocol::xproto::*;
 use super::super::dispatcher::EventContext;
 use super::super::source_registry::{SourceRegistry, TrackedSource};
 use super::super::thumbnail::Thumbnail;
-use super::super::window_detection::source_window_position;
+use super::super::window_detection::{discover_without_preview, source_window_position};
 use super::upsert_spatial_settings;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::{
-    CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind, ThumbnailState,
+    CharacterSettings, Position, SourceIdentity, SourceKind, ThumbnailState,
 };
 
 fn remove_from_group_drag(ctx: &mut EventContext<'_, '_>, source_window: Window) {
@@ -363,70 +363,14 @@ pub fn process_detected_window(
             }
         }
         Ok(None) => {
-            // NOTE: Even with rendering disabled, new EVE characters and custom sources
-            // must reach the Manager via PositionsChanged so they appear for configuration.
-            if !ctx.display_config.enabled && !identity.name.is_empty() {
-                let is_new = if identity.is_eve() {
-                    !ctx.daemon_config
-                        .character_thumbnails
-                        .contains_key(&identity.name)
-                        && !ctx
-                            .daemon_config
-                            .profile
-                            .character_thumbnails
-                            .contains_key(&identity.name)
-                } else {
-                    !ctx.daemon_config
-                        .custom_source_thumbnails
-                        .contains_key(&identity.name)
-                        && !ctx
-                            .daemon_config
-                            .profile
-                            .custom_source_thumbnails
-                            .contains_key(&identity.name)
-                };
-
-                if is_new {
-                    let (w, h) = (
-                        ctx.daemon_config.profile.thumbnail_default_width,
-                        ctx.daemon_config.profile.thumbnail_default_height,
-                    );
-                    let spawn_position = ctx
-                        .daemon_config
-                        .fallback_new_thumbnail_position(source_window_position(
-                            ctx.app_ctx,
-                            window,
-                        ))
-                        .unwrap_or_default();
-
-                    let settings = crate::common::types::CharacterSettings::new(
-                        spawn_position.x,
-                        spawn_position.y,
-                        w,
-                        h,
-                    );
-                    if identity.is_eve() {
-                        ctx.daemon_config
-                            .character_thumbnails
-                            .insert(identity.name.clone(), settings);
-                    } else {
-                        ctx.daemon_config
-                            .custom_source_thumbnails
-                            .insert(identity.name.clone(), settings);
-                    }
-                    let update = ThumbnailSpatialUpdate::new(
-                        identity.source_identity(),
-                        spawn_position,
-                        Dimensions::new(w, h),
-                    );
-                    let _ = ctx.status_tx.send(DaemonMessage::PositionsChanged {
-                        updates: vec![update],
-                    });
-                    let _ = ctx.status_tx.send(DaemonMessage::CharacterDetected {
-                        name: identity.name.clone(),
-                        is_custom: identity.is_custom(),
-                    });
-                }
+            if !ctx.display_config.enabled {
+                discover_without_preview(
+                    ctx.app_ctx,
+                    ctx.daemon_config,
+                    window,
+                    identity.source_identity(),
+                    ctx.status_tx,
+                );
             }
         }
         Err(e) => {
@@ -924,6 +868,7 @@ fn apply_eve_rename(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::types::Dimensions;
 
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]

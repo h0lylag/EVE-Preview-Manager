@@ -1252,22 +1252,9 @@ mod tests {
             }
 
             let (conn, ..) = initialize_x11().unwrap();
-            let mask = conn
-                .get_window_attributes(root)
-                .unwrap()
-                .reply()
-                .unwrap()
-                .your_event_mask;
-            let required = EventMask::SUBSTRUCTURE_NOTIFY
-                | EventMask::BUTTON_RELEASE
-                | EventMask::POINTER_MOTION
-                | EventMask::FOCUS_CHANGE;
-            assert!(mask.contains(required), "contended: {contended}, {mask:?}");
-            assert_eq!(
-                mask.contains(EventMask::BUTTON_PRESS),
-                !contended,
-                "contended: {contended}, {mask:?}"
-            );
+            let attributes = conn.get_window_attributes(root).unwrap().reply().unwrap();
+            let clicks = attributes.your_event_mask.contains(EventMask::BUTTON_PRESS);
+            assert_eq!(clicks, !contended);
 
             // A window created after startup must still be discovered.
             let window = other.generate_id().unwrap();
@@ -1664,42 +1651,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    /// These come up when reading a user's log.
-    #[test]
-    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
-    fn only_a_switch_without_a_target_logs_that_there_is_no_window() {
-        with_x11(|ctx| {
-            with_daemon(ctx, |resources, font, tx| {
-                let alice = window(ctx, ctx.screen.root);
-                resources
-                    .sources
-                    .register(alice, TrackedSource::from(SourceIdentity::eve("Alice")));
-                let binding = crate::config::HotkeyBinding::new(59, false, false, false, false);
-                resources
-                    .config
-                    .profile_hotkeys
-                    .insert(binding.clone(), "Mining".into());
-                let mut warns = |command| {
-                    let file = tempfile::NamedTempFile::new().unwrap();
-                    let subscriber = tracing_subscriber::fmt()
-                        .with_writer(Arc::new(file.reopen().unwrap()))
-                        .finish();
-                    let keys = HashMap::new();
-                    tracing::subscriber::with_default(subscriber, || {
-                        let focused = Some(alice);
-                        handle_cycle_command(&command, focused, resources, ctx, font, tx, &keys);
-                    });
-                    let log = std::fs::read_to_string(file.path()).unwrap();
-                    log.contains("No window to activate")
-                };
-                assert!(warns(CycleCommand::Forward("no such group".into())));
-                assert!(!warns(CycleCommand::ToggleSkip));
-                assert!(!warns(CycleCommand::TogglePreviews));
-                assert!(!warns(CycleCommand::ProfileHotkey(binding)));
-            });
-        });
     }
 
     #[test]

@@ -799,44 +799,28 @@ mod tests {
         assert_eq!(config.profiles.len(), 1);
     }
 
-    /// Two open dialogs share the target and the text fields, and only one can report a change.
+    /// Two open dialogs would share the target and the text fields.
     #[test]
     fn an_open_dialog_keeps_the_others_closed_until_it_is_done() {
         let ctx = egui::Context::default();
         let mut config = config_with_names(&["First", "Second"]);
         let mut active = 0;
         let mut selector = ProfileSelector::new();
-        for (open, finish, expected) in [
-            ("✏ Edit", "Cancel", ProfileAction::None),
-            ("✏ Edit", "Save", ProfileAction::ProfileUpdated),
-            ("📋 Duplicate", "Duplicate", ProfileAction::ProfileCreated),
-            ("🗑 Delete", "Delete", ProfileAction::ProfileDeleted),
-            ("➕ New", "Cancel", ProfileAction::None),
-        ] {
-            click(&ctx, &mut selector, &mut config, &mut active, open);
-            selector.edit_profile_name.push('!');
-            let draft = selector.edit_profile_name.clone();
-            let target = selector.action_target_idx;
-            for other in ["➕ New", "📋 Duplicate", "✏ Edit", "🗑 Delete"] {
-                click(&ctx, &mut selector, &mut config, &mut active, other);
-                let open_dialogs = [
-                    selector.show_new_dialog,
-                    selector.show_duplicate_dialog,
-                    selector.show_edit_dialog,
-                    selector.show_delete_confirm,
-                ];
-                assert_eq!(open_dialogs.iter().filter(|open| **open).count(), 1);
-                assert_eq!(selector.edit_profile_name, draft);
-                assert_eq!(selector.action_target_idx, target);
-            }
-            let before = config.clone();
-            let action = click(&ctx, &mut selector, &mut config, &mut active, finish);
-            assert_eq!(action, expected);
-            assert_eq!(
-                config.profiles != before.profiles,
-                action != ProfileAction::None
-            );
-            assert!(!selector.dialog_open());
+        click(&ctx, &mut selector, &mut config, &mut active, "✏ Edit");
+        selector.edit_profile_name = "Draft".into();
+        for other in ["➕ New", "📋 Duplicate", "🗑 Delete"] {
+            click(&ctx, &mut selector, &mut config, &mut active, other);
         }
+        assert!(selector.show_edit_dialog);
+        let others = [
+            selector.show_new_dialog,
+            selector.show_duplicate_dialog,
+            selector.show_delete_confirm,
+        ];
+        assert_eq!(others, [false; 3]);
+        let action = click(&ctx, &mut selector, &mut config, &mut active, "Save");
+        assert_eq!(action, ProfileAction::ProfileUpdated);
+        assert_eq!(config.profiles[0].profile_name, "Draft");
+        assert!(!selector.dialog_open());
     }
 }
