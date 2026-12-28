@@ -1,9 +1,7 @@
 use anyhow::{Context, Result};
-use std::collections::HashMap;
 use tracing::{debug, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
-use x11rb::rust_connection::RustConnection;
 
 use super::super::dispatcher::EventContext;
 use super::super::group_drag::{
@@ -121,12 +119,10 @@ fn commit_thumbnail_positions(ctx: &mut EventContext<'_, '_>, source_windows: &[
 /// Restores the layout from before the gesture when an external event interrupts a group drag.
 /// `excluded_window` identifies a destroyed anchor that can no longer be repositioned.
 pub(in crate::daemon) fn cancel_group_drag(
-    conn: &RustConnection,
-    eve_clients: &mut HashMap<Window, Thumbnail<'_>>,
-    group_drag_state: &mut GroupDragState,
+    ctx: &mut EventContext<'_, '_>,
     excluded_window: Option<Window>,
 ) -> Result<usize> {
-    let Some(members) = group_drag_state.cancel_active() else {
+    let Some(members) = ctx.group_drag_state.cancel_active() else {
         return Ok(0);
     };
 
@@ -136,7 +132,7 @@ pub(in crate::daemon) fn cancel_group_drag(
         if excluded_window == Some(member.source_window) {
             continue;
         }
-        let Some(thumbnail) = eve_clients.get(&member.source_window) else {
+        let Some(thumbnail) = ctx.eve_clients.get(&member.source_window) else {
             continue;
         };
 
@@ -157,7 +153,9 @@ pub(in crate::daemon) fn cancel_group_drag(
 
     let mut flush_succeeded = true;
     if !queued_positions.is_empty()
-        && let Err(error) = conn
+        && let Err(error) = ctx
+            .app_ctx
+            .conn
             .flush()
             .context("Failed to flush restored group thumbnail positions")
     {
@@ -169,7 +167,7 @@ pub(in crate::daemon) fn cancel_group_drag(
 
     if flush_succeeded {
         for (source_window, position) in &queued_positions {
-            if let Some(thumbnail) = eve_clients.get_mut(source_window) {
+            if let Some(thumbnail) = ctx.eve_clients.get_mut(source_window) {
                 thumbnail.confirm_reposition(*position);
             }
         }
@@ -187,14 +185,7 @@ pub(super) fn cancel_preview_input(ctx: &mut EventContext<'_, '_>, source: Windo
     }
     let member = matches!(&*ctx.group_drag_state,
         GroupDragState::Active { members, .. } if members.iter().any(|m| m.source_window == source));
-    if member
-        && let Err(error) = cancel_group_drag(
-            ctx.app_ctx.conn,
-            ctx.eve_clients,
-            ctx.group_drag_state,
-            None,
-        )
-    {
+    if member && let Err(error) = cancel_group_drag(ctx, None) {
         warn!(error = %error, "Failed to restore hidden preview group drag");
     }
     if let Some(thumbnail) = ctx.eve_clients.get_mut(&source)

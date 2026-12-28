@@ -11,7 +11,9 @@ use x11rb::protocol::xproto::*;
 use super::super::dispatcher::EventContext;
 use super::super::source_registry::{SourceRegistry, TrackedSource};
 use super::super::thumbnail::Thumbnail;
-use super::super::window_detection::{discover_without_preview, source_window_position};
+use super::super::window_detection::{
+    check_and_create_window, discover_without_preview, publish_source, source_window_position,
+};
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::{
     CharacterSettings, Position, SourceIdentity, SourceKind, ThumbnailState,
@@ -19,12 +21,7 @@ use crate::common::types::{
 
 fn remove_from_group_drag(ctx: &mut EventContext<'_, '_>, source_window: Window) {
     if ctx.group_drag_state.anchor() == Some(source_window) {
-        match super::input::cancel_group_drag(
-            ctx.app_ctx.conn,
-            ctx.eve_clients,
-            ctx.group_drag_state,
-            Some(source_window),
-        ) {
+        match super::input::cancel_group_drag(ctx, Some(source_window)) {
             Ok(restored_count) => debug!(
                 source_window,
                 restored_count, "Cancelled group drag after anchor disappeared"
@@ -219,8 +216,6 @@ pub fn process_detected_window(
     window: Window,
     identity: crate::daemon::window_detection::WindowIdentity,
 ) -> Result<()> {
-    use crate::daemon::window_detection::check_and_create_window;
-
     debug!(
         window = window,
         character = %identity.name,
@@ -244,97 +239,19 @@ pub fn process_detected_window(
         return Ok(());
     }
 
-    match check_and_create_window(
-        ctx.app_ctx,
-        ctx.daemon_config,
-        ctx.display_config,
-        window,
-        ctx.font_renderer,
-        ctx.session_state,
-        ctx.sources,
-        ctx.eve_clients,
-        identity.clone(),
-    ) {
+    match check_and_create_window(ctx, window, &identity) {
         Ok(Some(thumbnail)) => {
-            let geom_result = ctx
-                .app_ctx
-                .conn
-                .get_geometry(thumbnail.window())
-                .map_err(anyhow::Error::from)
-                .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from));
-
-            match geom_result {
-                Ok(geom) => {
-                    let effective_character_name = thumbnail.effective_character_name().to_string();
-                    if !effective_character_name.is_empty() {
-                        let source =
-                            SourceIdentity::new(identity.kind, effective_character_name.clone());
-                        let position = Position::new(geom.x, geom.y);
-                        let size = thumbnail.dimensions;
-                        ctx.daemon_config
-                            .profile
-                            .update_thumbnail_spatial(&source, position, size);
-                        let update = ThumbnailSpatialUpdate::new(source, position, size);
-                        let _ = ctx.status_tx.send(DaemonMessage::PositionsChanged {
-                            updates: vec![update],
-                        });
-
-                        // Only send CharacterDetected if this is a new window (avoid spam from Create+Map)
-                        if !ctx.eve_clients.contains_key(&window) {
-                            let _ = ctx.status_tx.send(DaemonMessage::CharacterDetected {
-                                name: effective_character_name,
-                                is_custom: identity.is_custom(),
-                            });
-                        }
-
-                        // Ask custom apps to paint their first frame; the initial border
-                        // below paints the preview even when the source remains idle.
-                        if identity.is_custom() {
-                            // This fixes issues where apps wait for focus or interaction to paint their first frame
-                            let src_geom = ctx
-                                .app_ctx
-                                .conn
-                                .get_geometry(window)
-                                .context("Failed to get geometry for custom source expose")?
-                                .reply()
-                                .context("Failed to receive geometry reply")?;
-
-                            let expose = ExposeEvent {
-                                response_type: EXPOSE_EVENT,
-                                sequence: 0,
-                                window,
-                                x: 0,
-                                y: 0,
-                                width: src_geom.width,
-                                height: src_geom.height,
-                                count: 0,
-                            };
-
-                            if let Err(e) = ctx.app_ctx.conn.send_event(
-                                false,
-                                window,
-                                EventMask::EXPOSURE,
-                                expose,
-                            ) {
-                                tracing::warn!(
-                                    "Failed to send Expose event to {}: {}",
-                                    thumbnail.character_name,
-                                    e
-                                );
-                            }
-                            let _ = ctx.app_ctx.conn.flush();
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to query geometry for new thumbnail window {}: {}",
-                        thumbnail.window(),
-                        e
-                    );
-                }
+            if let Some(source) = thumbnail.effective_source_identity() {
+                publish_source(
+                    ctx,
+                    source,
+                    thumbnail.current_position,
+                    thumbnail.dimensions,
+                );
             }
-
+            if identity.is_custom() {
+                request_first_frame(ctx, window)?;
+            }
             ctx.eve_clients.insert(window, thumbnail);
 
             if let Err(error) = draw_initial_border(ctx, window) {
@@ -343,13 +260,7 @@ pub fn process_detected_window(
         }
         Ok(None) => {
             if !ctx.display_config.enabled {
-                discover_without_preview(
-                    ctx.app_ctx,
-                    ctx.daemon_config,
-                    window,
-                    identity.source_identity(),
-                    ctx.status_tx,
-                );
+                discover_without_preview(ctx, window, identity.source_identity());
             }
         }
         Err(e) => {
@@ -361,6 +272,32 @@ pub fn process_detected_window(
         }
     }
     super::super::activation::reconcile(ctx, std::time::Instant::now());
+    Ok(())
+}
+
+/// Ask a custom source to paint, because some applications wait for focus or input before their
+/// first frame. The initial border paints the preview even when the source remains idle.
+fn request_first_frame(ctx: &EventContext, window: Window) -> Result<()> {
+    let conn = ctx.app_ctx.conn;
+    let geometry = conn
+        .get_geometry(window)
+        .context("Failed to get geometry for custom source expose")?
+        .reply()
+        .context("Failed to receive geometry reply")?;
+    let expose = ExposeEvent {
+        response_type: EXPOSE_EVENT,
+        sequence: 0,
+        window,
+        x: 0,
+        y: 0,
+        width: geometry.width,
+        height: geometry.height,
+        count: 0,
+    };
+    if let Err(error) = conn.send_event(false, window, EventMask::EXPOSURE, expose) {
+        tracing::warn!(window, %error, "Failed to send Expose event to custom source");
+    }
+    let _ = conn.flush();
     Ok(())
 }
 
@@ -681,95 +618,65 @@ fn apply_eve_rename(
     let skipped = ctx
         .cycle_state
         .is_skipped(ctx.sources.effective_identity(window).as_ref());
+    let thumbnail = &ctx.eve_clients[&window];
+    let (preview, size) = (thumbnail.window(), thumbnail.dimensions);
+    let geom = ctx
+        .app_ctx
+        .conn
+        .get_geometry(preview)
+        .context("Failed to send geometry query during character change")?
+        .reply()
+        .with_context(|| {
+            format!("Failed to get geometry during character change for window {preview}")
+        })?;
+    let current_pos = Position::new(geom.x, geom.y);
+
+    let mut settings = ctx.daemon_config.handle_character_change(
+        &old_name,
+        new_character_name,
+        current_pos,
+        size.width,
+        size.height,
+    );
+    if settings.is_none() && !new_character_name.is_empty() {
+        let config = &*ctx.daemon_config;
+        let position = if config.profile.thumbnail_preserve_position_on_swap {
+            current_pos
+        } else {
+            config
+                .fallback_new_thumbnail_position(source_window_position(ctx.app_ctx, window))
+                .context("Failed to locate the source window to place its preview")?
+        };
+        publish_source(ctx, SourceIdentity::eve(new_character_name), position, size);
+        settings = Some(CharacterSettings::new(
+            position.x,
+            position.y,
+            size.width,
+            size.height,
+        ));
+    }
+    if let Some(settings) = &mut settings {
+        settings.dimensions = ctx
+            .daemon_config
+            .resolve_thumbnail_size(settings.dimensions);
+    }
+
     let thumbnail = ctx
         .eve_clients
         .get_mut(&window)
         .expect("Checked contains_key");
-
-    let geom = ctx
-        .app_ctx
-        .conn
-        .get_geometry(thumbnail.window())
-        .context("Failed to send geometry query during character change")?
-        .reply()
-        .context(format!(
-            "Failed to get geometry during character change for window {}",
-            thumbnail.window()
-        ))?;
-    let current_pos = Position::new(geom.x, geom.y);
-
-    let new_settings = ctx.daemon_config.handle_character_change(
-        &old_name,
-        new_character_name,
-        current_pos,
-        thumbnail.dimensions.width,
-        thumbnail.dimensions.height,
-    );
-
-    if !new_character_name.is_empty() {
-        let mut settings = if let Some(settings) = new_settings {
-            settings
-        } else {
-            let position = if ctx
-                .daemon_config
-                .profile
-                .thumbnail_preserve_position_on_swap
-            {
-                current_pos
-            } else {
-                ctx.daemon_config
-                    .fallback_new_thumbnail_position(source_window_position(
-                        ctx.app_ctx,
-                        thumbnail.src(),
-                    ))
-                    .context("Failed to locate the source window to place its preview")?
-            };
-            let source = SourceIdentity::eve(new_character_name);
-            let size = thumbnail.dimensions;
-            ctx.daemon_config
-                .profile
-                .update_thumbnail_spatial(&source, position, size);
-            let _ = ctx.status_tx.send(DaemonMessage::CharacterDetected {
-                name: new_character_name.to_string(),
-                is_custom: false,
-            });
-            let _ = ctx.status_tx.send(DaemonMessage::PositionsChanged {
-                updates: vec![ThumbnailSpatialUpdate::new(source, position, size)],
-            });
-            CharacterSettings::new(position.x, position.y, size.width, size.height)
-        };
-        settings.dimensions = ctx
-            .daemon_config
-            .resolve_thumbnail_size(settings.dimensions);
-
-        thumbnail
-            .set_character_name(
-                new_character_name.to_string(),
-                remembered,
-                Some(settings),
-                skipped,
-                ctx.display_config,
-                ctx.font_renderer,
-            )
-            .context(format!(
-                "Failed to update thumbnail after character change from '{}'",
-                old_name
-            ))?;
-    } else {
-        thumbnail
-            .set_character_name(
-                String::new(),
-                remembered,
-                None,
-                skipped,
-                ctx.display_config,
-                ctx.font_renderer,
-            )
-            .context(format!(
-                "Failed to clear thumbnail name after logout from '{}'",
-                old_name
-            ))?;
-    }
+    thumbnail
+        .set_character_name(
+            new_character_name.to_string(),
+            remembered,
+            settings,
+            skipped,
+            ctx.display_config,
+            ctx.font_renderer,
+        )
+        .with_context(|| {
+            format!("Failed to update thumbnail after character change from '{old_name}'")
+        })?;
     super::state::reconcile_previews(ctx);
     Ok(())
 }

@@ -361,12 +361,7 @@ pub(super) fn reconcile(ctx: &mut EventContext<'_, '_>, now: Instant) {
     match action {
         VisibilityAction::Restore => handlers::state::restore_focus_visibility(ctx),
         VisibilityAction::Hide => {
-            if let Err(error) = handlers::input::cancel_group_drag(
-                ctx.app_ctx.conn,
-                ctx.eve_clients,
-                ctx.group_drag_state,
-                None,
-            ) {
+            if let Err(error) = handlers::input::cancel_group_drag(ctx, None) {
                 warn!(%error, "Failed to restore group drag before focus-loss hide");
             }
             handlers::state::hide_after_focus_loss(ctx);

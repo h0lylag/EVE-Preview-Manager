@@ -1,7 +1,6 @@
 //! EVE window detection and thumbnail creation logic
 
 use anyhow::{Context, Result};
-use ipc_channel::ipc::IpcSender;
 use tracing::debug;
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
@@ -11,17 +10,14 @@ use x11rb::protocol::xproto::*;
 use crate::common::constants;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind};
-use crate::config::DaemonConfig;
-use crate::config::DisplayConfig;
 use crate::config::profile::CustomWindowRule;
 use crate::x11::{
     AppContext, get_window_class, get_window_title, is_window_eve, is_window_minimized,
 };
-use std::collections::HashMap;
 
+use super::dispatcher::EventContext;
 use super::preview_visibility::VisibilityContext;
-use super::session_state::SessionState;
-use super::source_registry::{SourceRegistry, TrackedSource};
+use super::source_registry::TrackedSource;
 use super::thumbnail::Thumbnail;
 
 /// Where a source is on the desktop, for placing a preview that has no position of its own.
@@ -274,56 +270,24 @@ pub(super) fn match_custom_rule(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn check_and_create_window<'a>(
-    ctx: &AppContext<'a>,
-    daemon_config: &DaemonConfig,
-    display_config: &DisplayConfig,
+/// Create the preview of a source, unless it should have none. The caller registers the source
+/// first, because it counts even without a preview.
+pub(super) fn check_and_create_window<'a>(
+    ctx: &mut EventContext<'a, '_>,
     window: Window,
-    font_renderer: &crate::daemon::font::FontRenderer,
-    state: &mut SessionState,
-    // Callers register the candidate first; it counts even if no thumbnail is created.
-    sources: &SourceRegistry,
-    existing_thumbnails: &HashMap<Window, Thumbnail>,
-    identity: WindowIdentity,
+    identity: &WindowIdentity,
 ) -> Result<Option<Thumbnail<'a>>> {
-    // Apply Limit Logic for Custom Sources
-    if identity.is_custom() {
-        // FILTER 1: Must be mapped and viewable OR minimized
-        // We removed the strict MapState::VIEWABLE check to allow minimized windows to be detected.
-        // Utility windows are still filtered by `is_normal_window` below.
-
-        if !crate::x11::is_normal_window(ctx.conn, window, ctx.atoms).unwrap_or(true) {
-            debug!(window = window, alias = %identity.name, "Skipping non-normal custom source (utility/dock)");
-            return Ok(None);
-        }
-
-        // Gather info for filtering and logging
-        let mut width = 0;
-        let mut height = 0;
-        if let Ok(cookie) = ctx.conn.get_geometry(window)
-            && let Ok(geom) = cookie.reply()
-        {
-            width = geom.width;
-            height = geom.height;
-        }
-
-        let title = get_window_title(ctx.conn, window, ctx.atoms).unwrap_or_default();
-
-        debug!(
-            window = window,
-            alias = %identity.name,
-            width = width,
-            height = height,
-            title = %title,
-            "Inspecting custom source candidate checks"
-        );
+    let AppContext { conn, atoms, .. } = *ctx.app_ctx;
+    // Utility windows and docks of an application are not its window. Minimized ones are allowed.
+    if identity.is_custom() && !crate::x11::is_normal_window(conn, window, atoms).unwrap_or(true) {
+        debug!(window = window, alias = %identity.name, "Skipping non-normal custom source (utility/dock)");
+        return Ok(None);
     }
 
     if identity.rule.as_ref().is_some_and(|r| r.limit) {
         // Check if any EXISTING thumbnail has the same name
-        // Note: existing_thumbnails contains previously processed windows
-        if existing_thumbnails
+        if ctx
+            .eve_clients
             .values()
             .any(|t| t.source_kind().is_custom() && t.character_name == identity.name)
         {
@@ -336,11 +300,7 @@ pub fn check_and_create_window<'a>(
         }
     }
 
-    // Cycle state registration is handled by scan_eve_windows at startup and
-    // process_detected_window for Create, Map, and identity-change events.
-    // This function is strictly for determining if we should create a renderable thumbnail.
-
-    let remembered_character_name = sources.remembered_character(window).map(str::to_string);
+    let remembered_character_name = ctx.sources.remembered_character(window).map(str::to_string);
     let character_name = identity.name.clone();
     let effective_character_name = if character_name.is_empty() {
         remembered_character_name.as_deref().unwrap_or("")
@@ -349,19 +309,21 @@ pub fn check_and_create_window<'a>(
     };
 
     let source = SourceIdentity::new(identity.kind, effective_character_name.to_string());
-    let saved = daemon_config.profile.thumbnail_settings(&source);
+    let saved = ctx.daemon_config.profile.thumbnail_settings(&source);
     let position = saved.map(CharacterSettings::position).or_else(|| {
-        daemon_config.fallback_new_thumbnail_position(source_window_position(ctx, window))
+        ctx.daemon_config
+            .fallback_new_thumbnail_position(source_window_position(ctx.app_ctx, window))
     });
 
     // Custom-source render overrides come from the rule when build_display_config()
     // merges it with saved per-source settings.
-    let force_enable = display_config
+    let force_enable = ctx
+        .display_config
         .settings_for(identity.kind, effective_character_name)
         .and_then(|s| s.override_render_preview)
         .unwrap_or(false);
 
-    if !display_config.enabled && !force_enable {
+    if !ctx.display_config.enabled && !force_enable {
         return Ok(None);
     }
 
@@ -371,7 +333,8 @@ pub fn check_and_create_window<'a>(
         let dims = if let Some(rule) = &identity.rule {
             Dimensions::new(rule.default_width, rule.default_height)
         } else {
-            daemon_config.resolve_thumbnail_size(settings.dimensions)
+            ctx.daemon_config
+                .resolve_thumbnail_size(settings.dimensions)
         };
         // Use rule preview_mode if set, otherwise fallback to saved setting
         let mode = if let Some(rule) = &identity.rule
@@ -392,33 +355,36 @@ pub fn check_and_create_window<'a>(
             )
         } else {
             (
-                daemon_config.default_thumbnail_size(),
+                ctx.daemon_config.default_thumbnail_size(),
                 crate::common::types::PreviewMode::default(),
             )
         }
     };
 
-    if display_config.hide_active {
-        state.preview_visibility.mark_unconfirmed(window);
+    if ctx.display_config.hide_active {
+        ctx.session_state
+            .preview_visibility
+            .mark_unconfirmed(window);
     }
     let visibility = VisibilityContext::new(
-        display_config,
-        daemon_config,
-        state,
-        sources.eve_client_count(),
+        ctx.display_config,
+        ctx.daemon_config,
+        ctx.session_state,
+        ctx.sources.eve_client_count(),
     );
-    let blocked = state
+    let blocked = ctx
+        .session_state
         .preview_visibility
         .blocked(window, identity.kind, &visibility);
     let creation = (|| -> Result<Thumbnail<'a>> {
         let mut thumbnail = Thumbnail::new(
-            ctx,
+            ctx.app_ctx,
             identity.kind,
             character_name.clone(),
             remembered_character_name,
             window,
-            display_config,
-            font_renderer,
+            ctx.display_config,
+            ctx.font_renderer,
             position,
             dimensions,
             preview_mode,
@@ -429,11 +395,8 @@ pub fn check_and_create_window<'a>(
             character_name, window
         ))?;
 
-        // Check minimized state
-        let is_minimized = is_window_minimized(ctx.conn, window, ctx.atoms).unwrap_or(false);
-
-        if is_minimized {
-            thumbnail.minimized(display_config, font_renderer)?;
+        if is_window_minimized(conn, window, atoms).unwrap_or(false) {
+            thumbnail.minimized(ctx.display_config, ctx.font_renderer)?;
         }
         // The creation/startup border repaint and preview Expose supply the initial image.
         // Capture keeps fresh map-state/geometry guards for fleeting or unavailable sources.
@@ -447,163 +410,105 @@ pub fn check_and_create_window<'a>(
         Ok(thumbnail)
     })();
     if creation.is_err() {
-        state.preview_visibility.creation_failed(window);
+        ctx.session_state.preview_visibility.creation_failed(window);
     }
     creation.map(Some)
 }
 
-/// Tell the Manager about a source it has no settings for, so it can be configured.
-fn publish_new_source(status_tx: &IpcSender<DaemonMessage>, update: ThumbnailSpatialUpdate) {
-    let name = update.source.name.clone();
-    let is_custom = update.source.kind.is_custom();
-    let _ = status_tx.send(DaemonMessage::PositionsChanged {
-        updates: vec![update],
-    });
-    let _ = status_tx.send(DaemonMessage::CharacterDetected { name, is_custom });
-}
-
-/// Record and publish a new source while previews are turned off, with the place and size its
-/// preview would get. Without that the Manager can't configure it.
-pub(super) fn discover_without_preview(
-    ctx: &AppContext,
-    daemon_config: &mut DaemonConfig,
-    window: Window,
+/// Keep a source's place and size, and send them to the Manager so that it can be configured.
+pub(super) fn publish_source(
+    ctx: &mut EventContext,
     source: SourceIdentity,
-    status_tx: &IpcSender<DaemonMessage>,
+    position: Position,
+    size: Dimensions,
 ) {
-    if source.name.is_empty() || daemon_config.profile.thumbnail_settings(&source).is_some() {
-        return;
-    }
-    let size = daemon_config.default_thumbnail_size();
-    let position = daemon_config
-        .fallback_new_thumbnail_position(source_window_position(ctx, window))
-        .unwrap_or_default();
-    daemon_config
+    ctx.daemon_config
         .profile
         .update_thumbnail_spatial(&source, position, size);
-    publish_new_source(
-        status_tx,
-        ThumbnailSpatialUpdate::new(source, position, size),
-    );
+    let (name, is_custom) = (source.name.clone(), source.kind.is_custom());
+    let _ = ctx.status_tx.send(DaemonMessage::PositionsChanged {
+        updates: vec![ThumbnailSpatialUpdate::new(source, position, size)],
+    });
+    let _ = ctx
+        .status_tx
+        .send(DaemonMessage::CharacterDetected { name, is_custom });
 }
 
-// Initial scan for existing EVE clients and custom sources to populate thumbnails.
+/// Publish a new source while previews are turned off, with the place and size its preview would
+/// get.
+pub(super) fn discover_without_preview(
+    ctx: &mut EventContext,
+    window: Window,
+    source: SourceIdentity,
+) {
+    let config = &*ctx.daemon_config;
+    if source.name.is_empty() || config.profile.thumbnail_settings(&source).is_some() {
+        return;
+    }
+    let size = config.default_thumbnail_size();
+    let position = config
+        .fallback_new_thumbnail_position(source_window_position(ctx.app_ctx, window))
+        .unwrap_or_default();
+    publish_source(ctx, source, position, size);
+}
 
-pub fn scan_eve_windows<'a>(
-    ctx: &AppContext<'a>,
-    display_config: &DisplayConfig,
-    font_renderer: &crate::daemon::font::FontRenderer,
-    daemon_config: &mut DaemonConfig,
-    state: &mut SessionState,
-    sources: &mut SourceRegistry,
-    status_tx: &IpcSender<DaemonMessage>,
-) -> Result<HashMap<Window, Thumbnail<'a>>> {
-    let mut eve_clients = HashMap::new();
-
+/// Find the EVE clients and custom sources that are already open, and create their previews.
+pub(super) fn scan_eve_windows(ctx: &mut EventContext) -> Result<()> {
+    let app_ctx = ctx.app_ctx;
     // NOTE: Use _NET_CLIENT_LIST (EWMH) rather than query_tree(root) to get application
     // window IDs. Under reparenting WMs (e.g. KWin), query_tree(root) returns WM frame
     // windows whose properties (WM_CLASS, WM_NAME) don't match app rules, causing custom
     // sources and EVE clients to go undetected on daemon startup.
-    let windows = crate::x11::get_client_list(ctx.conn, ctx.screen, ctx.atoms)
+    let windows = crate::x11::get_client_list(app_ctx.conn, app_ctx.screen, app_ctx.atoms)
         .context("Failed to get window list via _NET_CLIENT_LIST")?;
 
-    let mut detected_windows = Vec::new();
-    for w in windows {
-        // 1. Identify valid windows (EVE or Custom Source)
-        // We use identify_window directly so we can track them even if no thumbnail is created
-        let identity = match identify_window(ctx, w, &daemon_config.profile.custom_windows) {
-            Ok(Some(id)) => id,
-            Ok(None) => continue, // Not a relevant window
-            Err(e) => {
-                tracing::warn!("Failed to identify window {} during scan: {}", w, e);
-                continue;
+    let mut detected = Vec::new();
+    for window in windows {
+        match identify_window(app_ctx, window, &ctx.daemon_config.profile.custom_windows) {
+            // A rejected identity contradicts an earlier admission, so no preview may use it.
+            Ok(Some(identity)) => {
+                if ctx.sources.register(window, identity.tracked_source()) {
+                    detected.push((window, identity));
+                }
             }
-        };
-
-        // Register the identified window, even if no thumbnail is created. A rejected
-        // identity contradicts an earlier admission, so no preview may use it.
-        if !sources.register(w, identity.tracked_source()) {
-            continue;
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(window, %error, "Failed to identify window during scan");
+            }
         }
-        detected_windows.push((w, identity));
     }
 
     // The whole initial population is registered before any preview can map, so the
     // first preview already knows whether it is the only EVE client.
-    for (w, identity) in detected_windows {
-        // 2. Try to create thumbnail
-        match check_and_create_window(
-            ctx,
-            daemon_config,
-            display_config,
-            w,
-            font_renderer,
-            state,
-            sources,
-            &eve_clients,
-            identity.clone(),
-        ) {
-            Ok(Some(eve)) => {
-                // Save initial position and dimensions (important for first-time characters)
-                // Query geometry to get actual position from X11
-                // We handle geometry query errors safely too, just in case
-                let geom_result = ctx
-                    .conn
-                    .get_geometry(eve.window())
-                    .map_err(anyhow::Error::from)
-                    .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from));
-
-                match geom_result {
-                    Ok(geom) => {
-                        // Update the typed runtime settings map (skip logged-out clients with empty name).
-                        let effective_character_name = eve.effective_character_name().to_string();
-                        if !effective_character_name.is_empty() {
-                            let source =
-                                SourceIdentity::new(eve.source_kind(), effective_character_name);
-                            let profile = &mut daemon_config.profile;
-                            let is_new = profile.thumbnail_settings(&source).is_none();
-                            let position = Position::new(geom.x, geom.y);
-                            profile.update_thumbnail_spatial(&source, position, eve.dimensions);
-                            if is_new {
-                                publish_new_source(
-                                    status_tx,
-                                    ThumbnailSpatialUpdate::new(source, position, eve.dimensions),
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to query geometry for new thumbnail window {}: {}",
-                            eve.window(),
-                            e
-                        );
-                        // Continue anyway, we just won't update the saved position
+    for (window, identity) in detected {
+        match check_and_create_window(ctx, window, &identity) {
+            Ok(Some(thumbnail)) => {
+                if let Some(source) = thumbnail.effective_source_identity() {
+                    let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
+                    let profile = &mut ctx.daemon_config.profile;
+                    if profile.thumbnail_settings(&source).is_none() {
+                        publish_source(ctx, source, position, size);
+                    } else {
+                        profile.update_thumbnail_spatial(&source, position, size);
                     }
                 }
-
-                eve_clients.insert(w, eve);
+                ctx.eve_clients.insert(window, thumbnail);
             }
             Ok(None) => {
-                if !display_config.enabled {
-                    let source = identity.source_identity();
-                    discover_without_preview(ctx, daemon_config, w, source, status_tx);
+                if !ctx.display_config.enabled {
+                    discover_without_preview(ctx, window, identity.source_identity());
                 }
             }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to create thumbnail for window {} during scan: {}",
-                    w,
-                    e
-                );
+            Err(error) => {
+                tracing::warn!(window, %error, "Failed to create thumbnail during scan");
             }
         }
     }
 
-    ctx.conn
+    app_ctx
+        .conn
         .flush()
-        .context("Failed to flush X11 connection after creating thumbnails")?;
-    Ok(eve_clients)
+        .context("Failed to flush X11 connection after creating thumbnails")
 }
 
 #[cfg(test)]
@@ -1638,19 +1543,9 @@ mod tests {
                 let src = window(ctx, "EVE - Alice", "eve");
                 let identity = super::WindowIdentity::new_eve("Alice".into());
                 events.sources.register(src, identity.tracked_source());
-                let thumbnail = super::check_and_create_window(
-                    events.app_ctx,
-                    events.daemon_config,
-                    events.display_config,
-                    src,
-                    events.font_renderer,
-                    events.session_state,
-                    events.sources,
-                    events.eve_clients,
-                    identity,
-                )
-                .unwrap()
-                .unwrap();
+                let thumbnail = super::check_and_create_window(events, src, &identity)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(events.sources.remembered_character(src), Some("Alice"));
                 events.eve_clients.insert(src, thumbnail);
                 ctx.conn.destroy_window(src).unwrap().check().unwrap();
@@ -3294,16 +3189,7 @@ mod tests {
                                     .unwrap()
                                     .check()
                                     .unwrap();
-                                *events.eve_clients = super::scan_eve_windows(
-                                    ctx,
-                                    events.display_config,
-                                    events.font_renderer,
-                                    events.daemon_config,
-                                    events.session_state,
-                                    events.sources,
-                                    events.status_tx,
-                                )
-                                .unwrap();
+                                super::scan_eve_windows(events).unwrap();
                             } else {
                                 handle_event(events, create_event(ctx, src)).unwrap();
                             }
@@ -3596,16 +3482,7 @@ mod tests {
                             .unwrap();
                         queued_events(ctx);
                         with_config(ctx, hiding_config(single, false), |events, _| {
-                            *events.eve_clients = super::scan_eve_windows(
-                                ctx,
-                                events.display_config,
-                                events.font_renderer,
-                                events.daemon_config,
-                                events.session_state,
-                                events.sources,
-                                events.status_tx,
-                            )
-                            .unwrap();
+                            super::scan_eve_windows(events).unwrap();
                             assert_eq!(events.sources.eve_client_count(), count);
                             let hidden = single && count == 1;
                             for &source in &sources {
@@ -4074,16 +3951,7 @@ mod tests {
                                 .unwrap();
                             queued_events(ctx);
                             with_config(ctx, hiding_config(single, active), |events, _| {
-                                *events.eve_clients = super::scan_eve_windows(
-                                    ctx,
-                                    events.display_config,
-                                    events.font_renderer,
-                                    events.daemon_config,
-                                    events.session_state,
-                                    events.sources,
-                                    events.status_tx,
-                                )
-                                .unwrap();
+                                super::scan_eve_windows(events).unwrap();
                                 // The event loop observes focus before handling any event.
                                 crate::daemon::activation::reconcile(
                                     events,
@@ -5068,16 +4936,7 @@ mod tests {
                     .check()
                     .unwrap();
                 queued_events(ctx);
-                *events.eve_clients = super::scan_eve_windows(
-                    ctx,
-                    events.display_config,
-                    events.font_renderer,
-                    events.daemon_config,
-                    events.session_state,
-                    events.sources,
-                    events.status_tx,
-                )
-                .unwrap();
+                super::scan_eve_windows(events).unwrap();
                 assert_visible(ctx, events, active, false);
                 assert_visible(ctx, events, minimized, false);
                 assert_never_mapped(
@@ -5117,16 +4976,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        *events.eve_clients = super::scan_eve_windows(
-            ctx,
-            events.display_config,
-            events.font_renderer,
-            events.daemon_config,
-            events.session_state,
-            events.sources,
-            events.status_tx,
-        )
-        .unwrap();
+        super::scan_eve_windows(events).unwrap();
     }
 
     /// Collect every spatial update sent to the Manager, then drain the rest.
@@ -5286,17 +5136,7 @@ mod tests {
                 let source = window(ctx, "EVE - Failed", "eve");
                 let identity = super::WindowIdentity::new_eve("Failed".into());
                 events.sources.register(source, identity.tracked_source());
-                let result = super::check_and_create_window(
-                    ctx,
-                    events.daemon_config,
-                    events.display_config,
-                    source,
-                    events.font_renderer,
-                    events.session_state,
-                    events.sources,
-                    events.eve_clients,
-                    identity,
-                );
+                let result = super::check_and_create_window(events, source, &identity);
                 assert!(result.is_err());
                 let visibility = super::VisibilityContext::new(
                     events.display_config,
