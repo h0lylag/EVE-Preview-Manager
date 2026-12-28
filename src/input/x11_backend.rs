@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use ipc_channel::ipc::IpcSender;
 use std::collections::HashMap;
 use std::os::unix::io::AsRawFd;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 use tracing::{debug, error, info, warn};
@@ -25,69 +25,42 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::common::ipc::DaemonMessage;
 use crate::config::HotkeyBinding;
-use crate::input::backend::{AllowedWindows, HotkeyBackend, HotkeyConfiguration};
-use crate::input::listener::{CycleCommand, TimestampedCommand, report_input_problem};
+use crate::input::listener::{
+    AllowedWindows, HotkeyCommand, Shortcut, TimestampedCommand, report_input_problem,
+};
 
-pub struct X11Backend;
-
-impl HotkeyBackend for X11Backend {
-    fn spawn(
-        sender: Sender<TimestampedCommand>,
-        config: HotkeyConfiguration,
-        _device_id: Option<String>, // Not used by X11 backend
-        require_eve_focus: bool,
-        allowed_windows: AllowedWindows,
-        status_tx: IpcSender<DaemonMessage>,
-    ) -> Result<Vec<JoinHandle<()>>> {
-        // Check if we have any hotkeys to register
-        let has_cycle = !config.cycle_hotkeys.is_empty();
-        let has_character = !config.character_hotkeys.is_empty();
-        let has_profile = !config.profile_hotkeys.is_empty();
-        let has_skip = config.toggle_skip_key.is_some();
-        let has_toggle_previews = config.toggle_previews_key.is_some();
-
-        if !has_cycle && !has_character && !has_profile && !has_skip && !has_toggle_previews {
-            info!("No hotkeys configured - X11 listener will not be started");
-            return Ok(Vec::new());
+/// Listen for the shortcuts on a thread that ends when the receiver of `sender` is gone.
+///
+/// With `require_eve_focus`, a shortcut goes to the focused application unless that is one of
+/// `allowed_windows`.
+pub fn spawn(
+    sender: Sender<TimestampedCommand>,
+    shortcuts: Vec<Shortcut>,
+    require_eve_focus: bool,
+    allowed_windows: AllowedWindows,
+    status_tx: IpcSender<DaemonMessage>,
+) {
+    debug!(shortcuts = shortcuts.len(), "Starting X11 hotkey listener");
+    thread::spawn(move || {
+        if let Err(e) = run_x11_listener(
+            sender,
+            shortcuts,
+            require_eve_focus,
+            allowed_windows,
+            &status_tx,
+        ) {
+            report_input_problem(&status_tx, format!("Shortcuts stopped working: {e:#}"));
         }
-
-        debug!(
-            has_cycle_keys = has_cycle,
-            has_skip_key = has_skip,
-            has_toggle_previews_key = has_toggle_previews,
-            character_hotkey_count = config.character_hotkeys.len(),
-            "Starting X11 hotkey listener"
-        );
-
-        let report_tx = status_tx.clone();
-        let handle = thread::spawn(move || {
-            if let Err(e) = run_x11_listener(
-                sender,
-                config,
-                require_eve_focus,
-                allowed_windows,
-                status_tx,
-            ) {
-                report_input_problem(&report_tx, format!("Shortcuts stopped working: {e:#}"));
-            }
-        });
-
-        Ok(vec![handle])
-    }
-
-    fn is_available() -> bool {
-        // Check if we can connect to X11
-        x11rb::connect(None).is_ok()
-    }
+    });
 }
 
 /// Main X11 listener loop
 fn run_x11_listener(
     sender: Sender<TimestampedCommand>,
-    config: HotkeyConfiguration,
+    shortcuts: Vec<Shortcut>,
     require_eve_focus: bool,
     allowed_windows: AllowedWindows,
-    status_tx: IpcSender<DaemonMessage>,
+    status_tx: &IpcSender<DaemonMessage>,
 ) -> Result<()> {
     // Connect to X11
     let (conn, screen_num) =
@@ -98,38 +71,22 @@ fn run_x11_listener(
 
     debug!("X11 hotkey listener connected to display");
 
-    // Build a map of (keycode, modifiers) -> CycleCommand
-    let mut hotkey_map: HashMap<(Keycode, ModMask), CycleCommand> = HashMap::new();
+    let mut hotkey_map: HashMap<(Keycode, ModMask), HotkeyCommand> = HashMap::new();
     let mut report = GrabReport {
-        status_tx: Some(status_tx),
+        status_tx: Some(status_tx.clone()),
         ..GrabReport::default()
     };
 
-    let mut register = |binding: &HotkeyBinding, command: CycleCommand| {
+    // A key bound twice keeps its last command.
+    for Shortcut { binding, command } in shortcuts {
         let name = binding.display_name();
-        let Some(key) = evdev_to_x11_key(binding) else {
+        let Some(key) = evdev_to_x11_key(&binding) else {
             warn!(binding = %name, ?command, "Failed to map hotkey to X11");
-            return;
+            continue;
         };
         debug!(binding = %name, x11_keycode = key.0, modmask = ?key.1, ?command, "Registered hotkey");
         report.names.insert(key, name);
         hotkey_map.insert(key, command);
-    };
-    // A key bound twice keeps its last command.
-    for (command, binding) in &config.cycle_hotkeys {
-        register(binding, command.clone());
-    }
-    if let Some(binding) = &config.toggle_skip_key {
-        register(binding, CycleCommand::ToggleSkip);
-    }
-    if let Some(binding) = &config.toggle_previews_key {
-        register(binding, CycleCommand::TogglePreviews);
-    }
-    for binding in &config.character_hotkeys {
-        register(binding, CycleCommand::CharacterHotkey(binding.clone()));
-    }
-    for binding in &config.profile_hotkeys {
-        register(binding, CycleCommand::ProfileHotkey(binding.clone()));
     }
 
     let failed = grab_hotkeys(&conn, root, hotkey_map.keys())?;
@@ -156,7 +113,7 @@ fn listen_for_hotkeys(
     conn: &RustConnection,
     root: Window,
     sender: Sender<TimestampedCommand>,
-    hotkey_map: HashMap<(Keycode, ModMask), CycleCommand>,
+    hotkey_map: HashMap<(Keycode, ModMask), HotkeyCommand>,
     require_eve_focus: bool,
     allowed_windows: AllowedWindows,
     mut report: GrabReport,
@@ -759,7 +716,7 @@ mod tests {
                         &test.grabber,
                         test.root,
                         tx,
-                        HashMap::from([((HOTKEY, ModMask::from(0u16)), CycleCommand::ToggleSkip)]),
+                        HashMap::from([((HOTKEY, ModMask::from(0u16)), HotkeyCommand::ToggleSkip)]),
                         true,
                         allowed_windows,
                         GrabReport::default(),
@@ -777,7 +734,7 @@ mod tests {
                         );
                         thread::sleep(Duration::from_millis(1));
                     };
-                    assert_eq!(command.command, CycleCommand::ToggleSkip);
+                    assert_eq!(command.command, HotkeyCommand::ToggleSkip);
                     assert_ne!(command.timestamp, x11rb::CURRENT_TIME);
                 } else {
                     assert!(
@@ -809,7 +766,7 @@ mod tests {
         thread::scope(|scope| {
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
             tx.try_send(TimestampedCommand {
-                command: CycleCommand::TogglePreviews,
+                command: HotkeyCommand::TogglePreviews,
                 timestamp: 123,
             })
             .unwrap();
@@ -818,7 +775,7 @@ mod tests {
                     &test.grabber,
                     test.root,
                     tx,
-                    HashMap::from([((HOTKEY, ModMask::from(0u16)), CycleCommand::ToggleSkip)]),
+                    HashMap::from([((HOTKEY, ModMask::from(0u16)), HotkeyCommand::ToggleSkip)]),
                     false,
                     AllowedWindows::default(),
                     GrabReport::default(),
@@ -835,7 +792,7 @@ mod tests {
             );
             test.input(KEY_RELEASE_EVENT, OTHER_KEY, 0, 0);
             let queued = rx.try_recv().unwrap();
-            assert_eq!(queued.command, CycleCommand::TogglePreviews);
+            assert_eq!(queued.command, HotkeyCommand::TogglePreviews);
             assert_eq!(queued.timestamp, 123);
             assert!(
                 rx.try_recv().is_err(),
