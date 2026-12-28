@@ -1,25 +1,20 @@
 //! Application manager - primary interface for configuration and daemon control
 
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use eframe::{NativeOptions, egui};
-use tracing::{debug, error, info, warn};
-
-#[cfg(target_os = "linux")]
 use ksni::TrayMethods;
-#[cfg(target_os = "linux")]
 use tokio::sync::watch;
+use tracing::{debug, error, info, warn};
 
 use super::components;
 use crate::common::constants::manager_ui::*;
 use crate::config::backup::BackupManager;
 use crate::config::profile::Config;
 use crate::manager::components::profile_selector::ProfileSelector;
-#[cfg(target_os = "linux")]
 use crate::manager::components::tray::AppTray;
 use crate::manager::state::{ManagerTab, SharedState, StatusMessage};
 use crate::manager::utils::load_window_icon;
@@ -35,11 +30,8 @@ struct ManagerApp {
     visual_settings_state: components::visual_settings::VisualSettingsState,
     characters_state: components::characters::CharactersState,
     sources_state: components::sources::SourcesTab,
-    #[cfg(target_os = "linux")]
     shutdown_signal: std::sync::Arc<tokio::sync::Notify>,
-    #[cfg(target_os = "linux")]
     update_signal: std::sync::Arc<tokio::sync::Notify>,
-    #[cfg(target_os = "linux")]
     tray_ready: Arc<AtomicBool>,
 
     active_tab: ManagerTab,
@@ -175,7 +167,6 @@ impl ManagerApp {
 
         let startup_mode = window_startup_mode(&config);
         let window_lifecycle = WindowLifecycle::new(startup_mode);
-        #[cfg(target_os = "linux")]
         let show_window_signal = window_lifecycle.show_signal();
 
         // Run auto-backup if enabled
@@ -215,22 +206,14 @@ impl ManagerApp {
         let state = Arc::new(Mutex::new(state));
         let state_clone = state.clone();
 
-        #[cfg(target_os = "linux")]
         let shutdown_signal = std::sync::Arc::new(tokio::sync::Notify::new());
-        #[cfg(target_os = "linux")]
         let shutdown_clone = shutdown_signal.clone();
-        #[cfg(target_os = "linux")]
         let update_signal = std::sync::Arc::new(tokio::sync::Notify::new());
-        #[cfg(target_os = "linux")]
         let update_clone = update_signal.clone();
-        #[cfg(target_os = "linux")]
         let tray_ready = Arc::new(AtomicBool::new(false));
-        #[cfg(target_os = "linux")]
         let tray_ready_clone = tray_ready.clone();
-        #[cfg(target_os = "linux")]
         let ctx = ctx.clone();
 
-        #[cfg(target_os = "linux")]
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -298,8 +281,7 @@ impl ManagerApp {
 
         let characters_state = components::characters::CharactersState::default();
 
-        #[cfg(target_os = "linux")]
-        let app = Self {
+        Self {
             state,
             shutdown_signal,
             update_signal,
@@ -312,22 +294,7 @@ impl ManagerApp {
             sources_state: components::sources::SourcesTab::default(),
             active_tab: ManagerTab::Behavior,
             window_lifecycle,
-        };
-
-        #[cfg(not(target_os = "linux"))]
-        let app = Self {
-            state,
-            profile_selector: ProfileSelector::default(),
-            behavior_settings_state,
-            hotkey_settings_state,
-            visual_settings_state,
-            characters_state,
-            sources_state: components::sources::SourcesTab::default(),
-            active_tab: ManagerTab::Behavior,
-            window_lifecycle,
-        };
-
-        app
+        }
     }
 }
 
@@ -391,7 +358,6 @@ impl ManagerApp {
         let old_profile_idx = state.config.active_profile_idx();
         state.poll_daemon();
 
-        #[cfg(target_os = "linux")]
         if state.config.active_profile_idx() != old_profile_idx {
             self.update_signal.notify_one();
         }
@@ -402,10 +368,7 @@ impl ManagerApp {
             (viewport.minimized.unwrap_or(false), viewport.inner_rect)
         });
 
-        #[cfg(target_os = "linux")]
         let tray_ready = self.tray_ready.load(Ordering::Acquire);
-        #[cfg(not(target_os = "linux"))]
-        let tray_ready = false;
 
         self.window_lifecycle.update(
             ctx,
@@ -487,7 +450,6 @@ impl eframe::App for ManagerApp {
                 state,
                 &mut self.active_tab,
                 &mut self.profile_selector,
-                #[cfg(target_os = "linux")]
                 &self.update_signal,
             );
         });
@@ -500,7 +462,6 @@ impl eframe::App for ManagerApp {
             &mut self.visual_settings_state,
         ) {
             // Discard and restore can replace the names without moving the selection.
-            #[cfg(target_os = "linux")]
             self.update_signal.notify_one();
         }
 
@@ -592,12 +553,8 @@ impl eframe::App for ManagerApp {
             }
         }
 
-        // Signal tray thread to shutdown
-        #[cfg(target_os = "linux")]
-        {
-            self.shutdown_signal.notify_one();
-            info!("Signaled tray thread to shutdown");
-        }
+        self.shutdown_signal.notify_one();
+        info!("Signaled tray thread to shutdown");
 
         info!("Manager exiting");
     }
@@ -679,7 +636,6 @@ pub fn run_manager(debug_mode: bool) -> Result<()> {
         }
     };
 
-    #[cfg(target_os = "linux")]
     let icon = match load_window_icon() {
         Ok(icon_data) => {
             debug!(
@@ -695,9 +651,6 @@ pub fn run_manager(debug_mode: bool) -> Result<()> {
             None
         }
     };
-
-    #[cfg(not(target_os = "linux"))]
-    let icon = None;
 
     let mut viewport_builder = egui::ViewportBuilder::default()
         .with_inner_size([window_width, window_height])
@@ -854,7 +807,6 @@ mod tests {
             manager.state.lock().unwrap().config.global.window_width,
             812
         );
-        #[cfg(target_os = "linux")]
         mark_tray_ready(manager);
         let output = run_logic(manager, false);
         assert!(!root_commands(&output).contains(&egui::ViewportCommand::Visible(false)));
@@ -949,11 +901,8 @@ mod tests {
             visual_settings_state: components::visual_settings::VisualSettingsState::default(),
             characters_state: components::characters::CharactersState::default(),
             sources_state: components::sources::SourcesTab::default(),
-            #[cfg(target_os = "linux")]
             shutdown_signal: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(target_os = "linux")]
             update_signal: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(target_os = "linux")]
             tray_ready: Arc::new(AtomicBool::new(false)),
             active_tab: ManagerTab::Behavior,
             window_lifecycle: WindowLifecycle::new(startup_mode),
@@ -994,12 +943,10 @@ mod tests {
         config
     }
 
-    #[cfg(target_os = "linux")]
     fn mark_tray_ready(app: &ManagerApp) {
         app.tray_ready.store(true, Ordering::Release);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn minimized_window_hides_when_tray_is_ready() {
         let mut app = test_app(tray_config(StartupMode::Show));
@@ -1016,7 +963,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn minimized_window_stays_minimized_when_tray_is_unavailable() {
         let mut app = test_app(tray_config(StartupMode::Show));
@@ -1026,7 +972,6 @@ mod tests {
         assert!(root_commands(&output).is_empty());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn startup_hide_waits_until_tray_is_ready() {
         let mut app = test_app(tray_config(StartupMode::HideWhenTrayReady));
@@ -1045,7 +990,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn disabling_either_setting_cancels_pending_startup_hide() {
         for disable_minimize_to_tray in [false, true] {
@@ -1079,7 +1023,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn tray_show_request_overrides_pending_startup_hide() {
         let mut app = test_app(tray_config(StartupMode::HideWhenTrayReady));
@@ -1120,7 +1063,6 @@ mod tests {
         assert!(close_requested, "logic should process a tray quit request");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn logic_handles_tray_quit_while_hidden_to_tray() {
         let mut app = test_app(tray_config(StartupMode::Show));

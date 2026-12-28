@@ -1,7 +1,5 @@
 use eframe::egui;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use tokio::sync::Notify;
 use tracing::error;
 
@@ -17,7 +15,7 @@ pub fn render(
     state: &mut SharedState,
     active_tab: &mut ManagerTab,
     profile_selector: &mut ProfileSelector,
-    #[cfg(target_os = "linux")] update_signal: &Arc<Notify>,
+    update_signal: &Arc<Notify>,
 ) {
     let mut profile_to_load = None;
 
@@ -124,7 +122,6 @@ pub fn render(
                     });
                 } else {
                     state.reload_daemon_config();
-                    #[cfg(target_os = "linux")]
                     update_signal.notify_one();
                 }
             }
@@ -161,7 +158,6 @@ pub fn render(
         false
     };
     if changed {
-        #[cfg(target_os = "linux")]
         update_signal.notify_one();
     }
 }
@@ -181,7 +177,6 @@ mod tests {
         let ctx = egui::Context::default();
         let mut tab = ManagerTab::Behavior;
         let mut selector = ProfileSelector::default();
-        #[cfg(target_os = "linux")]
         let signal = Arc::new(Notify::new());
         for edited in [false, true] {
             state.settings_changed = edited;
@@ -190,15 +185,7 @@ mod tests {
             let mut output = None;
             for _ in 0..2 {
                 let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    render(
-                        &ctx,
-                        ui,
-                        &mut state,
-                        &mut tab,
-                        &mut selector,
-                        #[cfg(target_os = "linux")]
-                        &signal,
-                    );
+                    render(&ctx, ui, &mut state, &mut tab, &mut selector, &signal);
                 });
                 frame.textures_delta.clear();
                 output = Some(frame);

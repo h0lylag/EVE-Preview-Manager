@@ -1071,7 +1071,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn write_failure_retains_work_for_retry() {
         use std::os::fd::AsRawFd;

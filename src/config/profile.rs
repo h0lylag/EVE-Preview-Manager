@@ -1929,7 +1929,6 @@ mod tests {
         assert_eq!(loaded.global.selected_profile, "filesystem_test");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn save_atomically_replaces_existing_file() {
         use std::io::{Read, Seek};

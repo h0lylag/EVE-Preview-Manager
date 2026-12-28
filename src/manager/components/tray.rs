@@ -1,21 +1,16 @@
 #![allow(clippy::collapsible_if)]
-#[cfg(target_os = "linux")]
 use eframe::egui;
-#[cfg(target_os = "linux")]
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-#[cfg(target_os = "linux")]
 use tokio::sync::watch;
 
-#[cfg(target_os = "linux")]
 use crate::manager::{
     state::SharedState, utils::load_tray_icon_pixmap, window_lifecycle::ShowWindowSignal,
 };
 
 /// System tray icon integration handling menu events and status updates
-#[cfg(target_os = "linux")]
 pub struct AppTray {
     pub state: Arc<Mutex<SharedState>>,
     pub ctx: egui::Context,
@@ -27,7 +22,6 @@ pub struct AppTray {
     pub(crate) online: watch::Sender<bool>,
 }
 
-#[cfg(target_os = "linux")]
 impl AppTray {
     fn request_show_window(&self) {
         self.show_window_signal.request();
@@ -35,7 +29,6 @@ impl AppTray {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl ksni::Tray for AppTray {
     fn id(&self) -> String {
         if self.is_flatpak {
@@ -189,7 +182,7 @@ impl ksni::Tray for AppTray {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::profile::{Config, Profile};

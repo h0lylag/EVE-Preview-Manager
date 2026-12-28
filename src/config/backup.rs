@@ -741,7 +741,6 @@ mod tests {
         assert!(!list_final.iter().any(|b| b.filename == *target));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn restore_atomically_replaces_existing_config() {
         use std::os::unix::fs::PermissionsExt;
