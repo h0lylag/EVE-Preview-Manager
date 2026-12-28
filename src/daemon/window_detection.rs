@@ -10,7 +10,7 @@ use x11rb::protocol::xproto::*;
 
 use crate::common::constants;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
-use crate::common::types::{Dimensions, Position, SourceIdentity, SourceKind};
+use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind};
 use crate::config::DaemonConfig;
 use crate::config::DisplayConfig;
 use crate::config::profile::CustomWindowRule;
@@ -350,21 +350,9 @@ pub fn check_and_create_window<'a>(
 
     let source = SourceIdentity::new(identity.kind, effective_character_name.to_string());
     let saved = daemon_config.profile.thumbnail_settings(&source);
-    let session_position = if saved.is_none() {
-        state.get_position(
-            &character_name,
-            window,
-            &HashMap::new(),
-            daemon_config.profile.thumbnail_preserve_position_on_swap,
-        )
-    } else {
-        None
-    };
-    let position = daemon_config.resolve_initial_thumbnail_position(
-        saved,
-        session_position,
-        source_window_position(ctx, window),
-    );
+    let position = saved.map(CharacterSettings::position).or_else(|| {
+        daemon_config.fallback_new_thumbnail_position(source_window_position(ctx, window))
+    });
 
     // Custom-source render overrides come from the rule when build_display_config()
     // merges it with saved per-source settings.
@@ -1342,7 +1330,6 @@ mod tests {
     fn damage_destroyed_source_cleans_tracking() {
         with_damage_source(false, |events, drawer, src, gc| {
             let damage = events.eve_clients[&src].damage();
-            events.session_state.update_window_position(src, 1, 2);
             // Custom sources never carry EVE history; EVE cleanup is covered elsewhere.
             assert_eq!(events.sources.remembered_character(src), None);
             draw_damage(drawer, src, gc, &[0x0000FF]);
@@ -1358,7 +1345,6 @@ mod tests {
             dispatch_damage(events, pending.remove(0)).unwrap();
             assert!(!events.eve_clients.contains_key(&src));
             assert!(!events.sources.contains(src));
-            assert!(!events.session_state.window_positions.contains_key(&src));
             assert_eq!(events.sources.remembered_character(src), None);
             events
                 .app_ctx
@@ -1666,13 +1652,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
                 assert_eq!(events.sources.remembered_character(src), Some("Alice"));
-                events.session_state.update_window_position(src, 1, 2);
                 events.eve_clients.insert(src, thumbnail);
                 ctx.conn.destroy_window(src).unwrap().check().unwrap();
                 crate::daemon::handlers::window::draw_initial_border(events, src).unwrap();
                 assert!(!events.eve_clients.contains_key(&src));
                 assert!(!events.sources.contains(src));
-                assert!(!events.session_state.window_positions.contains_key(&src));
                 assert_eq!(events.sources.remembered_character(src), None);
                 ctx.conn.get_input_focus().unwrap().reply().unwrap();
                 while let Some(event) = ctx.conn.poll_for_event().unwrap() {
@@ -2578,7 +2562,6 @@ mod tests {
                 handle_event(events, property_event(src, ctx.atoms.wm_name)).unwrap();
                 assert_eq!(events.sources.remembered_character(src), Some("Pilot"));
                 let preview = events.eve_clients[&src].window();
-                events.session_state.update_window_position(src, 1, 2);
                 // Destroy before consuming the preview's original map Expose.
                 ctx.conn.destroy_window(src).unwrap().check().unwrap();
                 let exposes = take_exposes(ctx, preview);
@@ -2588,7 +2571,6 @@ mod tests {
                 }
                 assert!(!events.eve_clients.contains_key(&src));
                 assert!(!events.sources.contains(src));
-                assert!(!events.session_state.window_positions.contains_key(&src));
                 assert_eq!(events.sources.remembered_character(src), None);
                 ctx.conn.get_input_focus().unwrap().reply().unwrap();
                 while let Some(event) = ctx.conn.poll_for_event().unwrap() {
@@ -2618,7 +2600,6 @@ mod tests {
                 let preview = events.eve_clients[&src].window();
                 let config_before = serde_json::to_value(&*events.daemon_config).unwrap();
                 let sources_before = events.sources.clone();
-                let positions_before = events.session_state.window_positions.clone();
                 drain_messages(rx);
 
                 // Fail on the first extra preview, rather than allowing runaway allocation.
@@ -2630,7 +2611,6 @@ mod tests {
                     }
                 }
                 assert_eq!(*events.sources, sources_before);
-                assert_eq!(events.session_state.window_positions, positions_before);
                 assert_eq!(
                     serde_json::to_value(&*events.daemon_config).unwrap(),
                     config_before

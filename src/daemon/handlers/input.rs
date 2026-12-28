@@ -97,8 +97,6 @@ fn commit_thumbnail_positions(ctx: &mut EventContext<'_, '_>, source_windows: &[
             continue;
         };
         let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
-        ctx.session_state
-            .update_window_position(*window, position.x, position.y);
         if let Some(source) = thumbnail.effective_source_identity() {
             ctx.daemon_config
                 .profile

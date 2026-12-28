@@ -710,21 +710,22 @@ fn apply_eve_rename(
         let mut settings = if let Some(settings) = new_settings {
             settings
         } else {
-            let session_position = ctx
+            let position = if ctx
                 .daemon_config
                 .profile
                 .thumbnail_preserve_position_on_swap
-                .then_some(current_pos);
-            let default_position = ctx
-                .daemon_config
-                .resolve_initial_thumbnail_position(
-                    None,
-                    session_position,
-                    source_window_position(ctx.app_ctx, thumbnail.src()),
-                )
-                .context("Failed to locate the source window to place its preview")?;
+            {
+                current_pos
+            } else {
+                ctx.daemon_config
+                    .fallback_new_thumbnail_position(source_window_position(
+                        ctx.app_ctx,
+                        thumbnail.src(),
+                    ))
+                    .context("Failed to locate the source window to place its preview")?
+            };
             let source = SourceIdentity::eve(new_character_name);
-            let (position, size) = (default_position, thumbnail.dimensions);
+            let size = thumbnail.dimensions;
             ctx.daemon_config
                 .profile
                 .update_thumbnail_spatial(&source, position, size);
@@ -740,8 +741,6 @@ fn apply_eve_rename(
         settings.dimensions = ctx
             .daemon_config
             .resolve_thumbnail_size(settings.dimensions);
-        ctx.session_state
-            .update_window_position(window, settings.x, settings.y);
 
         thumbnail
             .set_character_name(
@@ -858,7 +857,6 @@ mod tests {
                 thumbnail.reposition(x, 50).unwrap();
                 thumbnails.insert(src, thumbnail);
                 sources.register(src, TrackedSource::from(identity));
-                session.update_window_position(src, x, 50);
                 members.push(GroupDragMember {
                     source_window: src,
                     start_position,
@@ -914,7 +912,6 @@ mod tests {
                 assert!(finish_thumbnail_update(&mut ctx, source, Err(error.into())).is_err());
                 assert_eq!(ctx.eve_clients.len(), 2);
                 assert_eq!(ctx.sources.len(), 2);
-                assert_eq!(ctx.session_state.window_positions.len(), 2);
                 assert_eq!(ctx.sources.remembered_character(source), Some("Lost"));
                 assert_eq!(ctx.group_drag_state.anchor(), Some(anchor));
                 assert!(
@@ -933,14 +930,9 @@ mod tests {
             .unwrap();
             assert!(!ctx.eve_clients.contains_key(&source));
             assert!(!ctx.sources.contains(source));
-            assert!(!ctx.session_state.window_positions.contains_key(&source));
             assert_eq!(ctx.sources.remembered_character(source), None);
             assert!(ctx.eve_clients.contains_key(&survivor));
             assert!(ctx.sources.contains(survivor));
-            assert_eq!(
-                ctx.session_state.window_positions[&survivor],
-                survivor_moved
-            );
             assert_eq!(ctx.sources.remembered_character(survivor), Some("Survivor"));
             if lost_anchor {
                 assert!(matches!(

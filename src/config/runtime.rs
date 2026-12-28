@@ -99,19 +99,6 @@ impl DaemonConfig {
             })
     }
 
-    /// Resolve initial placement for a preview that may have saved, session, or fallback position.
-    pub fn resolve_initial_thumbnail_position(
-        &self,
-        saved: Option<&CharacterSettings>,
-        session_position: Option<Position>,
-        source_position: Option<Position>,
-    ) -> Option<Position> {
-        saved
-            .map(CharacterSettings::position)
-            .or(session_position)
-            .or_else(|| self.fallback_new_thumbnail_position(source_position))
-    }
-
     /// Build DisplayConfig from current settings
     pub fn build_display_config(&self) -> DisplayConfig {
         let active_border_color = HexColor::parse(&self.profile.thumbnail_active_border_color)
@@ -509,46 +496,13 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_initial_position_saved_overrides_default() {
-        let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
-        state.profile.thumbnail_default_position_enabled = true;
-        state.profile.thumbnail_default_position = Position::new(42, 84);
-        let saved = CharacterSettings::new(500, 600, 240, 135);
-
-        let position = state.resolve_initial_thumbnail_position(
-            Some(&saved),
-            Some(Position::new(300, 400)),
-            Some(Position::new(100, 200)),
-        );
-
-        assert_eq!(position, Some(Position::new(500, 600)));
-    }
-
-    #[test]
-    fn test_resolve_initial_position_session_overrides_default() {
-        let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
-        state.profile.thumbnail_default_position_enabled = true;
-        state.profile.thumbnail_default_position = Position::new(42, 84);
-
-        let position = state.resolve_initial_thumbnail_position(
-            None,
-            Some(Position::new(300, 400)),
-            Some(Position::new(100, 200)),
-        );
-
-        assert_eq!(position, Some(Position::new(300, 400)));
-    }
-
-    #[test]
     fn test_multiple_new_previews_use_same_fixed_position() {
         let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
         state.profile.thumbnail_default_position_enabled = true;
         state.profile.thumbnail_default_position = Position::new(42, 84);
 
-        let first =
-            state.resolve_initial_thumbnail_position(None, None, Some(Position::new(100, 200)));
-        let second =
-            state.resolve_initial_thumbnail_position(None, None, Some(Position::new(900, 1000)));
+        let first = state.fallback_new_thumbnail_position(Some(Position::new(100, 200)));
+        let second = state.fallback_new_thumbnail_position(Some(Position::new(900, 1000)));
 
         assert_eq!(first, Some(Position::new(42, 84)));
         assert_eq!(second, Some(Position::new(42, 84)));
