@@ -76,7 +76,7 @@ impl WindowIdentity {
     }
 }
 
-/// Exclude daemon-owned windows and previews from any EPM instance as sources.
+/// Exclude daemon-owned windows, and the previews and Manager windows of any EPM instance.
 /// Check before initial subscriptions and again after matching, before tracking.
 fn should_ignore_source_window(ctx: &AppContext, window: Window) -> Result<bool> {
     let prop = match ctx
@@ -112,7 +112,7 @@ fn should_ignore_source_window(ctx: &AppContext, window: Window) -> Result<bool>
     }
 
     Ok(get_window_class(ctx.conn, window, ctx.atoms)?
-        .is_some_and(|class| class.eq_ignore_ascii_case("eve-preview-thumbnail")))
+        .is_some_and(|class| crate::x11::is_epm_window_class(&class)))
 }
 
 /// Identify a window as either an EVE client or a Custom Source, and subscribe to its events.

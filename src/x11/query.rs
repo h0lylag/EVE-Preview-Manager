@@ -7,7 +7,7 @@ use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
 use super::CachedAtoms;
-use crate::common::constants::{eve, x11};
+use crate::common::constants::{MANAGER_WINDOW_CLASS, PREVIEW_WINDOW_CLASS, eve, x11};
 use crate::common::types::EveWindowType;
 
 /// Identifies if a window belongs to EVE Online by inspecting its properties and title
@@ -140,6 +140,13 @@ pub fn get_window_class(
     };
 
     Ok(Some(String::from_utf8_lossy(class_bytes).into_owned()))
+}
+
+/// Whether a window class belongs to EPM itself: a preview, or a window of any Manager.
+pub fn is_epm_window_class(class: &str) -> bool {
+    [PREVIEW_WINDOW_CLASS, MANAGER_WINDOW_CLASS]
+        .iter()
+        .any(|own| class.eq_ignore_ascii_case(own))
 }
 
 /// Check whether the given EVE client window is currently minimized/iconified

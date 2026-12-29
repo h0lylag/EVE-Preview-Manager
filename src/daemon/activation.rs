@@ -11,6 +11,7 @@ use super::dispatcher::EventContext;
 use super::focus::{self, FocusObservation, FocusOwner};
 use super::handlers;
 use super::session_state::SessionState;
+use crate::common::constants::MANAGER_WINDOW_CLASS;
 use crate::common::types::SourceIdentity;
 use crate::x11::{activate_window, minimize_window, refresh_pointer_state, unminimize_window};
 
@@ -248,7 +249,7 @@ fn minimize_after_confirmation(ctx: &mut EventContext<'_, '_>, pending: &Pending
                         crate::x11::get_window_class(ctx.app_ctx.conn, window, ctx.app_ctx.atoms)
                             .ok()
                             .flatten()
-                            .is_some_and(|class| class == "eve-preview-manager")
+                            .is_some_and(|class| class == MANAGER_WINDOW_CLASS)
                     })
                 })
         && manager != pending.target

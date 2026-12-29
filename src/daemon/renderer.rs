@@ -22,7 +22,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
 use crate::common::color::Opacity;
-use crate::common::constants::x11;
+use crate::common::constants::{PREVIEW_WINDOW_CLASS, x11};
 use crate::common::types::{Dimensions, SourceKind};
 use crate::x11::{
     AppContext, ArgbWindowVisual, PendingResources, free_picture, free_pixmap, to_fixed,
@@ -679,7 +679,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 window,
                 ctx.atoms.wm_class,
                 AtomEnum::STRING,
-                b"eve-preview-thumbnail\0eve-preview-thumbnail\0",
+                format!("{PREVIEW_WINDOW_CLASS}\0{PREVIEW_WINDOW_CLASS}\0").as_bytes(),
             )
             .context(format!("Failed to set WM_CLASS for '{}'", character_name))?;
 
