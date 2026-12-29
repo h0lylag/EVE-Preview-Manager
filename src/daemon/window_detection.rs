@@ -460,7 +460,7 @@ pub(super) fn scan_eve_windows(ctx: &mut EventContext) -> Result<()> {
     // windows whose properties (WM_CLASS, WM_NAME) don't match app rules, causing custom
     // sources and EVE clients to go undetected on daemon startup.
     let windows = crate::x11::get_client_list(app_ctx.conn, app_ctx.screen, app_ctx.atoms)
-        .context("Failed to get window list via _NET_CLIENT_LIST")?;
+        .context("Failed to get the open windows")?;
 
     let mut detected = Vec::new();
     for window in windows {

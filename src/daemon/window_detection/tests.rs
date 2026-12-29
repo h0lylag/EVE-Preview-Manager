@@ -67,6 +67,23 @@ fn with_x11(test: impl FnOnce(&AppContext<'_>)) {
 
 #[test]
 #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn clients_are_found_before_a_window_manager_lists_any() {
+    with_x11(|ctx| {
+        ctx.conn
+            .delete_property(ctx.screen.root, ctx.atoms.net_client_list)
+            .unwrap()
+            .check()
+            .unwrap();
+        let src = window(ctx, "EVE - Alice", "eve");
+        with_sources(ctx, |events, _| {
+            super::scan_eve_windows(events).unwrap();
+            assert_eq!(events.eve_clients.keys().collect::<Vec<_>>(), [&src]);
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
 fn input_only_timestamp_windows_are_not_preview_sources() {
     with_x11(|ctx| {
         let helper = ctx.conn.generate_id().unwrap();

@@ -309,7 +309,10 @@ pub fn is_normal_window(
     }
 }
 
-/// Get the client windows advertised on the selected screen's root window
+/// Get the application windows that are open on the selected screen.
+///
+/// The window manager lists them on the root window. Without that list nothing manages the
+/// windows, so they are still direct children of the root window.
 pub fn get_client_list(
     conn: &RustConnection,
     screen: &Screen,
@@ -328,10 +331,17 @@ pub fn get_client_list(
         .reply()
         .context("Failed to get window list from X11 server")?;
 
-    let windows: Vec<Window> = prop
+    if prop.type_ == x11rb::NONE {
+        debug!("The root window has no _NET_CLIENT_LIST; using its child windows");
+        let tree = conn
+            .query_tree(screen.root)
+            .context("Failed to query the child windows of the root window")?
+            .reply()
+            .context("Failed to get the child windows of the root window")?;
+        return Ok(tree.children);
+    }
+    let windows = prop
         .value32()
-        .ok_or_else(|| anyhow::anyhow!("Invalid return from _NET_CLIENT_LIST"))?
-        .collect();
-
-    Ok(windows)
+        .context("Invalid return from _NET_CLIENT_LIST")?;
+    Ok(windows.collect())
 }
