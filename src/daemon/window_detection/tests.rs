@@ -1742,7 +1742,7 @@ fn translucent_static_and_minimized_frames_carry_the_preview_alpha() {
             .unwrap()
             .minimized(&display, events.font_renderer)
             .unwrap();
-        assert_argb_near(damage_preview_raw(events, src), 0xBF000000, "minimized");
+        assert_argb_near(damage_preview_raw(events, src), 0xBF0000BF, "minimized");
         assert_uniform_alpha(events, src, 0xBF);
     });
 }
@@ -2421,7 +2421,7 @@ fn border_alpha_composites_global_and_source_colors_correctly() {
 
 #[test]
 #[ignore = "requires isolated Xvfb; see test module for command"]
-fn static_preview_rejects_malformed_colors_and_recovers() {
+fn static_preview_survives_malformed_colors() {
     use crate::common::types::{CharacterSettings, PreviewMode};
     with_x11(|ctx| {
         with_sources(ctx, |events, _| {
@@ -2452,12 +2452,8 @@ fn static_preview_rejects_malformed_colors_and_recovers() {
                         .preview_mode = PreviewMode::Static {
                         color: color.into(),
                     };
-                    let error = thumbnail
-                        .update(&display, events.font_renderer)
-                        .unwrap_err();
-                    assert!(error.to_string().contains("Invalid hex color"));
+                    thumbnail.update(&display, events.font_renderer).unwrap();
                     assert!(thumbnail.is_visible());
-                    // A subsequent valid update must still work on the same renderer.
                     let settings = if custom {
                         &mut display.custom_source_settings
                     } else {

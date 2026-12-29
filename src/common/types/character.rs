@@ -1,6 +1,7 @@
 //! Source identity and per-source settings for preview windows
 
 use super::geometry::{Dimensions, Position};
+use crate::common::color::HexColor;
 use serde::{Deserialize, Serialize};
 
 /// Distinguishes first-party EVE clients from user-configured custom sources.
@@ -103,6 +104,17 @@ pub enum PreviewMode {
     Live,
     /// Static solid color fill
     Static { color: String },
+}
+
+impl PreviewMode {
+    /// What a static preview is filled with, or `None` for a live one. Black stands in for a
+    /// color that isn't complete.
+    pub fn static_fill(&self) -> Option<HexColor> {
+        match self {
+            Self::Live => None,
+            Self::Static { color } => Some(HexColor::parse(color).unwrap_or(HexColor::BLACK)),
+        }
+    }
 }
 
 /// Per-source settings: position, thumbnail dimensions, and visual overrides.

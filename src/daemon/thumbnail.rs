@@ -8,6 +8,7 @@ use tracing::debug;
 use x11rb::protocol::damage::Damage;
 use x11rb::protocol::xproto::{ConnectionExt, Window};
 
+use crate::common::color::HexColor;
 use crate::common::constants::positioning;
 use crate::common::types::{Dimensions, Position, SourceIdentity, SourceKind, ThumbnailState};
 use crate::config::DisplayConfig;
@@ -407,17 +408,8 @@ impl<'a> Thumbnail<'a> {
         font_renderer: &FontRenderer,
     ) -> Result<()> {
         self.state = ThumbnailState::Minimized;
-        // Only render if allowed (might be hidden)
-        // If hidden, the rendering will happen next time update() is called after reveal
-        if self.is_visible() {
-            self.renderer.minimized(
-                display_config,
-                self.overlay_identity(display_config),
-                self.dimensions,
-                font_renderer,
-            )?;
-        }
-        Ok(())
+        // A hidden preview is painted when it is revealed.
+        self.repaint(display_config, font_renderer)
     }
 
     /// Update external visibility blocking independently of the current source's render override.
@@ -539,42 +531,21 @@ impl<'a> Thumbnail<'a> {
             return Ok(());
         }
 
-        let preview_mode = self.effective_preview_mode(display_config);
-
-        match self.state {
-            ThumbnailState::Minimized => {
-                self.renderer.minimized(
-                    display_config,
-                    self.overlay_identity(display_config),
-                    self.dimensions,
-                    font_renderer,
-                )?;
-            }
-            _ => match preview_mode {
-                crate::common::types::PreviewMode::Live => {
-                    self.renderer
-                        .update(self.effective_character_name(), self.dimensions)?;
-                }
-                crate::common::types::PreviewMode::Static { color } => {
-                    let color_u32 = crate::manager::utils::parse_hex_color(color)
-                        .map_err(|_| anyhow::anyhow!("Invalid hex color: {}", color))?;
-
-                    let x_color = x11rb::protocol::render::Color {
-                        red: (color_u32.r() as u16) * 257,
-                        green: (color_u32.g() as u16) * 257,
-                        blue: (color_u32.b() as u16) * 257,
-                        alpha: (color_u32.a() as u16) * 257,
-                    };
-
-                    self.renderer.update_static(
-                        self.effective_character_name(),
-                        self.dimensions,
-                        x_color,
-                    )?;
-                }
-            },
+        let fill = self.effective_preview_mode(display_config).static_fill();
+        if self.state.is_minimized() {
+            return self.renderer.minimized(
+                display_config,
+                self.overlay_identity(display_config),
+                self.dimensions,
+                fill.unwrap_or(HexColor::BLACK),
+                font_renderer,
+            );
         }
-        Ok(())
+        let name = self.effective_character_name();
+        match fill {
+            Some(color) => self.renderer.update_static(name, self.dimensions, color),
+            None => self.renderer.update(name, self.dimensions),
+        }
     }
 
     /// Called when character name changes (e.g. login detection update). The remembered
