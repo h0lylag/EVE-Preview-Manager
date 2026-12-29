@@ -1,9 +1,7 @@
 use anyhow::{Context, Result};
-use std::collections::HashMap;
 use tracing::{debug, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
-use x11rb::rust_connection::RustConnection;
 
 use super::super::dispatcher::EventContext;
 use super::super::group_drag::{
@@ -12,10 +10,9 @@ use super::super::group_drag::{
 };
 use super::super::snapping::{self, Rect};
 use super::super::thumbnail::Thumbnail;
-use super::upsert_spatial_settings;
 use crate::common::constants::mouse;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
-use crate::common::types::{Dimensions, Position, SourceIdentity};
+use crate::common::types::{Position, SourceIdentity};
 
 fn source_window_for_pointer(
     ctx: &EventContext<'_, '_>,
@@ -58,11 +55,19 @@ fn start_group_drag(ctx: &mut EventContext<'_, '_>, anchor: Window, pointer_star
         .eve_clients
         .iter_mut()
         .filter_map(|(&source_window, thumbnail)| {
+            let start_position = thumbnail.current_position;
+            // Nothing has been saved of the drag that this one takes over.
+            let settled_position = if thumbnail.input_state.dragging {
+                thumbnail.input_state.win_start
+            } else {
+                start_position
+            };
             thumbnail.input_state.dragging = false;
             thumbnail.input_state.snap_targets.clear();
             thumbnail.is_visible().then_some(GroupDragMember {
                 source_window,
-                start_position: thumbnail.current_position,
+                start_position,
+                settled_position,
             })
         })
         .collect::<Vec<_>>();
@@ -84,57 +89,18 @@ fn start_group_drag(ctx: &mut EventContext<'_, '_>, anchor: Window, pointer_star
 }
 
 fn commit_thumbnail_positions(ctx: &mut EventContext<'_, '_>, source_windows: &[Window]) {
-    struct Snapshot {
-        source_window: Window,
-        source: Option<SourceIdentity>,
-        position: Position,
-        dimensions: Dimensions,
-    }
-
-    let snapshots = source_windows
-        .iter()
-        .filter_map(|source_window| {
-            ctx.eve_clients
-                .get(source_window)
-                .map(|thumbnail| Snapshot {
-                    source_window: *source_window,
-                    source: thumbnail.effective_source_identity(),
-                    position: thumbnail.current_position,
-                    dimensions: thumbnail.dimensions,
-                })
-        })
-        .collect::<Vec<_>>();
-
-    let mut updates = Vec::with_capacity(snapshots.len());
-    for snapshot in snapshots {
-        ctx.session_state.update_window_position(
-            snapshot.source_window,
-            snapshot.position.x,
-            snapshot.position.y,
-        );
-
-        let Some(source) = snapshot.source else {
+    let mut updates = Vec::with_capacity(source_windows.len());
+    for window in source_windows {
+        let Some(thumbnail) = ctx.eve_clients.get(window) else {
             continue;
         };
-
-        let settings = crate::common::types::CharacterSettings::new(
-            snapshot.position.x,
-            snapshot.position.y,
-            snapshot.dimensions.width,
-            snapshot.dimensions.height,
-        );
-        let target = if source.kind.is_custom() {
-            &mut ctx.daemon_config.custom_source_thumbnails
-        } else {
-            &mut ctx.daemon_config.character_thumbnails
-        };
-        upsert_spatial_settings(target, &source.name, settings);
-
-        updates.push(ThumbnailSpatialUpdate::new(
-            source,
-            snapshot.position,
-            snapshot.dimensions,
-        ));
+        let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
+        if let Some(source) = thumbnail.effective_source_identity() {
+            ctx.daemon_config
+                .profile
+                .update_thumbnail_spatial(&source, position, size);
+            updates.push(ThumbnailSpatialUpdate::new(source, position, size));
+        }
     }
 
     if !updates.is_empty() {
@@ -150,15 +116,13 @@ fn commit_thumbnail_positions(ctx: &mut EventContext<'_, '_>, source_windows: &[
     }
 }
 
-/// Restores the captured layout when an external event interrupts a group drag.
+/// Restores the layout from before the gesture when an external event interrupts a group drag.
 /// `excluded_window` identifies a destroyed anchor that can no longer be repositioned.
 pub(in crate::daemon) fn cancel_group_drag(
-    conn: &RustConnection,
-    eve_clients: &mut HashMap<Window, Thumbnail<'_>>,
-    group_drag_state: &mut GroupDragState,
+    ctx: &mut EventContext<'_, '_>,
     excluded_window: Option<Window>,
 ) -> Result<usize> {
-    let Some(members) = group_drag_state.cancel_active() else {
+    let Some(members) = ctx.group_drag_state.cancel_active() else {
         return Ok(0);
     };
 
@@ -168,12 +132,12 @@ pub(in crate::daemon) fn cancel_group_drag(
         if excluded_window == Some(member.source_window) {
             continue;
         }
-        let Some(thumbnail) = eve_clients.get(&member.source_window) else {
+        let Some(thumbnail) = ctx.eve_clients.get(&member.source_window) else {
             continue;
         };
 
         let restore_result = thumbnail
-            .queue_reposition(member.start_position.x, member.start_position.y)
+            .queue_reposition(member.settled_position.x, member.settled_position.y)
             .with_context(|| {
                 format!(
                     "Failed to restore interrupted group drag for '{}'",
@@ -181,7 +145,7 @@ pub(in crate::daemon) fn cancel_group_drag(
                 )
             });
         match restore_result {
-            Ok(()) => queued_positions.push((member.source_window, member.start_position)),
+            Ok(()) => queued_positions.push((member.source_window, member.settled_position)),
             Err(error) if first_error.is_none() => first_error = Some(error),
             Err(_) => {}
         }
@@ -189,7 +153,9 @@ pub(in crate::daemon) fn cancel_group_drag(
 
     let mut flush_succeeded = true;
     if !queued_positions.is_empty()
-        && let Err(error) = conn
+        && let Err(error) = ctx
+            .app_ctx
+            .conn
             .flush()
             .context("Failed to flush restored group thumbnail positions")
     {
@@ -201,7 +167,7 @@ pub(in crate::daemon) fn cancel_group_drag(
 
     if flush_succeeded {
         for (source_window, position) in &queued_positions {
-            if let Some(thumbnail) = eve_clients.get_mut(source_window) {
+            if let Some(thumbnail) = ctx.eve_clients.get_mut(source_window) {
                 thumbnail.confirm_reposition(*position);
             }
         }
@@ -219,14 +185,7 @@ pub(super) fn cancel_preview_input(ctx: &mut EventContext<'_, '_>, source: Windo
     }
     let member = matches!(&*ctx.group_drag_state,
         GroupDragState::Active { members, .. } if members.iter().any(|m| m.source_window == source));
-    if member
-        && let Err(error) = cancel_group_drag(
-            ctx.app_ctx.conn,
-            ctx.eve_clients,
-            ctx.group_drag_state,
-            None,
-        )
-    {
+    if member && let Err(error) = cancel_group_drag(ctx, None) {
         warn!(error = %error, "Failed to restore hidden preview group drag");
     }
     if let Some(thumbnail) = ctx.eve_clients.get_mut(&source)
@@ -252,7 +211,7 @@ fn finish_group_drag(ctx: &mut EventContext<'_, '_>, released_button: u8) {
         .filter_map(|member| {
             ctx.eve_clients
                 .get(&member.source_window)
-                .filter(|thumbnail| thumbnail.current_position != member.start_position)
+                .filter(|thumbnail| thumbnail.current_position != member.settled_position)
                 .map(|_| member.source_window)
         })
         .collect::<Vec<_>>();

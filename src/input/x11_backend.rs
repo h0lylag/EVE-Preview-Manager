@@ -9,89 +9,58 @@
 //! - Some exotic key combinations may not work under XWayland
 
 use anyhow::{Context, Result};
+use ipc_channel::ipc::IpcSender;
 use std::collections::HashMap;
 use std::os::unix::io::AsRawFd;
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 use tracing::{debug, error, info, warn};
 use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::*;
 
 use x11rb::rust_connection::RustConnection;
 
+use crate::common::ipc::DaemonMessage;
 use crate::config::HotkeyBinding;
-use crate::input::backend::{
-    AllowedWindows, BackendCapabilities, HotkeyBackend, HotkeyConfiguration,
+use crate::input::listener::{
+    AllowedWindows, HotkeyCommand, Shortcut, TimestampedCommand, report_input_problem,
 };
-use crate::input::listener::{CycleCommand, TimestampedCommand};
 
-pub struct X11Backend;
-
-impl HotkeyBackend for X11Backend {
-    fn spawn(
-        sender: Sender<TimestampedCommand>,
-        config: HotkeyConfiguration,
-        _device_id: Option<String>, // Not used by X11 backend
-        require_eve_focus: bool,
-        allowed_windows: AllowedWindows,
-    ) -> Result<Vec<JoinHandle<()>>> {
-        // Check if we have any hotkeys to register
-        let has_cycle = !config.cycle_hotkeys.is_empty();
-        let has_character = !config.character_hotkeys.is_empty();
-        let has_profile = !config.profile_hotkeys.is_empty();
-        let has_skip = config.toggle_skip_key.is_some();
-        let has_toggle_previews = config.toggle_previews_key.is_some();
-
-        if !has_cycle && !has_character && !has_profile && !has_skip && !has_toggle_previews {
-            info!("No hotkeys configured - X11 listener will not be started");
-            return Ok(Vec::new());
+/// Listen for the shortcuts on a thread that ends when the receiver of `sender` is gone.
+///
+/// With `require_eve_focus`, a shortcut goes to the focused application unless that is one of
+/// `allowed_windows`.
+pub fn spawn(
+    sender: Sender<TimestampedCommand>,
+    shortcuts: Vec<Shortcut>,
+    require_eve_focus: bool,
+    allowed_windows: AllowedWindows,
+    status_tx: IpcSender<DaemonMessage>,
+) {
+    debug!(shortcuts = shortcuts.len(), "Starting X11 hotkey listener");
+    thread::spawn(move || {
+        if let Err(e) = run_x11_listener(
+            sender,
+            shortcuts,
+            require_eve_focus,
+            allowed_windows,
+            &status_tx,
+        ) {
+            report_input_problem(&status_tx, format!("Shortcuts stopped working: {e:#}"));
         }
-
-        debug!(
-            has_cycle_keys = has_cycle,
-            has_skip_key = has_skip,
-            has_toggle_previews_key = has_toggle_previews,
-            character_hotkey_count = config.character_hotkeys.len(),
-            "Starting X11 hotkey listener"
-        );
-
-        let handle = thread::spawn(move || {
-            if let Err(e) = run_x11_listener(sender, config, require_eve_focus, allowed_windows) {
-                error!(error = %e, "X11 hotkey listener error");
-            }
-        });
-
-        Ok(vec![handle])
-    }
-
-    fn is_available() -> bool {
-        // Check if we can connect to X11
-        x11rb::connect(None).is_ok()
-    }
-
-    fn name() -> &'static str {
-        "X11"
-    }
-
-    fn capabilities() -> BackendCapabilities {
-        BackendCapabilities {
-            supports_cross_device_modifiers: false,
-            supports_device_filtering: false,
-            requires_permissions: false,
-            permission_description: None,
-        }
-    }
+    });
 }
 
 /// Main X11 listener loop
 fn run_x11_listener(
     sender: Sender<TimestampedCommand>,
-    config: HotkeyConfiguration,
+    shortcuts: Vec<Shortcut>,
     require_eve_focus: bool,
     allowed_windows: AllowedWindows,
+    status_tx: &IpcSender<DaemonMessage>,
 ) -> Result<()> {
     // Connect to X11
     let (conn, screen_num) =
@@ -102,99 +71,26 @@ fn run_x11_listener(
 
     debug!("X11 hotkey listener connected to display");
 
-    // Build a map of (keycode, modifiers) -> CycleCommand
-    let mut hotkey_map: HashMap<(Keycode, ModMask), CycleCommand> = HashMap::new();
+    let mut hotkey_map: HashMap<(Keycode, ModMask), HotkeyCommand> = HashMap::new();
+    let mut report = GrabReport {
+        status_tx: Some(status_tx.clone()),
+        ..GrabReport::default()
+    };
 
-    // Register cycle hotkeys
-    let cycle_hotkeys = Arc::new(config.cycle_hotkeys);
-    for (command, cycle_hotkey) in cycle_hotkeys.iter() {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(cycle_hotkey) {
-            register_hotkey(&conn, root, keycode, modmask)?;
-            hotkey_map.insert((keycode, modmask), command.clone());
-            debug!(
-                binding = %cycle_hotkey.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                command = ?command,
-                "Registered cycle hotkey"
-            );
-        } else {
-            warn!(binding = %cycle_hotkey.display_name(), "Failed to map cycle hotkey to X11");
-        }
+    // A key bound twice keeps its last command.
+    for Shortcut { binding, command } in shortcuts {
+        let name = binding.display_name();
+        let Some(key) = evdev_to_x11_key(&binding) else {
+            warn!(binding = %name, ?command, "Failed to map hotkey to X11");
+            continue;
+        };
+        debug!(binding = %name, x11_keycode = key.0, modmask = ?key.1, ?command, "Registered hotkey");
+        report.names.insert(key, name);
+        hotkey_map.insert(key, command);
     }
 
-    // Register toggle skip hotkey
-    if let Some(ref skip_key) = config.toggle_skip_key {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(skip_key) {
-            register_hotkey(&conn, root, keycode, modmask)?;
-            hotkey_map.insert((keycode, modmask), CycleCommand::ToggleSkip);
-            debug!(
-                binding = %skip_key.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                "Registered toggle skip hotkey"
-            );
-        } else {
-            warn!(binding = %skip_key.display_name(), "Failed to map toggle skip key to X11");
-        }
-    }
-
-    // Register toggle previews hotkey
-    if let Some(ref toggle_previews_key) = config.toggle_previews_key {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(toggle_previews_key) {
-            register_hotkey(&conn, root, keycode, modmask)?;
-            hotkey_map.insert((keycode, modmask), CycleCommand::TogglePreviews);
-            debug!(
-                binding = %toggle_previews_key.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                "Registered toggle previews hotkey"
-            );
-        } else {
-            warn!(binding = %toggle_previews_key.display_name(), "Failed to map toggle previews key to X11");
-        }
-    }
-
-    // Register character hotkeys
-    let character_hotkeys = Arc::new(config.character_hotkeys);
-    for char_hotkey in character_hotkeys.iter() {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(char_hotkey) {
-            register_hotkey(&conn, root, keycode, modmask)?;
-            hotkey_map.insert(
-                (keycode, modmask),
-                CycleCommand::CharacterHotkey(char_hotkey.clone()),
-            );
-            debug!(
-                binding = %char_hotkey.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                "Registered character hotkey"
-            );
-        } else {
-            warn!(binding = %char_hotkey.display_name(), "Failed to map character hotkey to X11");
-        }
-    }
-
-    // Register profile hotkeys
-    let profile_hotkeys = Arc::new(config.profile_hotkeys);
-    for profile_hotkey in profile_hotkeys.iter() {
-        if let Some((keycode, modmask)) = evdev_to_x11_key(profile_hotkey) {
-            register_hotkey(&conn, root, keycode, modmask)?;
-            hotkey_map.insert(
-                (keycode, modmask),
-                CycleCommand::ProfileHotkey(profile_hotkey.clone()),
-            );
-            debug!(
-                binding = %profile_hotkey.display_name(),
-                x11_keycode = keycode,
-                modmask = ?modmask,
-                "Registered profile hotkey"
-            );
-        } else {
-            warn!(binding = %profile_hotkey.display_name(), "Failed to map profile hotkey to X11");
-        }
-    }
-
+    let failed = grab_hotkeys(&conn, root, hotkey_map.keys())?;
+    report.update(&failed);
     conn.flush().context("Failed to flush X11 connection")?;
 
     debug!(
@@ -209,6 +105,7 @@ fn run_x11_listener(
         hotkey_map,
         require_eve_focus,
         allowed_windows,
+        report,
     )
 }
 
@@ -216,9 +113,10 @@ fn listen_for_hotkeys(
     conn: &RustConnection,
     root: Window,
     sender: Sender<TimestampedCommand>,
-    hotkey_map: HashMap<(Keycode, ModMask), CycleCommand>,
+    hotkey_map: HashMap<(Keycode, ModMask), HotkeyCommand>,
     require_eve_focus: bool,
     allowed_windows: AllowedWindows,
+    mut report: GrabReport,
 ) -> Result<()> {
     // Track whether hotkeys are currently grabbed
     let mut hotkeys_grabbed = true;
@@ -392,9 +290,8 @@ fn listen_for_hotkeys(
             // If Manager lost focus, regrab hotkeys
             else if !is_epm_focused && !hotkeys_grabbed {
                 debug!("Manager lost focus, re-grabbing hotkeys");
-                for (keycode, modmask) in hotkey_map.keys() {
-                    register_hotkey(conn, root, *keycode, *modmask)?;
-                }
+                let failed = grab_hotkeys(conn, root, hotkey_map.keys())?;
+                report.update(&failed);
                 hotkeys_grabbed = true;
                 conn.flush()?;
             }
@@ -458,14 +355,14 @@ fn get_window_class_sync(conn: &RustConnection, window: Window) -> Result<String
     }
 }
 
-/// Helper to ungrab a hotkey (reverse of register_hotkey)
+/// Helper to ungrab a hotkey (reverse of grab_hotkeys)
 fn ungrab_hotkey(
     conn: &RustConnection,
     root: Window,
     keycode: Keycode,
     modmask: ModMask,
 ) -> Result<()> {
-    // Ungrab all the same permutations we grabbed in register_hotkey
+    // Ungrab all the same permutations grab_hotkeys grabbed
     let ignore_masks = [
         ModMask::from(0u16),         // No lock keys
         ModMask::M2,                 // NumLock (Mod2)
@@ -481,43 +378,87 @@ fn ungrab_hotkey(
     Ok(())
 }
 
-/// Register a global hotkey with X11
-fn register_hotkey(
+/// Grab every binding for each lock combination and return the bindings X refused.
+///
+/// Another client may already hold a combination (BadAccess). That costs only the bindings
+/// it touches: the rest stay grabbed. The requests are sent first and checked afterwards.
+fn grab_hotkeys<'a>(
     conn: &RustConnection,
     root: Window,
-    keycode: Keycode,
-    modmask: ModMask,
-) -> Result<()> {
-    // Grab each combination of the ignored NumLock (Mod2) and CapsLock modifiers.
-    // X11 treats "Ctrl+C" and "Ctrl+C+NumLock" as completely different hotkeys.
-    // These permutations cover both NumLock and CapsLock states.
-    let ignore_masks = [
-        ModMask::from(0u16),         // No lock keys
-        ModMask::M2,                 // NumLock (Mod2)
-        ModMask::LOCK,               // CapsLock
-        ModMask::M2 | ModMask::LOCK, // NumLock + CapsLock
+    bindings: impl IntoIterator<Item = &'a (Keycode, ModMask)>,
+) -> Result<Vec<(Keycode, ModMask)>> {
+    // X11 treats "Ctrl+C" and "Ctrl+C+NumLock" as different keys, so grab each combination
+    // of the ignored NumLock (Mod2) and CapsLock modifiers.
+    let lock_masks = [
+        ModMask::from(0u16),
+        ModMask::M2,
+        ModMask::LOCK,
+        ModMask::M2 | ModMask::LOCK,
     ];
-
-    for ignore_mask in &ignore_masks {
-        let effective_modmask = modmask | *ignore_mask;
-
-        conn.grab_key(
-            false, // owner_events: false = Send events to this client only, do not propagate to other windows
-            root,
-            effective_modmask,
-            keycode,
-            GrabMode::ASYNC, // pointer_mode: keep pointer processing normal
-            GrabMode::SYNC,  // keyboard_mode: allow the ReplayKeyboard decision
-        )
-        .with_context(|| {
-            format!(
-                "Failed to grab key: keycode={}, modmask={:?}",
-                keycode, effective_modmask
-            )
-        })?;
+    let mut pending = Vec::new();
+    for &(keycode, modmask) in bindings {
+        for lock in lock_masks {
+            let cookie = conn
+                .grab_key(
+                    false, // owner_events: send events to this client only
+                    root,
+                    modmask | lock,
+                    keycode,
+                    GrabMode::ASYNC, // pointer_mode: keep pointer processing normal
+                    GrabMode::SYNC,  // keyboard_mode: allow the ReplayKeyboard decision
+                )
+                .context("Failed to send key grab")?;
+            pending.push(((keycode, modmask), lock, cookie));
+        }
     }
 
-    Ok(())
+    let mut failed = Vec::new();
+    for (binding, lock, cookie) in pending {
+        match cookie.check() {
+            Ok(()) => {}
+            Err(ReplyError::X11Error(error)) => {
+                debug!(keycode = binding.0, modmask = ?binding.1, lock = ?lock, kind = ?error.error_kind, "Key grab refused");
+                if failed.last() != Some(&binding) {
+                    failed.push(binding);
+                }
+            }
+            Err(error) => return Err(error).context("Failed to grab key"),
+        }
+    }
+    Ok(failed)
+}
+
+/// Tells the Manager which shortcuts could not be grabbed, once per change.
+#[derive(Default)]
+struct GrabReport {
+    names: HashMap<(Keycode, ModMask), String>,
+    status_tx: Option<IpcSender<DaemonMessage>>,
+    reported: Vec<(Keycode, ModMask)>,
+}
+
+impl GrabReport {
+    fn update(&mut self, failed: &[(Keycode, ModMask)]) {
+        if failed == self.reported.as_slice() {
+            return;
+        }
+        self.reported = failed.to_vec();
+        let mut names: Vec<String> = failed
+            .iter()
+            .filter_map(|binding| self.names.get(binding).cloned())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            info!("All shortcuts work again");
+        } else {
+            warn!(shortcuts = ?names, "Shortcuts in use by another application");
+        }
+        if let Some(status_tx) = &self.status_tx
+            && let Err(error) = status_tx.send(DaemonMessage::RefusedShortcuts(names))
+        {
+            warn!(%error, "Failed to report refused key grabs to the Manager");
+        }
+    }
 }
 
 /// Normalize modifier mask by removing lock keys
@@ -645,7 +586,9 @@ mod tests {
                 .unwrap()
                 .check()
                 .unwrap();
-            register_hotkey(&test.grabber, root, HOTKEY, ModMask::from(0u16)).unwrap();
+            let refused =
+                grab_hotkeys(&test.grabber, root, &[(HOTKEY, ModMask::from(0u16))]).unwrap();
+            assert!(refused.is_empty(), "{refused:?}");
             // Round trip ensures registration finishes before input from another connection.
             test.grabber.get_input_focus().unwrap().reply().unwrap();
             test
@@ -773,9 +716,10 @@ mod tests {
                         &test.grabber,
                         test.root,
                         tx,
-                        HashMap::from([((HOTKEY, ModMask::from(0u16)), CycleCommand::ToggleSkip)]),
+                        HashMap::from([((HOTKEY, ModMask::from(0u16)), HotkeyCommand::ToggleSkip)]),
                         true,
                         allowed_windows,
+                        GrabReport::default(),
                     )
                 });
                 if allowed {
@@ -790,7 +734,7 @@ mod tests {
                         );
                         thread::sleep(Duration::from_millis(1));
                     };
-                    assert_eq!(command.command, CycleCommand::ToggleSkip);
+                    assert_eq!(command.command, HotkeyCommand::ToggleSkip);
                     assert_ne!(command.timestamp, x11rb::CURRENT_TIME);
                 } else {
                     assert!(
@@ -822,7 +766,7 @@ mod tests {
         thread::scope(|scope| {
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
             tx.try_send(TimestampedCommand {
-                command: CycleCommand::TogglePreviews,
+                command: HotkeyCommand::TogglePreviews,
                 timestamp: 123,
             })
             .unwrap();
@@ -831,9 +775,10 @@ mod tests {
                     &test.grabber,
                     test.root,
                     tx,
-                    HashMap::from([((HOTKEY, ModMask::from(0u16)), CycleCommand::ToggleSkip)]),
+                    HashMap::from([((HOTKEY, ModMask::from(0u16)), HotkeyCommand::ToggleSkip)]),
                     false,
                     AllowedWindows::default(),
+                    GrabReport::default(),
                 )
             });
             // The first dispatch encounters a full queue. The second grab must still be released.
@@ -847,7 +792,7 @@ mod tests {
             );
             test.input(KEY_RELEASE_EVENT, OTHER_KEY, 0, 0);
             let queued = rx.try_recv().unwrap();
-            assert_eq!(queued.command, CycleCommand::TogglePreviews);
+            assert_eq!(queued.command, HotkeyCommand::TogglePreviews);
             assert_eq!(queued.timestamp, 123);
             assert!(
                 rx.try_recv().is_err(),
@@ -900,6 +845,93 @@ mod tests {
             next_input(&test.recipient),
             Event::KeyRelease(event) if event.detail == OTHER_KEY
         ));
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb; see test module for command"]
+    fn refused_grabs_cost_only_their_own_bindings() {
+        let test = GrabTest::new();
+        let (other, _) = x11rb::connect(None).unwrap();
+        let ctrl = ModMask::CONTROL;
+        // Another client takes Ctrl+OTHER_KEY, first with NumLock only, then in all four
+        // lock combinations. The fixture's own HOTKEY grab must be unaffected either way.
+        for locks in [
+            vec![ModMask::M2],
+            vec![
+                ModMask::from(0u16),
+                ModMask::M2,
+                ModMask::LOCK,
+                ModMask::M2 | ModMask::LOCK,
+            ],
+        ] {
+            for lock in &locks {
+                other
+                    .grab_key(
+                        false,
+                        test.root,
+                        ctrl | *lock,
+                        OTHER_KEY,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            }
+            let bindings = [
+                (HOTKEY, ModMask::from(0u16)),
+                (OTHER_KEY, ctrl),
+                (OTHER_KEY, ModMask::from(0u16)),
+            ];
+            let refused = grab_hotkeys(&test.grabber, test.root, &bindings).unwrap();
+            assert_eq!(refused, vec![(OTHER_KEY, ctrl)], "locks: {locks:?}");
+            for (keycode, modmask) in &bindings {
+                ungrab_hotkey(&test.grabber, test.root, *keycode, *modmask).unwrap();
+            }
+            // Ungrabbing the refused binding must leave the other client's grab in place.
+            let retry = grab_hotkeys(&test.grabber, test.root, &[(OTHER_KEY, ctrl)]).unwrap();
+            assert_eq!(retry, vec![(OTHER_KEY, ctrl)], "locks: {locks:?}");
+            ungrab_hotkey(&test.grabber, test.root, OTHER_KEY, ctrl).unwrap();
+            // Round trip so the ungrabs land before the other client grabs again.
+            test.grabber.get_input_focus().unwrap().reply().unwrap();
+        }
+        // The fixture's HOTKEY is grabbed again and still delivered to the grabbing client.
+        let refused =
+            grab_hotkeys(&test.grabber, test.root, &[(HOTKEY, ModMask::from(0u16))]).unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let timestamp = test.press_hotkey();
+        test.allow(Allow::ASYNC_KEYBOARD, timestamp);
+    }
+
+    #[test]
+    fn refused_grabs_are_reported_once_per_change() {
+        let (status_tx, status_rx) = ipc_channel::ipc::channel().unwrap();
+        let ctrl_f2 = (OTHER_KEY, ModMask::CONTROL);
+        let f1 = (HOTKEY, ModMask::from(0u16));
+        let mut report = GrabReport {
+            names: HashMap::from([(f1, "F1".to_string()), (ctrl_f2, "Ctrl+F2".to_string())]),
+            status_tx: Some(status_tx),
+            reported: Vec::new(),
+        };
+        let next = || match status_rx.try_recv_timeout(Duration::from_millis(100)) {
+            Ok(DaemonMessage::RefusedShortcuts(names)) => Some(names),
+            Ok(other) => panic!("unexpected message: {other:?}"),
+            Err(_) => None,
+        };
+
+        report.update(&[]);
+        assert_eq!(next(), None);
+        report.update(&[ctrl_f2, f1]);
+        assert_eq!(next(), Some(vec!["Ctrl+F2".into(), "F1".into()]));
+        // A re-grab after the Manager loses focus refuses the same keys: no repeat.
+        report.update(&[ctrl_f2, f1]);
+        assert_eq!(next(), None);
+        report.update(&[f1]);
+        assert_eq!(next(), Some(vec!["F1".into()]));
+        report.update(&[]);
+        assert_eq!(next(), Some(vec![]));
+        report.update(&[]);
+        assert_eq!(next(), None);
     }
 
     #[test]

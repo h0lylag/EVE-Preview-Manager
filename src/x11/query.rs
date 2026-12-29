@@ -52,6 +52,50 @@ pub fn is_window_eve(
     )
 }
 
+/// The title custom source rules are matched against, empty if the window has none.
+///
+/// Steam and Proton games set their title properties inconsistently, so take the first of
+/// `WM_NAME`, `_NET_WM_NAME` and `_NET_WM_VISIBLE_NAME` that has text. The last two are accepted
+/// with any type: asking for `UTF8_STRING` missed valid windows.
+pub fn get_window_title(
+    conn: &RustConnection,
+    window: Window,
+    atoms: &CachedAtoms,
+) -> Result<String> {
+    for (atom, kind) in [
+        (atoms.wm_name, AtomEnum::STRING),
+        (atoms.net_wm_name, AtomEnum::ANY),
+        (atoms.net_wm_visible_name, AtomEnum::ANY),
+    ] {
+        let cookie = conn
+            .get_property(false, window, atom, kind, 0, 1024)
+            .context(format!("Failed to query the title of window {window}"))?;
+        let property = match cookie.reply() {
+            Ok(reply) => reply,
+            Err(ReplyError::X11Error(err))
+                if err.error_kind == x11rb::protocol::ErrorKind::Window =>
+            {
+                return Ok(String::new());
+            }
+            Err(err) => {
+                return Err(err).context(format!("Failed to read the title of window {window}"));
+            }
+        };
+        if property.value.is_empty() {
+            continue;
+        }
+        return Ok(match String::from_utf8(property.value) {
+            Ok(title) => title,
+            // STRING is Latin-1, whose bytes are the first 256 characters.
+            Err(error) if property.type_ == u32::from(AtomEnum::STRING) => {
+                error.into_bytes().into_iter().map(char::from).collect()
+            }
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        });
+    }
+    Ok(String::new())
+}
+
 /// Get the WM_CLASS property of a window (returns the second string, which is the class name)
 pub fn get_window_class(
     conn: &RustConnection,

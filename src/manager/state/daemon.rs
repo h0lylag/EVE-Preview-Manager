@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use ipc_channel::ipc::IpcOneShotServer;
+use ipc_channel::IpcError;
+use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -16,6 +17,50 @@ use super::SharedState;
 
 const GRACEFUL_DAEMON_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// The daemon connects once it has set up X11, which normally takes milliseconds.
+const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A launched child that has not connected yet, and the thread waiting for it to.
+///
+/// Dropping this ends the wait. The thread blocks until something connects, so without that a
+/// child that never does would leave behind the thread, its socket and its temporary directory.
+pub(super) struct PendingLaunch {
+    connected: mpsc::Receiver<BootstrapMessage>,
+    endpoint: String,
+    started: Instant,
+}
+
+impl PendingLaunch {
+    fn listen() -> Result<Self> {
+        let (server, endpoint) =
+            IpcOneShotServer::<BootstrapMessage>::new().context("Failed to create IPC server")?;
+        let (tx, connected) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("daemon-connect".into())
+            .spawn(move || match server.accept() {
+                Ok((_, channels)) => {
+                    info!("Daemon connected via IPC");
+                    let _ = tx.send(channels);
+                }
+                Err(IpcError::Disconnected) => debug!("Launch ended before the daemon connected"),
+                Err(error) => error!(%error, "Failed to accept IPC connection"),
+            })
+            .context("Failed to start the thread that waits for the daemon")?;
+        Ok(Self {
+            connected,
+            endpoint,
+            started: Instant::now(),
+        })
+    }
+}
+
+impl Drop for PendingLaunch {
+    fn drop(&mut self) {
+        // The thread takes one connection and sees this one close without a message. Once a
+        // daemon has connected, the endpoint is gone and this fails without effect.
+        let _ = IpcSender::<BootstrapMessage>::connect(std::mem::take(&mut self.endpoint));
+    }
+}
 
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
     let deadline = Instant::now() + timeout;
@@ -40,11 +85,10 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<Ex
 impl SharedState {
     fn clear_daemon_ipc_state(&mut self) {
         self.ipc_config_tx = None;
-        self.ipc_status_rx = None;
-        self.bootstrap_rx = None;
+        self.pending_launch = None;
         self.daemon_status_rx = None;
+        self.applied_config = None;
         self.ipc_healthy = false;
-        self.missed_heartbeats = 0;
     }
 
     pub fn start_daemon(&mut self) -> Result<()> {
@@ -67,32 +111,12 @@ impl SharedState {
             return Ok(());
         }
 
-        // 1. Create IPC OneShot Server
-        let (server, server_name) =
-            IpcOneShotServer::<BootstrapMessage>::new().context("Failed to create IPC server")?;
+        // Listen first, so the child has something to connect to. A failed spawn drops this.
+        let launch = PendingLaunch::listen()?;
+        let child = spawn_daemon(&launch.endpoint, self.debug_mode)?;
+        debug!(pid = child.id(), server_name = %launch.endpoint, "Started daemon process");
 
-        // 2. Spawn Daemon with server name
-        let child = spawn_daemon(&server_name, self.debug_mode)?;
-        let pid = child.id();
-        debug!(pid, server_name = %server_name, "Started daemon process");
-
-        // 3. Spawn thread to wait for connection (avoid blocking Manager)
-        let (tx, rx) = mpsc::channel();
-        self.bootstrap_rx = Some(rx);
-
-        std::thread::spawn(move || {
-            debug!("Waiting for daemon IPC connection...");
-            match server.accept() {
-                Ok((_, bootstrap_msg)) => {
-                    info!("Daemon connected via IPC");
-                    let _ = tx.send(bootstrap_msg);
-                }
-                Err(e) => {
-                    error!(error = %e, "Failed to accept IPC connection");
-                }
-            }
-        });
-
+        self.pending_launch = Some(launch);
         self.daemon = Some(child);
         self.daemon_status = DaemonStatus::Starting;
         Ok(())
@@ -103,7 +127,12 @@ impl SharedState {
             let pid = child.id();
             info!(pid, "Stopping daemon process");
 
-            let had_ipc_channel = if let Some(tx) = self.ipc_config_tx.take() {
+            let config_tx = self.ipc_config_tx.take();
+            // Retire the child's channels first: whatever it still reports belongs to settings
+            // that are being replaced, even if waiting for it fails below.
+            self.clear_daemon_ipc_state();
+
+            let had_ipc_channel = if let Some(tx) = config_tx {
                 match tx.send(ConfigMessage::Shutdown) {
                     Ok(()) => {
                         debug!(pid, "Sent graceful shutdown request to daemon");
@@ -158,9 +187,6 @@ impl SharedState {
             } else {
                 DaemonStatus::Crashed(status.code())
             };
-
-            // Clear IPC channels immediately to prevent later sends to a stopped daemon.
-            self.clear_daemon_ipc_state();
         }
         Ok(())
     }
@@ -176,6 +202,12 @@ impl SharedState {
             return;
         }
         info!("Restart requested");
+        self.replace_daemon();
+    }
+
+    /// Stop the current child, if any, and start one for the configuration in memory. An invalid
+    /// configuration stops the old child too, so it can't report into settings it never had.
+    pub(super) fn replace_daemon(&mut self) {
         if let Err(err) = self.stop_daemon().and_then(|_| self.start_daemon()) {
             error!(error = ?err, "Failed to restart daemon");
             self.status_message = Some(super::types::StatusMessage {
@@ -195,24 +227,53 @@ impl SharedState {
             return false;
         };
 
+        let mut layout = self
+            .layouts
+            .iter_mut()
+            .find(|layout| layout.profile_name() == profile.profile_name);
+
         let mut changed = false;
         for update in updates {
-            changed |= profile.update_thumbnail_spatial(
+            let shown = self
+                .applied_config
+                .as_ref()
+                .and_then(|applied| applied.profile.thumbnail_settings(&update.source));
+            if shown.is_some() && profile.thumbnail_settings(&update.source).is_none() {
+                // Deleted or renamed in the editor. Its preview stays until that is applied.
+                continue;
+            }
+            changed |= profile.take_reported_thumbnail_spatial(
                 &update.source,
+                shown,
                 update.position,
                 update.dimensions,
             );
+            // The editor can already have these coordinates, but they still have to be saved.
+            if let Some(layout) = &mut layout {
+                changed |= layout.reported.take_reported_thumbnail_spatial(
+                    &update.source,
+                    shown,
+                    update.position,
+                    update.dimensions,
+                );
+            }
+            if let Some(applied) = &mut self.applied_config {
+                applied.profile.update_thumbnail_spatial(
+                    &update.source,
+                    update.position,
+                    update.dimensions,
+                );
+            }
         }
         changed
     }
 
     fn position_save_due(&self) -> bool {
-        self.pending_position_save
-            && self.last_save_attempt.elapsed() >= Duration::from_millis(AUTO_SAVE_DELAY_MS)
+        self.last_save_attempt.elapsed() >= Duration::from_millis(AUTO_SAVE_DELAY_MS)
+            && self.has_automatic_position_changes()
     }
 
-    fn flush_pending_position_save(&mut self) {
-        self.pending_position_save = self.has_automatic_position_changes();
+    fn save_due_positions(&mut self) {
         if !self.position_save_due() {
             return;
         }
@@ -220,7 +281,6 @@ impl SharedState {
         self.last_save_attempt = Instant::now();
         if let Err(error) = self.persist_config(SaveMode::AutoPositions) {
             error!(error = %error, "Failed to auto-save thumbnail positions");
-            self.pending_position_save = true;
             self.config_status_message = Some(super::StatusMessage {
                 text: format!("Position save failed: {error:#}"),
                 color: crate::common::constants::manager_ui::COLOR_ERROR,
@@ -231,10 +291,32 @@ impl SharedState {
         }
     }
 
+    /// Show the error a daemon sent just before it exited, which can arrive after this poll
+    /// read its messages.
+    fn show_last_words(&mut self) {
+        let Some(messages) = &self.daemon_status_rx else {
+            return;
+        };
+        let mut reason = None;
+        // Ends when the thread that forwards the messages sees the daemon's side close.
+        while let Ok(message) = messages.recv_timeout(Duration::from_millis(100)) {
+            if let DaemonMessage::Error(text) = message {
+                error!("Daemon Error: {text}");
+                reason = Some(text);
+            }
+        }
+        if let Some(text) = reason {
+            self.status_message = Some(super::types::StatusMessage {
+                text,
+                color: STATUS_STOPPED,
+            });
+        }
+    }
+
     pub fn poll_daemon(&mut self) {
         // 1. Check for Bootstrap handshake
-        if let Some(ref rx) = self.bootstrap_rx
-            && let Ok(msg) = rx.try_recv()
+        if let Some(launch) = &self.pending_launch
+            && let Ok(msg) = launch.connected.try_recv()
         {
             debug!("Received IPC channels from daemon");
             let (config_tx, status_rx) = msg;
@@ -252,16 +334,14 @@ impl SharedState {
                 }
             });
 
-            self.bootstrap_rx = None; // Done
+            self.pending_launch = None;
 
-            // InitialConfig transmission completes the bootstrap contract. Do not report the
-            // daemon as running until the required startup snapshot has been sent.
+            // The daemon now loads fonts and scans for windows, and can still fail. Its first
+            // heartbeat comes when that is done, so it stays Starting until then.
             match self.send_initial_config_to_daemon() {
                 Ok(()) => {
-                    self.daemon_status = DaemonStatus::Running;
                     self.ipc_healthy = true;
                     self.last_heartbeat = Instant::now();
-                    self.missed_heartbeats = 0;
                     self.status_message = None;
                 }
                 Err(err) => {
@@ -288,6 +368,23 @@ impl SharedState {
             }
         }
 
+        if self
+            .pending_launch
+            .as_ref()
+            .is_some_and(|launch| launch.started.elapsed() > DAEMON_CONNECT_TIMEOUT)
+        {
+            let seconds = DAEMON_CONNECT_TIMEOUT.as_secs();
+            warn!(seconds, "Daemon did not connect in time; stopping it");
+            if let Err(err) = self.stop_daemon() {
+                error!(error = ?err, "Failed to stop a daemon that never connected");
+            }
+            self.status_message = Some(super::types::StatusMessage {
+                text: format!("The daemon did not respond within {seconds} seconds of starting"),
+                color: STATUS_STOPPED,
+            });
+            return;
+        }
+
         // 2. Poll Status Messages
         let mut profile_switch_request = None;
 
@@ -309,6 +406,22 @@ impl SharedState {
                 }
                 DaemonMessage::Error(e) => {
                     error!("Daemon Error: {}", e);
+                    self.status_message = Some(crate::manager::state::StatusMessage {
+                        text: e,
+                        color: STATUS_STOPPED,
+                    });
+                }
+                DaemonMessage::RefusedShortcuts(names) => {
+                    const WARNING: &str = "Shortcuts in use by another application: ";
+                    let shown = self.status_message.as_ref();
+                    if !names.is_empty() {
+                        self.status_message = Some(super::types::StatusMessage {
+                            text: format!("{WARNING}{}", names.join(", ")),
+                            color: STATUS_STOPPED,
+                        });
+                    } else if shown.is_some_and(|shown| shown.text.starts_with(WARNING)) {
+                        self.status_message = None;
+                    }
                 }
                 DaemonMessage::Status(msg) => {
                     info!("Daemon Status: {}", msg);
@@ -318,32 +431,8 @@ impl SharedState {
                     });
                 }
                 DaemonMessage::PositionsChanged { updates } => {
-                    let changed = self.apply_thumbnail_positions(&updates);
-                    if !changed {
-                        continue;
-                    }
-
-                    let auto_save = self
-                        .config
-                        .get_active_profile()
-                        .map(|p| p.thumbnail_auto_save_position)
-                        .unwrap_or(false);
-
-                    debug!("Position changed: auto_save={}", auto_save);
-                    self.spatial_dirty_profiles
-                        .insert(self.config.global.selected_profile.clone());
-                    self.config_status_message = None;
-
-                    if auto_save {
-                        // Confirm the complete batch. The daemon will skip its own coordinates
-                        // through the existing idempotency check.
-                        if let Some(ref tx) = self.ipc_config_tx
-                            && let Err(error) = tx.send(ConfigMessage::ThumbnailMoves { updates })
-                        {
-                            warn!(error = %error, "Failed to acknowledge thumbnail position batch");
-                        }
-                        self.pending_position_save = true;
-                        self.flush_pending_position_save();
+                    if self.apply_thumbnail_positions(&updates) {
+                        self.config_status_message = None;
                     }
                 }
                 DaemonMessage::CharacterDetected { name, is_custom } => {
@@ -358,9 +447,12 @@ impl SharedState {
                     profile_switch_request = Some(name);
                 }
                 DaemonMessage::Heartbeat => {
+                    if self.daemon_status == DaemonStatus::Starting {
+                        info!("Daemon is ready");
+                        self.daemon_status = DaemonStatus::Running;
+                    }
                     self.ipc_healthy = true;
                     self.last_heartbeat = Instant::now();
-                    self.missed_heartbeats = 0;
                 }
             }
         }
@@ -378,28 +470,22 @@ impl SharedState {
             }
         }
 
-        self.flush_pending_position_save();
+        self.save_due_positions();
 
         // IPC Health Check
-        // If connected but no heartbeat for 15s (5s grace * 3), assume hung process
+        // If connected but no heartbeat for 15s, assume hung process
         if self.daemon.is_some()
             && self.ipc_healthy
-            && self.last_heartbeat.elapsed() > Duration::from_secs(5)
+            && matches!(
+                self.daemon_status,
+                DaemonStatus::Running | DaemonStatus::Starting
+            )
+            && self.last_heartbeat.elapsed() > Duration::from_secs(15)
         {
-            // Only count missed beats if we are expecting them
-            if self.daemon_status == DaemonStatus::Running {
-                self.missed_heartbeats += 1;
-
-                // We poll roughly every DAEMON_CHECK_INTERVAL_MS (500ms).
-                // So wait 30 ticks (15s) or just use time elapsed.
-                // Actually, simpler to just check total elapsed time since last beat.
-                if self.last_heartbeat.elapsed() > Duration::from_secs(15) {
-                    warn!("IPC appears unhealthy (no heartbeat for 15s), restarting daemon");
-                    self.ipc_healthy = false;
-                    self.restart_daemon();
-                    return; // Restart will reset everything
-                }
-            }
+            warn!("IPC appears unhealthy (no heartbeat for 15s), restarting daemon");
+            self.ipc_healthy = false;
+            self.restart_daemon();
+            return; // Restart will reset everything
         }
 
         if self.last_health_check.elapsed() < Duration::from_millis(DAEMON_CHECK_INTERVAL_MS) {
@@ -412,6 +498,7 @@ impl SharedState {
                 Ok(Some(status)) => {
                     warn!(pid = child.id(), exit = ?status.code(), "Daemon exited unexpectedly");
                     self.daemon = None;
+                    self.show_last_words();
                     self.daemon_status = if status.success() {
                         DaemonStatus::Stopped
                     } else {
@@ -429,402 +516,4 @@ impl SharedState {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::common::types::{Dimensions, Position, SourceIdentity};
-    use crate::config::profile::Config;
-    use std::process::{Command, Stdio};
-
-    #[test]
-    fn invalid_cycle_groups_leave_running_daemon_and_ipc_intact() {
-        let mut state = SharedState::new(Config::default(), false);
-        state.config.profiles[0]
-            .cycle_groups
-            .push(crate::config::profile::CycleGroup::default_group());
-        let child = spawn_shell("exec sleep 30");
-        let pid = child.id();
-        state.daemon = Some(child);
-        state.daemon_status = DaemonStatus::Running;
-        state.ipc_healthy = true;
-        let (tx, rx) = ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
-        state.ipc_config_tx = Some(tx);
-        state.reload_daemon_config();
-        let retained_pid = state.daemon.as_ref().map(Child::id);
-        let still_running = state
-            .daemon
-            .as_mut()
-            .is_some_and(|child| child.try_wait().unwrap().is_none());
-        // Reap the fixture even if the preservation assertions fail.
-        if let Some(mut child) = state.daemon.take() {
-            let _ = child.kill();
-            child.wait().unwrap();
-        }
-        assert_eq!(retained_pid, Some(pid));
-        assert!(still_running);
-        assert_eq!(state.daemon_status, DaemonStatus::Running);
-        assert!(state.ipc_healthy && state.ipc_config_tx.is_some());
-        assert!(rx.try_recv().is_err());
-        assert!(
-            state
-                .status_message
-                .as_ref()
-                .unwrap()
-                .text
-                .contains("Default")
-        );
-    }
-
-    fn spawn_shell(script: &str) -> Child {
-        Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn shell child for daemon wait test")
-    }
-
-    fn sample_spatial_update() -> ThumbnailSpatialUpdate {
-        ThumbnailSpatialUpdate::new(
-            SourceIdentity::eve("Character"),
-            Position::new(10, 20),
-            Dimensions::new(300, 200),
-        )
-    }
-
-    fn deliver_positions(state: &mut SharedState, updates: Vec<ThumbnailSpatialUpdate>) {
-        let (sender, receiver) = mpsc::channel();
-        state.daemon_status_rx = Some(receiver);
-        sender
-            .send(DaemonMessage::PositionsChanged { updates })
-            .expect("position batch should enter the manager queue");
-        state.poll_daemon();
-    }
-
-    fn queue_bootstrap(state: &mut SharedState, bootstrap: BootstrapMessage) {
-        let (sender, receiver) = mpsc::channel();
-        state.bootstrap_rx = Some(receiver);
-        sender
-            .send(bootstrap)
-            .expect("bootstrap message should enter the Manager queue");
-    }
-
-    #[test]
-    fn wait_for_child_exit_returns_completed_status() {
-        let mut child = spawn_shell("exit 0");
-
-        let status = wait_for_child_exit(&mut child, Duration::from_secs(1))
-            .expect("wait helper should not error")
-            .expect("child should exit before timeout");
-
-        assert!(status.success());
-    }
-
-    #[test]
-    fn wait_for_child_exit_returns_none_on_timeout() {
-        let mut child = spawn_shell("sleep 5");
-
-        let status = wait_for_child_exit(&mut child, Duration::from_millis(10))
-            .expect("wait helper should not error");
-
-        assert!(status.is_none());
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[test]
-    fn successful_bootstrap_sends_initial_config_and_marks_daemon_running() {
-        let mut state = SharedState::new(Config::default(), false);
-        state.daemon_status = DaemonStatus::Starting;
-        state.missed_heartbeats = 3;
-        state.status_message = Some(crate::manager::state::StatusMessage {
-            text: "Initial config failed: previous attempt".to_string(),
-            color: STATUS_STOPPED,
-        });
-
-        let (config_sender, config_receiver) =
-            ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
-        let (status_sender, status_receiver) =
-            ipc_channel::ipc::channel::<DaemonMessage>().unwrap();
-        queue_bootstrap(&mut state, (config_sender, status_receiver));
-
-        state.poll_daemon();
-
-        assert!(matches!(
-            config_receiver.recv().unwrap(),
-            ConfigMessage::InitialConfig(_)
-        ));
-        assert_eq!(state.daemon_status, DaemonStatus::Running);
-        assert!(state.ipc_healthy);
-        assert_eq!(state.missed_heartbeats, 0);
-        assert!(state.status_message.is_none());
-        assert!(state.bootstrap_rx.is_none());
-        assert!(state.ipc_config_tx.is_some());
-        assert!(state.daemon_status_rx.is_some());
-
-        drop(status_sender);
-    }
-
-    #[test]
-    fn failed_bootstrap_cleans_up_without_marking_daemon_running() {
-        let mut state = SharedState::new(Config::default(), false);
-        state.daemon = Some(spawn_shell("exit 0"));
-        state.daemon_status = DaemonStatus::Starting;
-        state.ipc_healthy = true;
-        state.missed_heartbeats = 3;
-
-        let (config_sender, config_receiver) =
-            ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
-        drop(config_receiver);
-        let (status_sender, status_receiver) =
-            ipc_channel::ipc::channel::<DaemonMessage>().unwrap();
-        let (_legacy_status_sender, legacy_status_receiver) =
-            ipc_channel::ipc::channel::<DaemonMessage>().unwrap();
-        state.ipc_status_rx = Some(legacy_status_receiver);
-        queue_bootstrap(&mut state, (config_sender, status_receiver));
-
-        state.poll_daemon();
-
-        assert_eq!(state.daemon_status, DaemonStatus::Stopped);
-        assert!(state.daemon.is_none());
-        assert!(!state.ipc_healthy);
-        assert_eq!(state.missed_heartbeats, 0);
-        assert!(state.ipc_config_tx.is_none());
-        assert!(state.ipc_status_rx.is_none());
-        assert!(state.bootstrap_rx.is_none());
-        assert!(state.daemon_status_rx.is_none());
-        assert!(
-            state
-                .status_message
-                .as_ref()
-                .is_some_and(|message| message.text.starts_with("Initial config failed:"))
-        );
-
-        drop(status_sender);
-    }
-
-    #[test]
-    fn applies_entire_spatial_batch_before_reporting_change() {
-        let mut state = SharedState::new(Config::default(), false);
-        let updates = vec![
-            ThumbnailSpatialUpdate::new(
-                SourceIdentity::eve("Shared Name"),
-                Position::new(10, 20),
-                Dimensions::new(300, 200),
-            ),
-            ThumbnailSpatialUpdate::new(
-                SourceIdentity::custom("Shared Name"),
-                Position::new(40, 50),
-                Dimensions::new(640, 360),
-            ),
-        ];
-
-        assert!(state.apply_thumbnail_positions(&updates));
-        let profile = state
-            .config
-            .get_active_profile()
-            .expect("default config should have an active profile");
-        assert_eq!(profile.character_thumbnails["Shared Name"].x, 10);
-        assert_eq!(profile.character_thumbnails["Shared Name"].y, 20);
-        assert_eq!(
-            profile.character_thumbnails["Shared Name"].dimensions,
-            Dimensions::new(300, 200)
-        );
-        assert_eq!(profile.custom_source_thumbnails["Shared Name"].x, 40);
-        assert_eq!(profile.custom_source_thumbnails["Shared Name"].y, 50);
-        assert_eq!(
-            profile.custom_source_thumbnails["Shared Name"].dimensions,
-            Dimensions::new(640, 360)
-        );
-        assert!(!state.apply_thumbnail_positions(&updates));
-    }
-
-    #[test]
-    fn pending_position_save_becomes_due_after_debounce() {
-        let mut state = SharedState::new(Config::default(), false);
-
-        state.pending_position_save = true;
-        assert!(!state.position_save_due());
-
-        state.last_save_attempt = Instant::now() - Duration::from_millis(AUTO_SAVE_DELAY_MS);
-        assert!(state.position_save_due());
-    }
-
-    #[test]
-    fn auto_save_off_keeps_position_changes_pending_for_manual_save() {
-        let mut state = SharedState::new(Config::default(), false);
-        state
-            .config
-            .get_active_profile_mut()
-            .expect("default config should have an active profile")
-            .thumbnail_auto_save_position = false;
-
-        deliver_positions(&mut state, vec![sample_spatial_update()]);
-
-        assert!(!state.settings_changed);
-        assert!(state.has_unsaved_changes());
-        assert!(!state.pending_position_save);
-    }
-
-    #[test]
-    fn auto_save_on_schedules_a_deferred_position_save() {
-        let mut state = SharedState::new(Config::default(), false);
-        state
-            .config
-            .get_active_profile_mut()
-            .expect("default config should have an active profile")
-            .thumbnail_auto_save_position = true;
-        state.last_save_attempt = Instant::now();
-
-        deliver_positions(&mut state, vec![sample_spatial_update()]);
-
-        assert!(!state.settings_changed);
-        assert!(state.has_unsaved_changes());
-        assert!(state.pending_position_save);
-        assert!(!state.position_save_due());
-    }
-
-    #[test]
-    fn position_auto_save_preserves_unreadable_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(&path, b"{broken").unwrap();
-        let mut state = SharedState::at_path(Config::default(), &path);
-        state.config.profiles[0].thumbnail_auto_save_position = true;
-        state
-            .spatial_dirty_profiles
-            .insert(state.config.global.selected_profile.clone());
-        state.pending_position_save = true;
-        state.last_save_attempt = Instant::now() - Duration::from_millis(AUTO_SAVE_DELAY_MS);
-
-        state.flush_pending_position_save();
-
-        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
-        assert!(state.config_load_error.is_some());
-        assert!(state.pending_position_save);
-        Config::default().save_to(&path).unwrap();
-        let repaired = std::fs::read(&path).unwrap();
-        state.config.global.window_width = 999;
-        state.last_save_attempt = Instant::now() - Duration::from_millis(AUTO_SAVE_DELAY_MS);
-        state.flush_pending_position_save();
-        assert_eq!(std::fs::read(&path).unwrap(), repaired);
-        assert!(state.pending_position_save);
-    }
-
-    fn position_test_state(auto_save: bool) -> (tempfile::TempDir, SharedState) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut config = Config::default();
-        config.profiles[0].thumbnail_auto_save_position = auto_save;
-        config.profiles[0].thumbnail_opacity = 75;
-        config.save_to(&path).unwrap();
-        (dir, SharedState::at_path(config, &path))
-    }
-
-    fn flush_positions(state: &mut SharedState) {
-        state.last_save_attempt = Instant::now() - Duration::from_millis(AUTO_SAVE_DELAY_MS);
-        state.poll_daemon();
-    }
-
-    #[test]
-    fn position_saves_preserve_unapplied_edits() {
-        for automatic in [true, false] {
-            let (_dir, mut state) = position_test_state(automatic);
-            state.config.profiles[0].thumbnail_opacity = 42;
-            state.settings_changed = true;
-            deliver_positions(&mut state, vec![sample_spatial_update()]);
-            if automatic {
-                flush_positions(&mut state);
-            } else {
-                state.save_thumbnail_positions().unwrap();
-            }
-            let disk = Config::read_from(&state.config_path).unwrap();
-            assert_eq!(disk.profiles[0].thumbnail_opacity, 75);
-            assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 10);
-            assert_eq!(state.config.profiles[0].thumbnail_opacity, 42);
-            assert!(state.settings_changed && state.has_unsaved_changes());
-            assert!(state.spatial_dirty_profiles.is_empty());
-            assert!(!state.pending_position_save);
-            state.discard_changes().unwrap();
-            assert_eq!(state.config.profiles[0].thumbnail_opacity, 75);
-            assert_eq!(
-                state.config.profiles[0].character_thumbnails["Character"].x,
-                10
-            );
-            assert!(!state.has_unsaved_changes());
-
-            state.config.profiles[0].thumbnail_opacity = 42;
-            state.settings_changed = true;
-            state.save_config(SaveMode::Explicit).unwrap();
-            assert_eq!(
-                Config::read_from(&state.config_path).unwrap().profiles[0].thumbnail_opacity,
-                42
-            );
-            assert!(!state.has_unsaved_changes());
-        }
-    }
-
-    #[test]
-    fn deferred_position_batches_save_latest_geometry_without_daemon_restart() {
-        let (_dir, mut state) = position_test_state(true);
-        let (tx, rx) = ipc_channel::ipc::channel::<ConfigMessage>().unwrap();
-        state.ipc_config_tx = Some(tx);
-        deliver_positions(&mut state, vec![sample_spatial_update()]);
-        let updates = vec![
-            ThumbnailSpatialUpdate::new(
-                SourceIdentity::eve("Character"),
-                Position::new(50, 60),
-                Dimensions::new(400, 300),
-            ),
-            ThumbnailSpatialUpdate::new(
-                SourceIdentity::eve("Other"),
-                Position::new(70, 80),
-                Dimensions::new(200, 100),
-            ),
-        ];
-        deliver_positions(&mut state, updates.clone());
-        assert!(
-            Config::read_from(&state.config_path).unwrap().profiles[0]
-                .character_thumbnails
-                .is_empty()
-        );
-        assert!(state.has_unsaved_changes());
-        flush_positions(&mut state);
-        let disk = Config::read_from(&state.config_path).unwrap();
-        assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 50);
-        assert_eq!(disk.profiles[0].character_thumbnails["Other"].y, 80);
-        assert!(!state.has_unsaved_changes());
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            ConfigMessage::ThumbnailMoves { .. }
-        ));
-        assert!(
-            matches!(rx.try_recv().unwrap(), ConfigMessage::ThumbnailMoves { updates: batch } if batch == updates)
-        );
-        assert!(rx.try_recv().is_err());
-        assert!(state.ipc_config_tx.is_some());
-    }
-
-    #[test]
-    fn disabling_auto_save_keeps_geometry_for_manual_save() {
-        let (_dir, mut state) = position_test_state(true);
-        deliver_positions(&mut state, vec![sample_spatial_update()]);
-        state.config.profiles[0].thumbnail_auto_save_position = false;
-        state.settings_changed = true;
-        flush_positions(&mut state);
-        assert!(!state.pending_position_save);
-        assert!(state.has_unsaved_changes());
-        assert!(
-            Config::read_from(&state.config_path).unwrap().profiles[0]
-                .character_thumbnails
-                .is_empty()
-        );
-        state.save_thumbnail_positions().unwrap();
-        let disk = Config::read_from(&state.config_path).unwrap();
-        assert!(disk.profiles[0].thumbnail_auto_save_position);
-        assert_eq!(disk.profiles[0].character_thumbnails["Character"].x, 10);
-        assert!(state.settings_changed);
-        assert!(state.spatial_dirty_profiles.is_empty());
-    }
-}
+mod tests;

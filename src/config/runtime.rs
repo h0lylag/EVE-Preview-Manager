@@ -3,14 +3,15 @@
 //! Loads the selected profile and global settings at startup,
 //! then maintains source positions synchronized with the config file.
 
-use anyhow::Result;
 use std::collections::HashMap;
 
 use tracing::{error, info};
 use x11rb::protocol::render::Color;
 
 use crate::common::color::{HexColor, Opacity};
-use crate::common::types::{CharacterSettings, Position, SourceKind, TextOffset};
+use crate::common::types::{
+    CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind, TextOffset,
+};
 
 /// Snapshot of display settings for the renderer.
 #[derive(Debug, Clone)]
@@ -49,13 +50,9 @@ use serde::{Deserialize, Serialize};
 
 /// Daemon runtime configuration - holds selected profile settings
 /// Built from the JSON config at runtime, not serialized directly
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct DaemonConfig {
     pub profile: crate::config::profile::Profile,
-    /// Runtime overrides (position/dimensions) distinct from persisting profile.
-    pub character_thumbnails: HashMap<String, CharacterSettings>,
-    /// Active custom source settings
-    pub custom_source_thumbnails: HashMap<String, CharacterSettings>,
     /// Flattened map of hotkey bindings to profile names
     pub profile_hotkeys: HashMap<crate::config::HotkeyBinding, String>,
     // Ephemeral state: used to temporarily hide previews via hotkey
@@ -64,11 +61,20 @@ pub struct DaemonConfig {
 
 impl DaemonConfig {
     /// Get default thumbnail dimensions from profile settings
-    pub fn default_thumbnail_size(&self, _screen_width: u16, _screen_height: u16) -> (u16, u16) {
-        (
+    pub fn default_thumbnail_size(&self) -> Dimensions {
+        Dimensions::new(
             self.profile.thumbnail_default_width,
             self.profile.thumbnail_default_height,
         )
+    }
+
+    /// The size to show a preview at whose settings say `saved`.
+    pub fn resolve_thumbnail_size(&self, saved: Dimensions) -> Dimensions {
+        if saved.is_automatic() {
+            self.default_thumbnail_size()
+        } else {
+            saved
+        }
     }
 
     /// Get the configured fallback position for a new preview with no saved/session position.
@@ -91,21 +97,6 @@ impl DaemonConfig {
                     )
                 })
             })
-    }
-
-    /// Resolve initial placement for a preview that may have saved, session, or fallback position.
-    pub fn resolve_initial_thumbnail_position(
-        &self,
-        runtime_settings: Option<&CharacterSettings>,
-        profile_settings: Option<&CharacterSettings>,
-        session_position: Option<Position>,
-        source_position: Option<Position>,
-    ) -> Option<Position> {
-        runtime_settings
-            .map(CharacterSettings::position)
-            .or_else(|| profile_settings.map(CharacterSettings::position))
-            .or(session_position)
-            .or_else(|| self.fallback_new_thumbnail_position(source_position))
     }
 
     /// Build DisplayConfig from current settings
@@ -225,7 +216,7 @@ impl DaemonConfig {
     }
 
     /// Handle character name change (login/logout)
-    /// Returns new position if the new character has a saved position
+    /// Returns the new character's settings if it has any
     pub fn handle_character_change(
         &mut self,
         old_name: &str,
@@ -233,68 +224,19 @@ impl DaemonConfig {
         current_position: Position,
         current_width: u16,
         current_height: u16,
-    ) -> Result<Option<CharacterSettings>> {
+    ) -> Option<CharacterSettings> {
         info!(old = %old_name, new = %new_name, "Character change");
 
         if !old_name.is_empty() {
-            let mut settings = self
-                .character_thumbnails
-                .get(old_name)
-                .cloned()
-                .unwrap_or_else(|| {
-                    CharacterSettings::new(
-                        current_position.x,
-                        current_position.y,
-                        current_width,
-                        current_height,
-                    )
-                });
-
-            // Update session state (position) while preserving user customization (style/mode).
-            settings.x = current_position.x;
-            settings.y = current_position.y;
-            settings.dimensions =
-                crate::common::types::Dimensions::new(current_width, current_height);
-
-            self.character_thumbnails
-                .insert(old_name.to_string(), settings);
-        }
-
-        // NOTE: Refresh overrides from disk to respect external Manager changes (e.g. static mode).
-        // Memory holds the authoritative window position, but disk holds the authoritative user config.
-        if !new_name.is_empty()
-            && let Ok(disk_config) = crate::config::profile::Config::read()
-        {
-            let pd_name = &self.profile.profile_name;
-            if let Some(disk_profile) = disk_config
-                .profiles
-                .iter()
-                .find(|p| &p.profile_name == pd_name)
-                && let Some(disk_settings) = disk_profile.character_thumbnails.get(new_name)
-            {
-                self.character_thumbnails
-                    .entry(new_name.to_string())
-                    .and_modify(|mem_settings| {
-                        mem_settings.preview_mode = disk_settings.preview_mode.clone();
-                        mem_settings.alias = disk_settings.alias.clone();
-                        mem_settings.notes = disk_settings.notes.clone();
-                        mem_settings.override_active_border_color =
-                            disk_settings.override_active_border_color.clone();
-                        mem_settings.override_inactive_border_color =
-                            disk_settings.override_inactive_border_color.clone();
-                        mem_settings.override_active_border_size =
-                            disk_settings.override_active_border_size;
-                        mem_settings.override_inactive_border_size =
-                            disk_settings.override_inactive_border_size;
-                        mem_settings.override_text_color =
-                            disk_settings.override_text_color.clone();
-                    })
-                    .or_insert_with(|| disk_settings.clone());
-            }
+            self.profile.update_thumbnail_spatial(
+                &SourceIdentity::eve(old_name),
+                current_position,
+                Dimensions::new(current_width, current_height),
+            );
         }
 
         if !new_name.is_empty()
-            && let Some(settings) = self.character_thumbnails.get(new_name)
+            && let Some(settings) = self.profile.character_thumbnails.get(new_name)
         {
             info!(
                 character = %new_name,
@@ -304,10 +246,10 @@ impl DaemonConfig {
                 height = settings.dimensions.height,
                 "Moving and resizing to saved settings for character"
             );
-            return Ok(Some(settings.clone()));
+            return Some(settings.clone());
         }
 
-        Ok(None)
+        None
     }
 }
 
@@ -376,8 +318,6 @@ mod tests {
                 hotkey_toggle_previews: None,
                 client_minimize_show_overlay: false,
             },
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         }
@@ -474,28 +414,24 @@ mod tests {
     fn test_handle_character_change_both_names() {
         let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
 
-        state.character_thumbnails.insert(
-            "NewChar".to_string(),
-            CharacterSettings::new(500, 600, 240, 135),
-        );
+        let mut sent = CharacterSettings::new(500, 600, 240, 135);
+        sent.override_text_color = Some("#FF112233".into());
+        state
+            .profile
+            .character_thumbnails
+            .insert("NewChar".to_string(), sent.clone());
 
         let current_pos = Position::new(100, 200);
         let result = state.handle_character_change("OldChar", "NewChar", current_pos, 480, 270);
 
-        let old_settings = state.character_thumbnails.get("OldChar").unwrap();
+        let old_settings = state.profile.character_thumbnails.get("OldChar").unwrap();
         assert_eq!(old_settings.x, 100);
         assert_eq!(old_settings.y, 200);
         assert_eq!(old_settings.dimensions.width, 480);
         assert_eq!(old_settings.dimensions.height, 270);
 
-        if let Ok(Some(new_pos)) = result {
-            assert_eq!(new_pos.x, 500);
-            assert_eq!(new_pos.y, 600);
-        }
-
-        let new_settings = state.character_thumbnails.get("NewChar").unwrap();
-        assert_eq!(new_settings.x, 500);
-        assert_eq!(new_settings.y, 600);
+        assert_eq!(result.unwrap(), sent);
+        assert_eq!(state.profile.character_thumbnails["NewChar"], sent);
     }
 
     #[test]
@@ -505,15 +441,17 @@ mod tests {
         let current_pos = Position::new(300, 400);
         let result = state.handle_character_change("LoggingOut", "", current_pos, 480, 270);
 
-        let settings = state.character_thumbnails.get("LoggingOut").unwrap();
+        let settings = state
+            .profile
+            .character_thumbnails
+            .get("LoggingOut")
+            .unwrap();
         assert_eq!(settings.x, 300);
         assert_eq!(settings.y, 400);
         assert_eq!(settings.dimensions.width, 480);
         assert_eq!(settings.dimensions.height, 270);
 
-        if let Ok(new_pos) = result {
-            assert_eq!(new_pos, None);
-        }
+        assert_eq!(result, None);
     }
 
     #[test]
@@ -523,9 +461,7 @@ mod tests {
         let current_pos = Position::new(700, 800);
         let result = state.handle_character_change("", "BrandNewChar", current_pos, 480, 270);
 
-        if let Ok(new_pos) = result {
-            assert_eq!(new_pos, None);
-        }
+        assert_eq!(result, None);
     }
 
     #[test]
@@ -560,56 +496,13 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_initial_position_saved_overrides_default() {
-        let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
-        state.profile.thumbnail_default_position_enabled = true;
-        state.profile.thumbnail_default_position = Position::new(42, 84);
-        let saved = CharacterSettings::new(500, 600, 240, 135);
-
-        let position = state.resolve_initial_thumbnail_position(
-            Some(&saved),
-            None,
-            Some(Position::new(300, 400)),
-            Some(Position::new(100, 200)),
-        );
-
-        assert_eq!(position, Some(Position::new(500, 600)));
-    }
-
-    #[test]
-    fn test_resolve_initial_position_session_overrides_default() {
-        let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
-        state.profile.thumbnail_default_position_enabled = true;
-        state.profile.thumbnail_default_position = Position::new(42, 84);
-
-        let position = state.resolve_initial_thumbnail_position(
-            None,
-            None,
-            Some(Position::new(300, 400)),
-            Some(Position::new(100, 200)),
-        );
-
-        assert_eq!(position, Some(Position::new(300, 400)));
-    }
-
-    #[test]
     fn test_multiple_new_previews_use_same_fixed_position() {
         let mut state = test_config(75, 3, "#FF00FF00", 10, 20, "#FFFFFFFF", false, 15);
         state.profile.thumbnail_default_position_enabled = true;
         state.profile.thumbnail_default_position = Position::new(42, 84);
 
-        let first = state.resolve_initial_thumbnail_position(
-            None,
-            None,
-            None,
-            Some(Position::new(100, 200)),
-        );
-        let second = state.resolve_initial_thumbnail_position(
-            None,
-            None,
-            None,
-            Some(Position::new(900, 1000)),
-        );
+        let first = state.fallback_new_thumbnail_position(Some(Position::new(100, 200)));
+        let second = state.fallback_new_thumbnail_position(Some(Position::new(900, 1000)));
 
         assert_eq!(first, Some(Position::new(42, 84)));
         assert_eq!(second, Some(Position::new(42, 84)));
@@ -621,10 +514,10 @@ mod tests {
 
         // 1. Verify handle_character_change doesn't insert empty old_name
         let _ = state.handle_character_change("", "NewChar", Position::new(0, 0), 100, 100);
-        assert!(!state.character_thumbnails.contains_key(""));
+        assert!(!state.profile.character_thumbnails.contains_key(""));
 
         // 2. Verify it doesn't try to look up empty new_name
         let _ = state.handle_character_change("OldChar", "", Position::new(0, 0), 100, 100);
-        assert!(!state.character_thumbnails.contains_key(""));
+        assert!(!state.profile.character_thumbnails.contains_key(""));
     }
 }

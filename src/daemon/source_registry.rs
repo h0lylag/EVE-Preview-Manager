@@ -212,10 +212,6 @@ impl SourceRegistry {
         self.sources.is_empty()
     }
 
-    pub fn len(&self) -> usize {
-        self.sources.len()
-    }
-
     pub fn windows(&self) -> impl Iterator<Item = Window> + '_ {
         self.sources.keys().copied()
     }
@@ -410,7 +406,7 @@ mod tests {
         assert_eq!(sources.eve_client_count(), 1);
         sources.remove(10);
         assert_eq!(sources.eve_client_count(), 0);
-        assert_eq!(sources.len(), 2);
+        assert_eq!(sources.windows().count(), 2);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 mod app;
 pub mod components;
+mod instance_lock;
 mod key_capture;
 pub mod state;
 pub mod utils;

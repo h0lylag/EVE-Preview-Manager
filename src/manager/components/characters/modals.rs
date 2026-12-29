@@ -2,12 +2,32 @@ use super::CharactersState;
 use crate::common::constants::manager_ui::*;
 use crate::config::profile::{CycleSlot, Profile};
 use eframe::egui;
+use std::collections::HashMap;
 
 fn slot_label(slot: &CycleSlot) -> String {
     match slot {
         CycleSlot::Eve(name) => name.clone(),
         CycleSlot::Source(name) => format!("[Source] {}", name),
     }
+}
+
+/// The choices in the order the window lists them.
+fn listed_slots(selections: &HashMap<CycleSlot, bool>) -> Vec<CycleSlot> {
+    let mut slots: Vec<CycleSlot> = selections.keys().cloned().collect();
+    slots.sort_by_key(slot_label);
+    slots
+}
+
+/// Append the selected slots that `cycle_list` lacks, in listed order. Returns whether any
+/// were added.
+fn add_selected(cycle_list: &mut Vec<CycleSlot>, selections: &HashMap<CycleSlot, bool>) -> bool {
+    let before = cycle_list.len();
+    for slot in listed_slots(selections) {
+        if selections[&slot] && !cycle_list.contains(&slot) {
+            cycle_list.push(slot);
+        }
+    }
+    cycle_list.len() > before
 }
 
 pub fn render_add_characters_modal(
@@ -61,12 +81,7 @@ pub fn render_add_characters_modal(
             egui::ScrollArea::vertical()
                 .max_height(300.0)
                 .show(ui, |ui| {
-                    // Collect and sort names for stable display
-                    let mut slots: Vec<CycleSlot> =
-                        state.character_selections.keys().cloned().collect();
-                    slots.sort_by_key(slot_label);
-
-                    for slot in slots {
+                    for slot in listed_slots(&state.character_selections) {
                         if let Some(selected) = state.character_selections.get_mut(&slot) {
                             // Show if already in cycle group
                             let current_group =
@@ -91,23 +106,9 @@ pub fn render_add_characters_modal(
 
             ui.horizontal(|ui| {
                 if ui.button("Add Selected").clicked() {
-                    let mut added_any = false;
                     let current_group = &mut profile.cycle_groups[state.selected_cycle_group_index];
-
-                    for (slot, selected) in &state.character_selections {
-                        if *selected {
-                            let already_exists = current_group.cycle_list.contains(slot);
-
-                            if !already_exists {
-                                current_group.cycle_list.push(slot.clone());
-                                added_any = true;
-                            }
-                        }
-                    }
-
-                    if added_any {
-                        *changed = true;
-                    }
+                    *changed |=
+                        add_selected(&mut current_group.cycle_list, &state.character_selections);
                     state.show_add_characters_popup = false;
                 }
 
@@ -119,5 +120,39 @@ pub fn render_add_characters_modal(
 
     if !open {
         state.show_add_characters_popup = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_sources_are_appended_in_the_order_they_are_listed() {
+        let eve = |name: &str| CycleSlot::Eve(name.into());
+        let source = |name: &str| CycleSlot::Source(name.into());
+        let selections = HashMap::from([
+            (eve("Dave"), true),
+            (source("Browser"), true),
+            (eve("Zoe"), true),
+            (eve("Alice"), true),
+            (eve("Carol"), false),
+            (eve("Bob"), true),
+            (source("Dave"), true),
+        ]);
+        let mut cycle_list = vec![eve("Zoe"), source("Alice")];
+
+        assert!(add_selected(&mut cycle_list, &selections));
+        let expected = [
+            eve("Zoe"),
+            source("Alice"),
+            eve("Alice"),
+            eve("Bob"),
+            eve("Dave"),
+            source("Browser"),
+            source("Dave"),
+        ];
+        assert_eq!(cycle_list, expected);
+        assert!(!add_selected(&mut cycle_list, &selections));
     }
 }

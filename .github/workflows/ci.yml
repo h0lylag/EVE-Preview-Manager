@@ -52,7 +52,9 @@ jobs:
 
       - name: Install display test dependencies
         if: matrix.job == 'test'
-        run: sudo apt-get install -y --no-install-recommends xvfb xauth fonts-dejavu-core
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth fonts-dejavu-core \
+            libxcursor1 libxi6 libxkbcommon-x11-0 libgl1-mesa-dri
 
       - name: Display regressions on isolated Xvfb
         if: matrix.job == 'test'
@@ -69,6 +71,15 @@ jobs:
               cargo test --locked --all-features preview_cross_screen_release -- --ignored --test-threads=1
               cargo test --locked --all-features root_focus -- --ignored --test-threads=1
             '
+
+      # The tests above never run the built program, only parts of it.
+      - name: Real Manager and daemon processes
+        if: matrix.job == 'test'
+        run: |
+          cargo build --locked --all-features
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -noreset" \
+            env EPM_X11_TESTS=1 EPM_TEST_BINARY="$PWD/target/debug/eve-preview-manager" timeout 180s \
+            cargo test --locked --all-features real_processes -- --ignored --test-threads=1
 
   nix:
     name: Nix build and tests

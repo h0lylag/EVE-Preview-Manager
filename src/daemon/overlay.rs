@@ -728,8 +728,6 @@ mod tests {
         let formats = crate::x11::CachedFormats::new(&conn, screen).unwrap();
         let config = DaemonConfig {
             profile: Profile::default(),
-            character_thumbnails: Default::default(),
-            custom_source_thumbnails: Default::default(),
             profile_hotkeys: Default::default(),
             runtime_hidden: false,
         }

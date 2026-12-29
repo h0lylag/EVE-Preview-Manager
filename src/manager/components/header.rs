@@ -1,12 +1,10 @@
 use eframe::egui;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use tokio::sync::Notify;
 use tracing::error;
 
 use crate::common::constants::manager_ui::*;
-use crate::manager::components::profile_selector::{ProfileAction, ProfileSelector};
+use crate::manager::components::profile_selector::ProfileSelector;
 use crate::manager::state::core::SaveMode;
 use crate::manager::state::{ManagerTab, SharedState, StatusMessage};
 
@@ -17,9 +15,9 @@ pub fn render(
     state: &mut SharedState,
     active_tab: &mut ManagerTab,
     profile_selector: &mut ProfileSelector,
-    #[cfg(target_os = "linux")] update_signal: &Arc<Notify>,
-) -> ProfileAction {
-    let mut action = ProfileAction::None;
+    update_signal: &Arc<Notify>,
+) {
+    let mut profile_to_load = None;
 
     // Row 0: Daemon Status (Left) | Tabs (Right)
     ui.horizontal(|ui| {
@@ -27,10 +25,6 @@ pub fn render(
         ui.colored_label(state.daemon_status.color(), state.daemon_status.label());
         if let Some(child) = &state.daemon {
             ui.label(format!("(PID: {})", child.id()));
-        }
-        if let Some(message) = &state.status_message {
-            ui.add_space(10.0);
-            ui.colored_label(message.color, &message.text);
         }
 
         // Right side: Navigation Tabs
@@ -88,6 +82,11 @@ pub fn render(
             }
         });
     });
+
+    // Status messages get their own wrapping row so long ones never push the tabs aside.
+    if let Some(message) = &state.status_message {
+        ui.add(egui::Label::new(egui::RichText::new(&message.text).color(message.color)).wrap());
+    }
     ui.separator();
 
     // Row 1: Control Bar - Profile Selector (Left) | Save Actions (Right)
@@ -96,11 +95,7 @@ pub fn render(
         ui.set_min_height(30.0);
 
         // 1. Left: Profile Dropdown
-        action = profile_selector.render_dropdown(
-            ui,
-            &mut state.config,
-            &mut state.selected_profile_idx,
-        );
+        profile_to_load = profile_selector.render_dropdown(ui, &state.config);
 
         // 2. Right: Save & Discard Buttons
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -127,7 +122,6 @@ pub fn render(
                     });
                 } else {
                     state.reload_daemon_config();
-                    #[cfg(target_os = "linux")]
                     update_signal.notify_one();
                 }
             }
@@ -136,7 +130,7 @@ pub fn render(
 
     // Row 2: Profile Actions | Config Status
     ui.horizontal(|ui| {
-        profile_selector.render_buttons(ui, &state.config, state.selected_profile_idx);
+        profile_selector.render_buttons(ui, &state.config);
 
         // Status text aligned to the right
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -156,15 +150,16 @@ pub fn render(
         ui.colored_label(COLOR_ERROR, error);
     }
 
-    // Handle Dialogs (Context level)
-    let dialog_action =
-        profile_selector.render_dialogs(ctx, &mut state.config, &mut state.selected_profile_idx);
-
-    if !matches!(dialog_action, ProfileAction::None) {
-        action = dialog_action;
+    let changed = if let Some(change) = profile_selector.render_dialog(ctx, &state.config) {
+        state.change_profiles(change)
+    } else if let Some(idx) = profile_to_load {
+        state.switch_profile(idx)
+    } else {
+        false
+    };
+    if changed {
+        update_signal.notify_one();
     }
-
-    action
 }
 
 #[cfg(test)]
@@ -181,8 +176,7 @@ mod tests {
         let mut state = SharedState::at_path(config, &path);
         let ctx = egui::Context::default();
         let mut tab = ManagerTab::Behavior;
-        let mut selector = ProfileSelector::new();
-        #[cfg(target_os = "linux")]
+        let mut selector = ProfileSelector::default();
         let signal = Arc::new(Notify::new());
         for edited in [false, true] {
             state.settings_changed = edited;
@@ -191,15 +185,7 @@ mod tests {
             let mut output = None;
             for _ in 0..2 {
                 let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    render(
-                        &ctx,
-                        ui,
-                        &mut state,
-                        &mut tab,
-                        &mut selector,
-                        #[cfg(target_os = "linux")]
-                        &signal,
-                    );
+                    render(&ctx, ui, &mut state, &mut tab, &mut selector, &signal);
                 });
                 frame.textures_delta.clear();
                 output = Some(frame);

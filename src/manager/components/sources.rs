@@ -463,139 +463,15 @@ impl SourcesTab {
                                     });
                                     ui.end_row();
 
-                                    // --- Aspect Ratio Controls ---
-                                    ui.label("Size & Ratio:");
+                                    ui.label("Size:");
                                     ui.vertical(|ui| {
-                                        // Aspect Ratio Logic (Replicated from visual_settings.rs)
-                                        let aspect_ratios = [
-                                            ("16:9", 16.0 / 9.0),
-                                            ("16:10", 16.0 / 10.0),
-                                            ("4:3", 4.0 / 3.0),
-                                            ("21:9", 21.0 / 9.0),
-                                            ("Custom", 0.0),
-                                        ];
-
-                                        let current_ratio =
-                                            rule.default_width as f32 / rule.default_height as f32;
-                                        let detected_preset = {
-                                            let mut preset = "Custom";
-                                            for (name, ratio) in
-                                                &aspect_ratios[..aspect_ratios.len() - 1]
-                                            {
-                                                if (current_ratio - ratio).abs() < 0.01 {
-                                                    preset = name;
-                                                    break;
-                                                }
-                                            }
-                                            preset
-                                        };
-
-                                        // Persistent state for "Custom" mode
-                                        let id = ui
-                                            .make_persistent_id(format!("src_ratio_mode_{}", idx));
-                                        let mut selected_mode = ui.data_mut(|d| {
-                                            d.get_temp::<String>(id)
-                                                .unwrap_or_else(|| detected_preset.to_string())
-                                        });
-
-                                        ui.horizontal(|ui| {
-                                            let mut mode_changed = false;
-                                            egui::ComboBox::from_id_salt(format!(
-                                                "src_ratio_combo_{}",
-                                                idx
-                                            ))
-                                            .selected_text(&selected_mode)
-                                            .show_ui(
-                                                ui,
-                                                |ui| {
-                                                    for (name, ratio) in &aspect_ratios {
-                                                        if ui
-                                                            .selectable_value(
-                                                                &mut selected_mode,
-                                                                name.to_string(),
-                                                                *name,
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            mode_changed = true;
-                                                            if *ratio > 0.0 {
-                                                                rule.default_height =
-                                                                    (rule.default_width as f32
-                                                                        / ratio)
-                                                                        .round()
-                                                                        as u16;
-                                                                changed = true;
-                                                            }
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                            if mode_changed {
-                                                ui.data_mut(|d| {
-                                                    d.insert_temp(id, selected_mode.clone())
-                                                });
-                                            }
-                                        });
-
-                                        ui.add_space(2.0);
-
-                                        // Sliders
-                                        // Width (Always active)
-                                        ui.horizontal(|ui| {
-                                            ui.label("Width:");
-                                            if ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut rule.default_width,
-                                                        100..=1200,
-                                                    )
-                                                    .suffix(" px"),
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                                // Update height if locked
-                                                if selected_mode != "Custom" {
-                                                    for (name, ratio) in
-                                                        &aspect_ratios[..aspect_ratios.len() - 1]
-                                                    {
-                                                        if name == &selected_mode.as_str() {
-                                                            rule.default_height =
-                                                                (rule.default_width as f32 / ratio)
-                                                                    .round()
-                                                                    as u16;
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        });
-
-                                        // Height (Locked unless Custom)
-                                        ui.horizontal(|ui| {
-                                            ui.label("Height:");
-                                            let is_custom = selected_mode == "Custom";
-
-                                            ui.add_enabled_ui(is_custom, |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Slider::new(
-                                                            &mut rule.default_height,
-                                                            100..=1200,
-                                                        )
-                                                        .suffix(" px"),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    changed = true;
-                                                }
-                                            });
-                                        });
-
-                                        ui.weak(format!(
-                                            "Preview: {}x{}",
-                                            rule.default_width, rule.default_height
-                                        ));
+                                        changed |= super::size_edit::ui(
+                                            ui,
+                                            ("source_size", idx),
+                                            &mut rule.default_width,
+                                            &mut rule.default_height,
+                                            100..=1200,
+                                        );
                                     });
                                     ui.end_row();
 
@@ -631,6 +507,8 @@ impl SourcesTab {
                 if let Some(idx) = remove_idx {
                     profile.remove_custom_source_rule(idx);
                     self.expanded_rows.remove(&idx);
+                    // The rules after it move up, so a pending capture could bind another.
+                    hotkey_state.cancel_capture();
                     changed = true;
                 }
             });

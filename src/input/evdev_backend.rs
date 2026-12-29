@@ -14,8 +14,11 @@
 
 use anyhow::{Context, Result};
 use evdev::{Device, EventType, KeyCode};
+use ipc_channel::ipc::IpcSender;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use tokio::sync::mpsc::Sender;
 use tracing::{debug, error, info, warn};
 use x11rb::connection::Connection;
@@ -24,13 +27,9 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::common::constants::{input, paths, permissions};
-use crate::input::backend::{
-    AllowedWindows, BackendCapabilities, HotkeyBackend, HotkeyConfiguration,
-};
+use crate::common::ipc::DaemonMessage;
 use crate::input::device_detection;
-use crate::input::listener::{CycleCommand, TimestampedCommand};
-
-pub struct EvdevBackend;
+use crate::input::listener::{Shortcut, TimestampedCommand, report_input_problem};
 
 /// Samples server time without consuming the daemon's X11 events.
 /// Each device listener owns one connection and samples serially. Its unmapped
@@ -106,195 +105,96 @@ impl XTimestampSource {
     }
 }
 
-impl HotkeyBackend for EvdevBackend {
-    fn spawn(
-        sender: Sender<TimestampedCommand>,
-        config: HotkeyConfiguration,
-        selected_device_id: Option<String>,
-        require_eve_focus: bool,
-        _allowed_windows: AllowedWindows,
-    ) -> Result<Vec<JoinHandle<()>>> {
-        spawn_listener_impl(sender, config, selected_device_id, require_eve_focus)
+/// Listen for the shortcuts with one thread for each input device that `selection` names, if any.
+pub fn spawn(
+    sender: Sender<TimestampedCommand>,
+    shortcuts: Vec<Shortcut>,
+    selection: Option<&str>,
+    status_tx: &IpcSender<DaemonMessage>,
+) -> Result<()> {
+    let Some(selection) = selection else {
+        info!("No input device selected, hotkey listener disabled");
+        return Ok(());
+    };
+    if !check_permissions() {
+        anyhow::bail!("input devices cannot be read");
     }
 
-    fn is_available() -> bool {
-        check_permissions()
-    }
-
-    fn name() -> &'static str {
-        "evdev"
-    }
-
-    fn capabilities() -> BackendCapabilities {
-        BackendCapabilities {
-            supports_cross_device_modifiers: true,
-            supports_device_filtering: true,
-            requires_permissions: true,
-            permission_description: Some(format!(
-                "Requires '{}' group membership. Run: {}",
-                permissions::INPUT_GROUP,
-                permissions::ADD_TO_INPUT_GROUP
-            )),
-        }
-    }
-}
-
-/// Initializes and manages background threads for low-latency input event monitoring across multiple devices
-fn spawn_listener_impl(
-    sender: tokio::sync::mpsc::Sender<crate::input::listener::TimestampedCommand>,
-    config: HotkeyConfiguration,
-    selected_device_id: Option<String>,
-    _require_eve_focus: bool, // Not currently implemented for evdev backend
-) -> Result<Vec<thread::JoinHandle<()>>> {
-    // We need to detect all devices upfront to support "cross-device" modifiers.
-    // For example, a user might hold 'Shift' on their keyboard while pressing a 'Mouse Button'
-    // on their mouse. To support this, every listener thread needs access to the current state
-    // of ALL other input devices.
     let devices = device_detection::find_all_input_devices_with_paths()?;
-
-    // Create shared list of paths. This Arc<Vec> will be shared with every thread
-    // so they can query the global state of the system's input devices at any time.
-    let all_device_paths: Vec<_> = devices.iter().map(|(_dev, path)| path.clone()).collect();
-
-    let mut devices = devices;
-
-    match selected_device_id.as_deref() {
-        None => {
-            // No device selected - hotkeys disabled
-            info!("No input device selected, hotkey listener disabled");
-            return Ok(Vec::new());
-        }
-        Some("all") => {
-            // Listen on all devices - no filtering needed
-            info!("Listening on all input devices");
-        }
-        Some("auto") => {
-            // Use devices associated with the configured hotkey bindings
-            info!("Auto-detect mode: using devices from hotkey bindings");
-
-            let mut required_devices = std::collections::HashSet::new();
-            for (_, binding) in &config.cycle_hotkeys {
-                required_devices.extend(binding.source_devices.iter().cloned());
-            }
-            for binding in &config.character_hotkeys {
-                required_devices.extend(binding.source_devices.iter().cloned());
-            }
-            for binding in &config.profile_hotkeys {
-                required_devices.extend(binding.source_devices.iter().cloned());
-            }
-            if let Some(ref skip) = config.toggle_skip_key {
-                required_devices.extend(skip.source_devices.iter().cloned());
-            }
-            if let Some(ref toggle_previews) = config.toggle_previews_key {
-                required_devices.extend(toggle_previews.source_devices.iter().cloned());
-            }
-
-            if required_devices.is_empty() {
-                warn!(
-                    "Auto-detect mode but no source devices found in bindings, listening on all devices"
-                );
-            } else {
-                // Filter to only the required devices
-                info!(devices = ?required_devices, "Filtering to auto-detected devices");
-
-                devices.retain(|(_, device_path)| {
-                    let device_id = device_detection::extract_device_id(device_path);
-                    required_devices.contains(&device_id)
-                });
-
-                if devices.is_empty() {
-                    warn!("None of the auto-detected devices found, falling back to all devices");
-                    devices = device_detection::find_all_input_devices_with_paths()?;
-                }
-            }
-        }
-        Some(device_id) => {
-            // Legacy: specific device ID (compatibility for old configs)
-            info!(device_id = %device_id, "Filtering to specific input device (legacy)");
-
-            let by_id_path = format!("/dev/input/by-id/{}", device_id);
-            let target_path = std::fs::read_link(&by_id_path)
-                .with_context(|| format!("Failed to resolve device {}", by_id_path))?;
-
-            let absolute_target = if target_path.is_absolute() {
-                target_path
-            } else {
-                std::path::Path::new("/dev/input/by-id")
-                    .join(&target_path)
-                    .canonicalize()
-                    .with_context(|| format!("Failed to canonicalize {}", target_path.display()))?
-            };
-
-            info!(selected_device = %absolute_target.display(), "Resolved device path");
-
-            devices.retain(|(_, device_path)| {
-                if let Ok(canonical_device_path) = device_path.canonicalize() {
-                    canonical_device_path == absolute_target
-                } else {
-                    false
-                }
-            });
-
-            if devices.is_empty() {
-                anyhow::bail!("Selected device {} not found or not accessible", device_id);
-            }
-        }
-    }
-
-    let mut handles = Vec::new();
-
-    // Share all device paths so each listener can query modifier state from all devices
-    let all_device_paths = Arc::new(all_device_paths);
-
-    let cycle_configured = !config.cycle_hotkeys.is_empty();
-    let has_character_hotkeys = !config.character_hotkeys.is_empty();
-    let has_profile_hotkeys = !config.profile_hotkeys.is_empty();
-    let has_skip_key = config.toggle_skip_key.is_some();
-    let has_toggle_previews_key = config.toggle_previews_key.is_some();
-
-    if cycle_configured
-        || has_character_hotkeys
-        || has_profile_hotkeys
-        || has_skip_key
-        || has_toggle_previews_key
-    {
-        info!(
-            cycle_hotkey_count = config.cycle_hotkeys.len(),
-            character_hotkey_count = config.character_hotkeys.len(),
-            profile_hotkey_count = config.profile_hotkeys.len(),
-            has_skip_key = has_skip_key,
-            has_toggle_previews_key = has_toggle_previews_key,
-            device_count = devices.len(),
-            "Starting hotkey listeners"
-        );
-    } else {
-        warn!("No hotkeys configured - hotkey listener will not be started");
-        return Ok(Vec::new());
-    }
+    // A modifier can be held on one device while the key is pressed on another, such as Shift on
+    // the keyboard with a mouse button, so every thread asks all devices for held modifiers.
+    let all_device_paths: Arc<[PathBuf]> = devices.iter().map(|(_, path)| path.clone()).collect();
+    let devices = select_devices(devices, selection, &shortcuts)?;
+    let shortcuts: Arc<[Shortcut]> = shortcuts.into();
+    info!(
+        shortcuts = shortcuts.len(),
+        devices = devices.len(),
+        "Starting hotkey listeners"
+    );
 
     for (device, device_path) in devices {
         let sender = sender.clone();
-        let config = config.clone();
+        let shortcuts = Arc::clone(&shortcuts);
         let all_device_paths = Arc::clone(&all_device_paths);
-
-        let handle = thread::spawn(move || {
-            info!(device = ?device.name(), path = %device_path.display(), "Hotkey listener started");
-            if let Err(e) = listen_for_hotkeys(device, sender, config, all_device_paths) {
-                error!(error = %e, "Hotkey listener error");
+        let status_tx = status_tx.clone();
+        thread::spawn(move || {
+            let name = device.name().unwrap_or("an input device").to_string();
+            info!(device = %name, path = %device_path.display(), "Hotkey listener started");
+            if let Err(e) = listen_for_hotkeys(device, sender, &shortcuts, &all_device_paths) {
+                report_input_problem(
+                    &status_tx,
+                    format!("Shortcuts from {name} stopped working: {e:#}"),
+                );
             }
         });
-        handles.push(handle);
     }
+    Ok(())
+}
 
-    Ok(handles)
+/// The devices to listen on: "all", "auto" for the ones the shortcuts were recorded on, or the
+/// id of a single device, which older configurations contain.
+fn select_devices(
+    mut devices: Vec<(Device, PathBuf)>,
+    selection: &str,
+    shortcuts: &[Shortcut],
+) -> Result<Vec<(Device, PathBuf)>> {
+    match selection {
+        "all" => info!("Listening on all input devices"),
+        "auto" => {
+            let recorded_on: HashSet<&String> = shortcuts
+                .iter()
+                .flat_map(|shortcut| &shortcut.binding.source_devices)
+                .collect();
+            let is_recorded_on =
+                |path: &Path| recorded_on.contains(&device_detection::extract_device_id(path));
+            if devices.iter().any(|(_, path)| is_recorded_on(path)) {
+                info!(devices = ?recorded_on, "Listening on the devices the hotkeys were recorded on");
+                devices.retain(|(_, path)| is_recorded_on(path));
+            } else {
+                warn!(devices = ?recorded_on, "No device the hotkeys were recorded on is present, listening on all devices");
+            }
+        }
+        device_id => {
+            let by_id_path = Path::new("/dev/input/by-id").join(device_id);
+            let selected = by_id_path
+                .canonicalize()
+                .with_context(|| format!("Failed to resolve device {}", by_id_path.display()))?;
+            info!(device_id, path = %selected.display(), "Listening on one input device");
+            devices.retain(|(_, path)| path.canonicalize().is_ok_and(|path| path == selected));
+            if devices.is_empty() {
+                anyhow::bail!("Selected device {device_id} not found or not accessible");
+            }
+        }
+    }
+    Ok(devices)
 }
 
 /// Event loop processing raw input events from a single device, handling key presses and state tracking
 fn listen_for_hotkeys(
     mut device: Device,
     sender: Sender<TimestampedCommand>,
-    config: HotkeyConfiguration,
-    all_device_paths: Arc<Vec<std::path::PathBuf>>,
+    shortcuts: &[Shortcut],
+    all_device_paths: &[PathBuf],
 ) -> Result<()> {
     let timestamp_source = XTimestampSource::new()?;
     loop {
@@ -313,37 +213,9 @@ fn listen_for_hotkeys(
 
             debug!(key_code = key_code, value = event.value(), "Key event");
 
-            // Collect non-modifier key presses that might be hotkeys
-            if pressed {
-                let is_cycle_key = config
-                    .cycle_hotkeys
-                    .iter()
-                    .any(|(_, hk)| hk.key_code == key_code);
-                let is_character_key = config
-                    .character_hotkeys
-                    .iter()
-                    .any(|hk| hk.key_code == key_code);
-                let is_profile_key = config
-                    .profile_hotkeys
-                    .iter()
-                    .any(|hk| hk.key_code == key_code);
-                let is_skip_key = config
-                    .toggle_skip_key
-                    .as_ref()
-                    .is_some_and(|k| k.key_code == key_code);
-                let is_toggle_previews_key = config
-                    .toggle_previews_key
-                    .as_ref()
-                    .is_some_and(|k| k.key_code == key_code);
-
-                if is_cycle_key
-                    || is_character_key
-                    || is_profile_key
-                    || is_skip_key
-                    || is_toggle_previews_key
-                {
-                    potential_hotkey_presses.push(key_code);
-                }
+            let is_bound = |shortcut: &Shortcut| shortcut.binding.key_code == key_code;
+            if pressed && shortcuts.iter().any(is_bound) {
+                potential_hotkey_presses.push(key_code);
             }
         }
 
@@ -356,7 +228,7 @@ fn listen_for_hotkeys(
             let mut alt_pressed = false;
             let mut super_pressed = false;
 
-            for device_path in all_device_paths.iter() {
+            for device_path in all_device_paths {
                 if let Ok(dev) = Device::open(device_path)
                     && let Ok(key_state) = dev.get_key_state()
                 {
@@ -371,112 +243,26 @@ fn listen_for_hotkeys(
                 }
             }
 
-            // Check cycle hotkeys first
-            let mut handled = false;
-            let mut command_to_send = None;
-
-            for (cmd, binding) in &config.cycle_hotkeys {
-                if binding.matches(
-                    key_code,
-                    ctrl_pressed,
-                    shift_pressed,
-                    alt_pressed,
-                    super_pressed,
-                ) {
-                    info!(
-                        binding = %binding.display_name(),
-                        command = ?cmd,
-                        "Cycle hotkey pressed, sending command"
-                    );
-                    command_to_send = Some(cmd.clone());
-                    handled = true;
-                    break;
-                }
-            }
-
-            if !handled
-                && let Some(ref skip_key) = config.toggle_skip_key
-                && skip_key.matches(
+            let pressed = shortcuts.iter().find(|shortcut| {
+                shortcut.binding.matches(
                     key_code,
                     ctrl_pressed,
                     shift_pressed,
                     alt_pressed,
                     super_pressed,
                 )
-            {
-                info!(
-                    binding = %skip_key.display_name(),
-                    "Toggle skip hotkey pressed, sending command"
-                );
-                command_to_send = Some(CycleCommand::ToggleSkip);
-                handled = true;
-            }
-
-            if !handled
-                && let Some(ref toggle_previews_key) = config.toggle_previews_key
-                && toggle_previews_key.matches(
-                    key_code,
-                    ctrl_pressed,
-                    shift_pressed,
-                    alt_pressed,
-                    super_pressed,
-                )
-            {
-                info!(
-                    binding = %toggle_previews_key.display_name(),
-                    "Toggle previews hotkey pressed, sending command"
-                );
-                command_to_send = Some(CycleCommand::TogglePreviews);
-                handled = true;
-            }
-
-            if !handled {
-                // Check per-character hotkeys
-                for char_hotkey in &config.character_hotkeys {
-                    if char_hotkey.matches(
-                        key_code,
-                        ctrl_pressed,
-                        shift_pressed,
-                        alt_pressed,
-                        super_pressed,
-                    ) {
-                        info!(
-                            binding = %char_hotkey.display_name(),
-                            "Per-character hotkey pressed, sending command"
-                        );
-                        command_to_send = Some(CycleCommand::CharacterHotkey(char_hotkey.clone()));
-                        break; // Only send one command per keypress
-                    }
-                }
-            }
-
-            if !handled && command_to_send.is_none() {
-                // Check profile hotkeys
-                for profile_hotkey in &config.profile_hotkeys {
-                    if profile_hotkey.matches(
-                        key_code,
-                        ctrl_pressed,
-                        shift_pressed,
-                        alt_pressed,
-                        super_pressed,
-                    ) {
-                        info!(
-                            binding = %profile_hotkey.display_name(),
-                            "Profile hotkey pressed, sending command"
-                        );
-                        command_to_send = Some(CycleCommand::ProfileHotkey(profile_hotkey.clone()));
-                        break; // Only send one command per keypress
-                    }
-                }
-            }
-
-            if let Some(command) = command_to_send {
+            });
+            if let Some(Shortcut { binding, command }) = pressed {
+                info!(binding = %binding.display_name(), ?command, "Hotkey pressed, sending command");
                 // Raw evdev timestamps are not in the X server's clock domain.
                 // Sample when handling the hotkey; this is not the original time
                 // of an input event that was delayed before reaching this listener.
                 let timestamp = timestamp_source.timestamp()?;
-                debug!(command = ?command, timestamp, "Sending hotkey with X server timestamp");
-                let timestamped_command = TimestampedCommand { command, timestamp };
+                debug!(timestamp, "Sending hotkey with X server timestamp");
+                let timestamped_command = TimestampedCommand {
+                    command: command.clone(),
+                    timestamp,
+                };
                 sender
                     .blocking_send(timestamped_command)
                     .context("Failed to send hotkey command")?;
@@ -486,7 +272,7 @@ fn listen_for_hotkeys(
 }
 
 /// Check if hotkeys are available (user has input group permissions)
-pub fn check_permissions() -> bool {
+fn check_permissions() -> bool {
     std::fs::read_dir(paths::DEV_INPUT).is_ok()
 }
 

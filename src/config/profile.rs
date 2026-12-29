@@ -8,22 +8,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity};
 
 /// A named group of typed sources for cycling.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CycleGroup {
     pub name: String,
-    // Rename to "cycle_list" for JSON, but accept "characters" (legacy) and "slots" (intermediate) for compat
-    #[serde(
-        default,
-        rename = "cycle_list",
-        alias = "characters",
-        alias = "slots",
-        deserialize_with = "deserialize_slots"
-    )]
+    // Older versions wrote "characters" and "slots".
+    #[serde(default, alias = "characters", alias = "slots")]
     pub cycle_list: Vec<CycleSlot>,
     pub hotkey_forward: Option<crate::config::HotkeyBinding>,
     pub hotkey_backward: Option<crate::config::HotkeyBinding>,
@@ -48,58 +42,8 @@ impl CycleGroup {
     }
 }
 
-// Helper for migrating legacy string list to CycleSlot::Eve
-fn deserialize_slots<'de, D>(deserializer: D) -> Result<Vec<CycleSlot>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    // For binary formats (IPC), strict typing is enforced and we don't need migration logic.
-    // Migration is only relevant for JSON config files.
-    if !deserializer.is_human_readable() {
-        return Vec::<CycleSlot>::deserialize(deserializer);
-    }
-
-    use serde::de::{self, Visitor};
-    use std::fmt;
-
-    struct SlotsVisitor;
-
-    impl<'de> Visitor<'de> for SlotsVisitor {
-        type Value = Vec<CycleSlot>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a list of strings or CycleSlot objects")
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: de::SeqAccess<'de>,
-        {
-            let mut slots = Vec::new();
-
-            #[derive(Deserialize)]
-            #[serde(untagged)]
-            enum Helper {
-                Legacy(String),
-                Modern(CycleSlot),
-            }
-
-            while let Some(elem) = seq.next_element::<Helper>()? {
-                match elem {
-                    Helper::Legacy(s) => slots.push(CycleSlot::Eve(s)),
-                    Helper::Modern(slot) => slots.push(slot),
-                }
-            }
-
-            Ok(slots)
-        }
-    }
-
-    deserializer.deserialize_seq(SlotsVisitor)
-}
-
 /// Rule for identifying and naming arbitrary application windows
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomWindowRule {
     /// Pattern to match window title (optional)
     pub title_pattern: Option<String>,
@@ -171,7 +115,10 @@ pub enum LoggedOutUnidentifiedCycleMode {
 pub struct Config {
     #[serde(default)]
     pub global: GlobalSettings,
-    #[serde(default = "default_profiles")]
+    #[serde(
+        default = "default_profiles",
+        deserialize_with = "crate::config::migration::deserialize_profiles"
+    )]
     pub profiles: Vec<Profile>,
 }
 
@@ -197,106 +144,145 @@ pub struct GlobalSettings {
 }
 
 /// Profile - A complete set of visual and behavioral settings
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
+    #[serde(default = "default_profile_name")]
     pub profile_name: String,
+    #[serde(default)]
     pub profile_description: String,
 
     // Thumbnail default dimensions
     /// Default thumbnail width for new characters
+    #[serde(default = "default_thumbnail_width")]
     pub thumbnail_default_width: u16,
     /// Default thumbnail height for new characters
+    #[serde(default = "default_thumbnail_height")]
     pub thumbnail_default_height: u16,
     /// Whether new previews with no saved coordinates should use a fixed top-left screen position
+    #[serde(default)]
     pub thumbnail_default_position_enabled: bool,
     /// Stored fixed top-left screen position for new previews with no saved coordinates
+    #[serde(default)]
     pub thumbnail_default_position: Position,
 
     // Thumbnail visual settings
     /// Enable/disable thumbnail rendering entirely (daemon still runs for hotkeys)
+    #[serde(default = "default_thumbnail_enabled")]
     pub thumbnail_enabled: bool,
     pub thumbnail_opacity: u8,
+    #[serde(default = "default_border_enabled", alias = "thumbnail_border")]
     pub thumbnail_active_border: bool,
+    #[serde(alias = "thumbnail_border_size")]
     pub thumbnail_active_border_size: u16,
+    #[serde(alias = "thumbnail_border_color")]
     pub thumbnail_active_border_color: String,
+    #[serde(default = "default_inactive_border_enabled")]
     pub thumbnail_inactive_border: bool,
+    #[serde(default = "default_border_size")]
     pub thumbnail_inactive_border_size: u16,
+    #[serde(default = "default_inactive_border_color")]
     pub thumbnail_inactive_border_color: String,
     pub thumbnail_text_size: u16,
     pub thumbnail_text_x: i16,
     pub thumbnail_text_y: i16,
+    #[serde(default = "default_text_font_family")]
     pub thumbnail_text_font: String,
     pub thumbnail_text_color: String,
 
     // Thumbnail behavior settings
     /// Automatically save thumbnail positions when dragged
     /// If disabled, positions can be manually saved via system tray menu
+    #[serde(default = "default_auto_save_thumbnail_positions")]
     pub thumbnail_auto_save_position: bool,
+    #[serde(default = "default_snap_threshold")]
     pub thumbnail_snap_threshold: u16,
+    #[serde(default)]
     pub thumbnail_hide_not_focused: bool,
     /// Hide the sole tracked EVE client preview.
+    #[serde(default)]
     pub thumbnail_hide_when_single_client: bool,
     /// Hide the confirmed active EVE or custom-source preview.
+    #[serde(default)]
     pub thumbnail_hide_active: bool,
     /// When a new character logs in without saved coordinates, inherit the previous character's thumbnail position
     /// This keeps thumbnails in place when swapping characters on the same EVE client
+    #[serde(default = "default_preserve_thumbnail_position_on_swap")]
     pub thumbnail_preserve_position_on_swap: bool,
     /// When an EVE client logs out, keep showing the last known character name in its thumbnail label
+    #[serde(default = "default_show_logged_out_character_name")]
     pub thumbnail_show_logged_out_character_name: bool,
 
     // Client behavior settings
+    #[serde(default)]
     pub client_minimize_on_switch: bool,
     /// When minimized, show "MINIMIZED" text overlay
+    #[serde(default)]
     pub client_minimize_show_overlay: bool,
 
     // Hotkey settings (per-profile)
     /// Hotkey backend selection (X11 or evdev)
+    #[serde(default = "default_hotkey_backend")]
     pub hotkey_backend: HotkeyBackendType,
 
     /// Selected input device for hotkey monitoring (by-id name, None = all devices)
     /// Only used by evdev backend
+    #[serde(default)]
     pub hotkey_input_device: Option<String>,
 
     // REMOVED LEGACY FIELDS in favor of cycle_groups
     // hotkey_cycle_forward, hotkey_cycle_backward, hotkey_cycle_group are now inside CycleGroup
     /// Multiple cycle groups, each with its own source list and hotkeys.
+    #[serde(default)]
     pub cycle_groups: Vec<CycleGroup>,
 
     /// Include logged-out characters in hotkey cycle if they were previously logged in during this session
+    #[serde(default)]
     pub hotkey_logged_out_cycle: bool,
     /// Whether unidentified clients also participate in normal cycle groups
+    #[serde(default = "default_logged_out_unidentified_cycle_mode")]
     pub hotkey_logged_out_unidentified_cycle_mode: LoggedOutUnidentifiedCycleMode,
     /// Dedicated forward hotkey for unidentified logged-out clients
+    #[serde(default)]
     pub hotkey_logged_out_unidentified_cycle_forward: Option<crate::config::HotkeyBinding>,
     /// Dedicated backward hotkey for unidentified logged-out clients
+    #[serde(default)]
     pub hotkey_logged_out_unidentified_cycle_backward: Option<crate::config::HotkeyBinding>,
 
     /// Require a tracked source window to be focused for hotkeys to work.
+    #[serde(default)]
     pub hotkey_require_eve_focus: bool,
 
     /// Reset cycle index to the beginning when switching between cycle groups
+    #[serde(default)]
     pub hotkey_cycle_reset_index: bool,
 
     /// Hotkey to switch to this profile (global)
+    #[serde(default)]
     pub hotkey_profile_switch: Option<crate::config::HotkeyBinding>,
 
     /// Hotkey to temporarily skip the current source in the cycle.
+    #[serde(default)]
     pub hotkey_toggle_skip: Option<crate::config::HotkeyBinding>,
 
     /// Hotkey to toggle visibility of all thumbnails (ephemeral)
+    #[serde(default)]
     pub hotkey_toggle_previews: Option<crate::config::HotkeyBinding>,
 
     /// EVE character hotkey assignments (character_name -> binding).
     /// Custom source hotkeys live on their CustomWindowRule entries.
+    #[serde(default)]
     pub character_hotkeys: HashMap<String, crate::config::HotkeyBinding>,
 
     // Per-profile character positions and dimensions
+    #[serde(default)]
     pub character_thumbnails: HashMap<String, CharacterSettings>,
 
     /// Per-profile custom source positions and dimensions (separate from characters)
+    #[serde(default)]
     pub custom_source_thumbnails: HashMap<String, CharacterSettings>,
 
     /// Custom window matching rules for external applications
+    #[serde(default)]
     pub custom_windows: Vec<CustomWindowRule>,
 }
 
@@ -392,58 +378,64 @@ pub(crate) fn default_auto_save_thumbnail_positions() -> bool {
     true
 }
 
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            profile_name: crate::common::constants::defaults::behavior::PROFILE_NAME.to_string(),
+            profile_description: crate::common::constants::defaults::behavior::PROFILE_DESCRIPTION
+                .to_string(),
+            thumbnail_default_width: default_thumbnail_width(),
+            thumbnail_default_height: default_thumbnail_height(),
+            thumbnail_default_position_enabled: false,
+            thumbnail_default_position: Position::default(),
+            thumbnail_enabled: default_thumbnail_enabled(),
+            thumbnail_opacity: crate::common::constants::defaults::thumbnail::OPACITY_PERCENT,
+            thumbnail_active_border: crate::common::constants::defaults::border::ENABLED,
+            thumbnail_active_border_size: crate::common::constants::defaults::border::SIZE,
+            thumbnail_active_border_color: crate::common::constants::defaults::border::ACTIVE_COLOR
+                .to_string(),
+            thumbnail_inactive_border: default_inactive_border_enabled(),
+            thumbnail_inactive_border_size: crate::common::constants::defaults::border::SIZE,
+            thumbnail_inactive_border_color: default_inactive_border_color(),
+            thumbnail_text_size: crate::common::constants::defaults::text::SIZE,
+            thumbnail_text_x: crate::common::constants::defaults::text::OFFSET_X,
+            thumbnail_text_y: crate::common::constants::defaults::text::OFFSET_Y,
+            thumbnail_text_font: default_text_font_family(),
+            thumbnail_text_color: crate::common::constants::defaults::text::COLOR.to_string(),
+            thumbnail_auto_save_position: default_auto_save_thumbnail_positions(),
+            thumbnail_snap_threshold: default_snap_threshold(),
+            thumbnail_hide_not_focused:
+                crate::common::constants::defaults::behavior::HIDE_WHEN_NO_FOCUS,
+            thumbnail_hide_when_single_client: false,
+            thumbnail_hide_active: false,
+            thumbnail_preserve_position_on_swap: default_preserve_thumbnail_position_on_swap(),
+            thumbnail_show_logged_out_character_name: default_show_logged_out_character_name(),
+            client_minimize_on_switch:
+                crate::common::constants::defaults::behavior::MINIMIZE_CLIENTS_ON_SWITCH,
+            client_minimize_show_overlay: false, // Default: off (clean minimized look)
+            hotkey_backend: default_hotkey_backend(), // Default: X11 (secure, no permissions)
+            hotkey_input_device: None, // Default: no device selected (only used by evdev backend)
+            hotkey_logged_out_cycle: false, // Default: off
+            hotkey_logged_out_unidentified_cycle_mode: default_logged_out_unidentified_cycle_mode(),
+            hotkey_logged_out_unidentified_cycle_forward: None,
+            hotkey_logged_out_unidentified_cycle_backward: None,
+            hotkey_require_eve_focus:
+                crate::common::constants::defaults::behavior::HOTKEY_REQUIRE_EVE_FOCUS,
+            hotkey_cycle_reset_index: false,
+            hotkey_profile_switch: None,
+            hotkey_toggle_skip: None,     // User must configure
+            hotkey_toggle_previews: None, // User must configure
+            cycle_groups: vec![CycleGroup::default_group()],
+            character_hotkeys: HashMap::new(),
+            character_thumbnails: HashMap::new(),
+            custom_source_thumbnails: HashMap::new(),
+            custom_windows: Vec::new(),
+        }
+    }
+}
+
 fn default_profiles() -> Vec<Profile> {
-    vec![Profile {
-        profile_name: crate::common::constants::defaults::behavior::PROFILE_NAME.to_string(),
-        profile_description: crate::common::constants::defaults::behavior::PROFILE_DESCRIPTION
-            .to_string(),
-        thumbnail_default_width: default_thumbnail_width(),
-        thumbnail_default_height: default_thumbnail_height(),
-        thumbnail_default_position_enabled: false,
-        thumbnail_default_position: Position::default(),
-        thumbnail_enabled: default_thumbnail_enabled(),
-        thumbnail_opacity: crate::common::constants::defaults::thumbnail::OPACITY_PERCENT,
-        thumbnail_active_border: crate::common::constants::defaults::border::ENABLED,
-        thumbnail_active_border_size: crate::common::constants::defaults::border::SIZE,
-        thumbnail_active_border_color: crate::common::constants::defaults::border::ACTIVE_COLOR
-            .to_string(),
-        thumbnail_inactive_border: default_inactive_border_enabled(),
-        thumbnail_inactive_border_size: crate::common::constants::defaults::border::SIZE,
-        thumbnail_inactive_border_color: default_inactive_border_color(),
-        thumbnail_text_size: crate::common::constants::defaults::text::SIZE,
-        thumbnail_text_x: crate::common::constants::defaults::text::OFFSET_X,
-        thumbnail_text_y: crate::common::constants::defaults::text::OFFSET_Y,
-        thumbnail_text_font: default_text_font_family(),
-        thumbnail_text_color: crate::common::constants::defaults::text::COLOR.to_string(),
-        thumbnail_auto_save_position: default_auto_save_thumbnail_positions(),
-        thumbnail_snap_threshold: default_snap_threshold(),
-        thumbnail_hide_not_focused:
-            crate::common::constants::defaults::behavior::HIDE_WHEN_NO_FOCUS,
-        thumbnail_hide_when_single_client: false,
-        thumbnail_hide_active: false,
-        thumbnail_preserve_position_on_swap: default_preserve_thumbnail_position_on_swap(),
-        thumbnail_show_logged_out_character_name: default_show_logged_out_character_name(),
-        client_minimize_on_switch:
-            crate::common::constants::defaults::behavior::MINIMIZE_CLIENTS_ON_SWITCH,
-        client_minimize_show_overlay: false, // Default: off (clean minimized look)
-        hotkey_backend: default_hotkey_backend(), // Default: X11 (secure, no permissions)
-        hotkey_input_device: None, // Default: no device selected (only used by evdev backend)
-        hotkey_logged_out_cycle: false, // Default: off
-        hotkey_logged_out_unidentified_cycle_mode: default_logged_out_unidentified_cycle_mode(),
-        hotkey_logged_out_unidentified_cycle_forward: None,
-        hotkey_logged_out_unidentified_cycle_backward: None,
-        hotkey_require_eve_focus:
-            crate::common::constants::defaults::behavior::HOTKEY_REQUIRE_EVE_FOCUS,
-        hotkey_cycle_reset_index: false,
-        hotkey_profile_switch: None,
-        hotkey_toggle_skip: None,     // User must configure
-        hotkey_toggle_previews: None, // User must configure
-        cycle_groups: vec![CycleGroup::default_group()],
-        character_hotkeys: HashMap::new(),
-        character_thumbnails: HashMap::new(),
-        custom_source_thumbnails: HashMap::new(),
-        custom_windows: Vec::new(),
-    }]
+    vec![Profile::default()]
 }
 
 impl Default for GlobalSettings {
@@ -464,10 +456,11 @@ impl Default for GlobalSettings {
 impl Profile {
     /// Create a new profile with default values and the given name
     pub fn default_with_name(name: String, description: String) -> Self {
-        let mut profile = default_profiles().into_iter().next().unwrap();
-        profile.profile_name = name;
-        profile.profile_description = description;
-        profile
+        Self {
+            profile_name: name,
+            profile_description: description,
+            ..Self::default()
+        }
     }
 
     /// Restore saved geometry for matching identities, retaining current settings and map keys.
@@ -488,6 +481,90 @@ impl Profile {
                 }
             }
         }
+    }
+
+    /// Go back to the geometry in `saved`, except for positions and sizes that differ from
+    /// `reported`: those were set in the editor. The two are judged separately, because one
+    /// preview can be moved on screen and resized in the editor.
+    pub(crate) fn restore_unedited_thumbnail_spatial(&mut self, saved: &Self, reported: &Self) {
+        for (current, saved, reported) in [
+            (
+                &mut self.character_thumbnails,
+                &saved.character_thumbnails,
+                &reported.character_thumbnails,
+            ),
+            (
+                &mut self.custom_source_thumbnails,
+                &saved.custom_source_thumbnails,
+                &reported.custom_source_thumbnails,
+            ),
+        ] {
+            for (name, settings) in current {
+                let (Some(saved), Some(reported)) = (saved.get(name), reported.get(name)) else {
+                    continue;
+                };
+                if settings.position() == reported.position() {
+                    (settings.x, settings.y) = (saved.x, saved.y);
+                }
+                if settings.dimensions == reported.dimensions {
+                    settings.dimensions = saved.dimensions;
+                }
+            }
+        }
+    }
+
+    /// The settings of every preview, pilots and custom sources alike.
+    pub(crate) fn thumbnails(&self) -> impl Iterator<Item = (SourceIdentity, &CharacterSettings)> {
+        let pilots = self.character_thumbnails.iter();
+        let custom = self.custom_source_thumbnails.iter();
+        pilots
+            .map(|(name, settings)| (SourceIdentity::eve(name), settings))
+            .chain(custom.map(|(name, settings)| (SourceIdentity::custom(name), settings)))
+    }
+
+    /// Whether a preview of `source` can be saved here. A custom source belongs to a rule.
+    pub(crate) fn accepts_thumbnail(&self, source: &SourceIdentity) -> bool {
+        !source.kind.is_custom()
+            || self.custom_source_thumbnails.contains_key(&source.name)
+            || self
+                .custom_windows
+                .iter()
+                .any(|rule| rule.alias == source.name)
+    }
+
+    pub(crate) fn thumbnail_settings(&self, source: &SourceIdentity) -> Option<&CharacterSettings> {
+        let map = if source.kind.is_custom() {
+            &self.custom_source_thumbnails
+        } else {
+            &self.character_thumbnails
+        };
+        map.get(&source.name)
+    }
+
+    /// Take over the geometry the daemon reports for a preview that it had as `shown` before.
+    /// Reports always carry both position and size, so one that the daemon didn't change leaves
+    /// an unsaved edit of it alone. Returns true if anything changed here.
+    pub(crate) fn take_reported_thumbnail_spatial(
+        &mut self,
+        source: &SourceIdentity,
+        shown: Option<&CharacterSettings>,
+        mut position: Position,
+        mut dimensions: Dimensions,
+    ) -> bool {
+        if let Some(current) = self.thumbnail_settings(source) {
+            if shown.is_some_and(|shown| shown.position() == position) {
+                position = current.position();
+            }
+            let kept = match shown.map(|shown| shown.dimensions) {
+                Some(size) if !size.is_automatic() => size == dimensions,
+                // The daemon filled in an automatic size, which isn't a resize.
+                _ => !current.dimensions.is_automatic(),
+            };
+            if kept {
+                dimensions = current.dimensions;
+            }
+        }
+        self.update_thumbnail_spatial(source, position, dimensions)
     }
 
     /// Update thumbnail position/dimensions if changed.
@@ -709,6 +786,18 @@ impl Profile {
         Ok(true)
     }
 
+    /// Forget a pilot's settings, hotkey and cycle slots. A custom source with the same name
+    /// is a different source and keeps its slots.
+    pub fn remove_character(&mut self, name: &str) {
+        self.character_thumbnails.remove(name);
+        self.character_hotkeys.remove(name);
+        for group in &mut self.cycle_groups {
+            group
+                .cycle_list
+                .retain(|slot| !matches!(slot, CycleSlot::Eve(pilot) if pilot == name));
+        }
+    }
+
     pub fn remove_custom_source_rule(&mut self, rule_idx: usize) -> bool {
         if rule_idx >= self.custom_windows.len() {
             return false;
@@ -741,12 +830,6 @@ impl Profile {
     }
 }
 
-impl Default for Profile {
-    fn default() -> Self {
-        default_profiles().into_iter().next().unwrap()
-    }
-}
-
 impl Config {
     pub fn validate_profile_name(
         &self,
@@ -766,6 +849,15 @@ impl Config {
         }
 
         Ok(trimmed.to_string())
+    }
+
+    /// Check that the Manager and daemon can agree on one existing profile. Names that are
+    /// merely invalid pass, because the editors can repair those in place.
+    pub fn validate_structure(&self) -> Result<()> {
+        self.get_active_profile().map(|_| ()).with_context(|| {
+            let selected = &self.global.selected_profile;
+            format!("The selected profile '{selected}' does not exist")
+        })
     }
 
     pub fn validate_profile_names(&self) -> std::result::Result<(), String> {
@@ -842,27 +934,46 @@ impl Config {
         }
     }
 
-    /// Read existing configuration without creating or replacing any files.
-    pub fn read() -> Result<Self> {
-        Self::read_from(&Self::path())
-    }
-
-    /// Read existing configuration at a specific path, including on reload.
+    /// Read existing configuration at a specific path, including on reload, without creating or
+    /// replacing any files. If the selected profile doesn't exist, the first one is selected.
     pub fn read_from(config_path: &std::path::Path) -> Result<Self> {
         let contents = fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read config from {:?}", config_path))?;
 
-        let config: Config = serde_json::from_str(&contents)
+        let mut config: Config = serde_json::from_str(&contents)
             .with_context(|| format!("Failed to parse JSON from {:?}", config_path))?;
+
+        let Some(first) = config.profiles.first() else {
+            anyhow::bail!("{config_path:?} does not contain any profiles");
+        };
+        if config.get_active_profile().is_none() {
+            let (missing, first) = (&config.global.selected_profile, first.profile_name.clone());
+            warn!(%missing, %first, "The selected profile does not exist; using the first one");
+            config.global.selected_profile = first;
+        }
 
         info!(path = ?config_path, profile_count = config.profiles.len(), "Loaded config");
         Ok(config)
     }
 
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.profile_name == name)
+    }
+
+    pub fn profile_mut(&mut self, name: &str) -> Option<&mut Profile> {
+        self.profiles.iter_mut().find(|p| p.profile_name == name)
+    }
+
     pub fn get_active_profile(&self) -> Option<&Profile> {
+        self.profile(&self.global.selected_profile)
+    }
+
+    /// Where the active profile is in the list. Loading a configuration makes sure there is one.
+    pub fn active_profile_idx(&self) -> usize {
         self.profiles
             .iter()
-            .find(|p| p.profile_name == self.global.selected_profile)
+            .position(|p| p.profile_name == self.global.selected_profile)
+            .unwrap_or(0)
     }
 
     pub fn get_active_profile_mut(&mut self) -> Option<&mut Profile> {
@@ -874,6 +985,8 @@ impl Config {
     /// Atomically save configuration to a specific path.
     /// Structural changes take effect when the Manager restarts the daemon.
     pub fn save_to(&self, config_path: &std::path::Path) -> Result<()> {
+        self.validate_structure()?;
+
         self.validate_profile_names()
             .map_err(|err| anyhow::anyhow!(err))
             .context("Configuration has invalid profile names")?;
@@ -901,978 +1014,4 @@ impl Default for Config {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn cycle_group_names_validate_and_rename_without_losing_contents() {
-        use super::{CycleGroup, CycleSlot, Profile};
-        let mut profile = Profile::default_with_name("Mining".into(), String::new());
-        profile.cycle_groups[0].name = "Fleet".into();
-        profile.cycle_groups[0].cycle_list = vec![CycleSlot::Eve("Alice".into())];
-        profile.cycle_groups.push(CycleGroup {
-            name: "Other".into(),
-            ..CycleGroup::default_group()
-        });
-        for bad in ["", "  ", "Other", " other ", "OTHER"] {
-            assert!(profile.rename_cycle_group(0, bad).is_err());
-            assert_eq!(profile.cycle_groups[0].name, "Fleet");
-        }
-        assert!(!profile.rename_cycle_group(0, " Fleet ").unwrap());
-        assert!(profile.rename_cycle_group(0, "  Main  Fleet  ").unwrap());
-        assert_eq!(profile.cycle_groups[0].name, "Main  Fleet");
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list,
-            vec![CycleSlot::Eve("Alice".into())]
-        );
-        assert!(profile.rename_cycle_group(99, "Lost").is_err());
-        for bad in ["Main  Fleet", "MAIN  FLEET", "", " ", " Padded", "Padded "] {
-            profile.cycle_groups[1].name = bad.into();
-            let error = profile.validate_cycle_group_names().unwrap_err();
-            assert!(error.contains("Mining"));
-            assert!(error.contains(bad));
-        }
-    }
-
-    #[test]
-    fn cycle_group_names_protect_existing_files_and_allow_reuse_across_profiles() {
-        use super::{Config, CycleGroup, Profile};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut config = Config::default();
-        config
-            .profiles
-            .push(Profile::default_with_name("Other".into(), String::new()));
-        config.save_to(&path).unwrap(); // Both profiles may contain Default.
-        config.profiles[1]
-            .cycle_groups
-            .push(CycleGroup::default_group());
-        let bytes = serde_json::to_vec_pretty(&config).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        let loaded = Config::load_from(&path).unwrap();
-        assert!(loaded.validate_cycle_group_names().is_err());
-        assert!(loaded.save_to(&path).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert!(Config::read_from(&path).is_ok());
-    }
-
-    #[test]
-    fn cycle_group_unused_names_respect_normalized_collisions() {
-        use super::{CycleGroup, Profile};
-        let profile = Profile {
-            cycle_groups: [
-                "new group",
-                " New Group 2 ",
-                "Fleet (Copy)",
-                "FLEET (COPY) 2",
-                "Fleet (Copy) 4",
-            ]
-            .into_iter()
-            .map(|name| CycleGroup {
-                name: name.into(),
-                ..CycleGroup::default_group()
-            })
-            .collect(),
-            ..Profile::default()
-        };
-        assert_eq!(
-            profile.unused_cycle_group_name(" New Group "),
-            "New Group 3"
-        );
-        assert_eq!(
-            profile.unused_cycle_group_name("Fleet (Copy)"),
-            "Fleet (Copy) 3"
-        );
-        assert_eq!(profile.unused_cycle_group_name("Other"), "Other");
-    }
-
-    #[test]
-    fn load_errors_preserve_existing_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        for bytes in [b"{broken".as_slice(), &[0xff, 0xfe]] {
-            std::fs::write(&path, bytes).unwrap();
-            assert!(super::Config::load_from(&path).is_err());
-            assert!(super::Config::read_from(&path).is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        }
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        let marker = path.join("marker");
-        std::fs::write(&marker, b"keep").unwrap();
-        assert!(super::Config::load_from(&path).is_err());
-        assert_eq!(std::fs::read(marker).unwrap(), b"keep");
-        // A non-directory parent is an inspection error, not first-run absence.
-        let parent = dir.path().join("file");
-        std::fs::write(&parent, b"keep").unwrap();
-        assert!(super::Config::load_from(&parent.join("config.json")).is_err());
-        assert_eq!(std::fs::read(parent).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn read_missing_config_does_not_initialize_defaults() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested/config.json");
-        assert!(super::Config::read_from(&path).is_err());
-        assert!(!path.parent().unwrap().exists());
-        super::Config::load_from(&path).unwrap();
-        assert!(super::Config::read_from(&path).is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn load_does_not_replace_a_dangling_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::os::unix::fs::symlink("missing.json", &path).unwrap();
-        assert!(super::Config::load_from(&path).is_err());
-        assert_eq!(
-            std::fs::read_link(&path).unwrap(),
-            std::path::Path::new("missing.json")
-        );
-        assert!(!dir.path().join("missing.json").exists());
-    }
-
-    use super::*;
-    use crate::common::types::CharacterSettings;
-
-    fn test_custom_rule(alias: &str) -> CustomWindowRule {
-        CustomWindowRule {
-            title_pattern: Some(alias.to_string()),
-            class_pattern: None,
-            alias: alias.to_string(),
-            default_width: default_thumbnail_width(),
-            default_height: default_thumbnail_height(),
-            limit: false,
-            active_border_color: None,
-            inactive_border_color: None,
-            active_border_size: None,
-            inactive_border_size: None,
-            text_color: None,
-            text_size: None,
-            text_x: None,
-            text_y: None,
-            preview_mode: None,
-            exempt_from_minimize: false,
-            override_render_preview: None,
-            hotkey: None,
-        }
-    }
-
-    fn config_with_profile_names(names: &[&str]) -> Config {
-        let mut config = Config::default();
-        let template = config.profiles[0].clone();
-        config.profiles = names
-            .iter()
-            .map(|name| {
-                let mut profile = template.clone();
-                profile.profile_name = (*name).to_string();
-                profile
-            })
-            .collect();
-        if let Some(name) = names.first() {
-            config.global.selected_profile = (*name).to_string();
-        }
-        config
-    }
-
-    #[test]
-    fn test_profile_default_with_name() {
-        let profile =
-            Profile::default_with_name("Test Profile".to_string(), "A test profile".to_string());
-
-        assert_eq!(profile.profile_name, "Test Profile");
-        assert_eq!(profile.profile_description, "A test profile");
-        assert_eq!(
-            profile.thumbnail_opacity,
-            crate::common::constants::defaults::thumbnail::OPACITY_PERCENT
-        );
-        assert_eq!(
-            profile.thumbnail_active_border_size,
-            crate::common::constants::defaults::border::SIZE
-        );
-        assert!(profile.character_thumbnails.is_empty());
-        assert!(profile.custom_source_thumbnails.is_empty());
-    }
-
-    #[test]
-    fn profile_name_validation_returns_trimmed_name() {
-        let config = config_with_profile_names(&["Mining"]);
-
-        assert_eq!(
-            config.validate_profile_name(None, "  PvP  "),
-            Ok("PvP".to_string())
-        );
-    }
-
-    #[test]
-    fn profile_name_validation_rejects_empty_names() {
-        let config = Config::default();
-
-        for candidate in ["", " \t\n"] {
-            assert_eq!(
-                config.validate_profile_name(None, candidate),
-                Err("Profile name cannot be empty".to_string())
-            );
-        }
-    }
-
-    #[test]
-    fn profile_name_validation_rejects_case_insensitive_trimmed_duplicates() {
-        let config = config_with_profile_names(&["Mining"]);
-
-        for candidate in [" mining ", "MINING"] {
-            assert_eq!(
-                config.validate_profile_name(None, candidate),
-                Err(format!(
-                    "Another profile already uses '{}'",
-                    candidate.trim()
-                ))
-            );
-        }
-    }
-
-    #[test]
-    fn profile_name_validation_excludes_profile_being_edited() {
-        let config = config_with_profile_names(&["Mining", "PvP"]);
-
-        assert_eq!(
-            config.validate_profile_name(Some(0), " MINING "),
-            Ok("MINING".to_string())
-        );
-        assert_eq!(
-            config.validate_profile_name(Some(0), "pvp"),
-            Err("Another profile already uses 'pvp'".to_string())
-        );
-    }
-
-    #[test]
-    fn profile_names_validation_rejects_noncanonical_names() {
-        let blank = config_with_profile_names(&[" \t"]);
-        assert_eq!(
-            blank.validate_profile_names(),
-            Err("Profile name cannot be empty".to_string())
-        );
-
-        let padded = config_with_profile_names(&[" Mining "]);
-        assert_eq!(
-            padded.validate_profile_names(),
-            Err("Profile name 'Mining' has leading or trailing whitespace".to_string())
-        );
-    }
-
-    #[test]
-    fn profile_names_validation_rejects_case_insensitive_duplicates() {
-        let config = config_with_profile_names(&["Mining", "MINING"]);
-
-        assert_eq!(
-            config.validate_profile_names(),
-            Err("Duplicate profile name 'Mining'".to_string())
-        );
-    }
-
-    #[test]
-    fn invalid_profile_names_do_not_replace_saved_config() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let config_path = temp_dir.path().join("config.json");
-        let valid = config_with_profile_names(&["Mining"]);
-        valid.save_to(&config_path).unwrap();
-        let saved = fs::read(&config_path).unwrap();
-
-        let invalid = config_with_profile_names(&["Mining", "MINING"]);
-        assert!(invalid.save_to(&config_path).is_err());
-        assert_eq!(fs::read(&config_path).unwrap(), saved);
-    }
-
-    #[test]
-    fn invalid_profile_names_load_for_repair() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let config_path = temp_dir.path().join("config.json");
-        let invalid = config_with_profile_names(&["Mining", "MINING"]);
-        fs::write(&config_path, serde_json::to_vec_pretty(&invalid).unwrap()).unwrap();
-
-        let loaded = Config::load_from(&config_path).unwrap();
-        assert_eq!(loaded.profiles.len(), 2);
-        assert_eq!(
-            loaded.validate_profile_names(),
-            Err("Duplicate profile name 'Mining'".to_string())
-        );
-    }
-
-    #[test]
-    fn custom_source_alias_validation_allows_eve_name_collision() {
-        let mut profile = Profile::default();
-        profile.character_thumbnails.insert(
-            "h0ly lag".to_string(),
-            CharacterSettings::new(10, 20, 300, 200),
-        );
-        profile.custom_windows.push(test_custom_rule("h0ly lag"));
-
-        assert!(profile.validate_custom_source_aliases().is_ok());
-    }
-
-    #[test]
-    fn custom_source_alias_validation_rejects_duplicate_sources_case_insensitively() {
-        let mut profile = Profile::default();
-        profile.custom_windows.push(test_custom_rule("Browser"));
-        profile.custom_windows.push(test_custom_rule(" browser "));
-
-        assert!(profile.validate_custom_source_aliases().is_err());
-    }
-
-    #[test]
-    fn rename_custom_source_alias_migrates_source_state_only() {
-        let mut profile = Profile::default();
-        profile.custom_windows.push(test_custom_rule("Old"));
-        profile
-            .custom_source_thumbnails
-            .insert("Old".to_string(), CharacterSettings::new(10, 20, 300, 200));
-        profile.cycle_groups[0].cycle_list = vec![
-            CycleSlot::Source("Old".to_string()),
-            CycleSlot::Eve("Old".to_string()),
-        ];
-
-        assert_eq!(profile.rename_custom_source_alias(0, "New"), Ok(true));
-
-        assert!(!profile.custom_source_thumbnails.contains_key("Old"));
-        assert!(profile.custom_source_thumbnails.contains_key("New"));
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list,
-            vec![
-                CycleSlot::Source("New".to_string()),
-                CycleSlot::Eve("Old".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn rename_custom_source_alias_migrates_normalized_source_slots() {
-        let mut profile = Profile::default();
-        profile.custom_windows.push(test_custom_rule(" Old "));
-        profile.cycle_groups[0].cycle_list = vec![
-            CycleSlot::Source("old".to_string()),
-            CycleSlot::Eve("old".to_string()),
-        ];
-
-        assert_eq!(profile.rename_custom_source_alias(0, "New"), Ok(true));
-
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list,
-            vec![
-                CycleSlot::Source("New".to_string()),
-                CycleSlot::Eve("old".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn rename_legacy_duplicate_custom_source_copies_shared_settings() {
-        let mut profile = Profile::default();
-        profile.custom_windows.push(test_custom_rule("Old"));
-        profile.custom_windows.push(test_custom_rule("Old"));
-        profile
-            .custom_source_thumbnails
-            .insert("Old".to_string(), CharacterSettings::new(10, 20, 300, 200));
-        profile.cycle_groups[0]
-            .cycle_list
-            .push(CycleSlot::Source("Old".to_string()));
-
-        assert_eq!(profile.rename_custom_source_alias(1, "New"), Ok(true));
-
-        assert!(profile.custom_source_thumbnails.contains_key("Old"));
-        assert_eq!(
-            profile.custom_source_thumbnails.get("New"),
-            profile.custom_source_thumbnails.get("Old")
-        );
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list,
-            vec![CycleSlot::Source("Old".to_string())]
-        );
-    }
-
-    #[test]
-    fn rename_legacy_duplicate_custom_source_finds_shared_settings_case_insensitively() {
-        let mut profile = Profile::default();
-        profile.custom_windows.push(test_custom_rule("Old"));
-        profile.custom_windows.push(test_custom_rule(" old "));
-        profile
-            .custom_source_thumbnails
-            .insert("Old".to_string(), CharacterSettings::new(10, 20, 300, 200));
-
-        assert_eq!(profile.rename_custom_source_alias(1, "New"), Ok(true));
-
-        assert!(profile.custom_source_thumbnails.contains_key("Old"));
-        assert_eq!(
-            profile.custom_source_thumbnails.get("New"),
-            profile.custom_source_thumbnails.get("Old")
-        );
-    }
-
-    #[test]
-    fn remove_custom_source_rule_cleans_source_state_only_when_alias_is_unused() {
-        let mut profile = Profile::default();
-        profile.custom_windows.push(test_custom_rule("Shared"));
-        profile.custom_source_thumbnails.insert(
-            "Shared".to_string(),
-            CharacterSettings::new(10, 20, 300, 200),
-        );
-        profile.cycle_groups[0].cycle_list = vec![
-            CycleSlot::Source("Shared".to_string()),
-            CycleSlot::Eve("Shared".to_string()),
-        ];
-
-        assert!(profile.remove_custom_source_rule(0));
-
-        assert!(!profile.custom_source_thumbnails.contains_key("Shared"));
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list,
-            vec![CycleSlot::Eve("Shared".to_string())]
-        );
-    }
-
-    #[test]
-    fn remove_custom_source_rule_preserves_state_for_remaining_normalized_duplicate() {
-        let mut profile = Profile::default();
-        profile.custom_windows.push(test_custom_rule("Shared"));
-        profile.custom_windows.push(test_custom_rule(" shared "));
-        profile.custom_source_thumbnails.insert(
-            "Shared".to_string(),
-            CharacterSettings::new(10, 20, 300, 200),
-        );
-        profile.cycle_groups[0]
-            .cycle_list
-            .push(CycleSlot::Source("Shared".to_string()));
-
-        assert!(profile.remove_custom_source_rule(0));
-
-        assert!(profile.custom_source_thumbnails.contains_key("Shared"));
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list,
-            vec![CycleSlot::Source("Shared".to_string())]
-        );
-    }
-
-    #[test]
-    fn remove_custom_source_rule_cleans_normalized_settings_when_alias_is_unused() {
-        let mut profile = Profile::default();
-        profile.custom_windows.push(test_custom_rule(" Shared "));
-        profile.custom_source_thumbnails.insert(
-            "shared".to_string(),
-            CharacterSettings::new(10, 20, 300, 200),
-        );
-        profile.cycle_groups[0].cycle_list = vec![
-            CycleSlot::Source("shared".to_string()),
-            CycleSlot::Eve("shared".to_string()),
-        ];
-
-        assert!(profile.remove_custom_source_rule(0));
-
-        assert!(profile.custom_source_thumbnails.is_empty());
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list,
-            vec![CycleSlot::Eve("shared".to_string())]
-        );
-    }
-
-    #[test]
-    fn json_deserialization_preserves_same_name_eve_entries() {
-        let mut config = Config::default();
-        let profile = &mut config.profiles[0];
-        profile.character_thumbnails.insert(
-            "h0ly lag".to_string(),
-            CharacterSettings::new(10, 20, 300, 200),
-        );
-        profile.custom_windows.push(test_custom_rule("h0ly lag"));
-        profile.cycle_groups[0]
-            .cycle_list
-            .push(CycleSlot::Eve("h0ly lag".to_string()));
-
-        let json = serde_json::to_string(&config).unwrap();
-        let deserialized: Config = serde_json::from_str(&json).unwrap();
-        let profile = &deserialized.profiles[0];
-
-        assert!(profile.character_thumbnails.contains_key("h0ly lag"));
-        assert!(profile.custom_source_thumbnails.contains_key("h0ly lag"));
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list,
-            vec![CycleSlot::Eve("h0ly lag".to_string())]
-        );
-    }
-
-    #[test]
-    fn test_config_default() {
-        let config = Config::default();
-
-        assert_eq!(config.profiles.len(), 1);
-        assert_eq!(
-            config.global.selected_profile,
-            crate::common::constants::defaults::behavior::PROFILE_NAME
-        );
-        assert_eq!(
-            config.global.window_width,
-            crate::common::constants::defaults::manager::WINDOW_WIDTH
-        );
-        assert_eq!(
-            config.global.window_height,
-            crate::common::constants::defaults::manager::WINDOW_HEIGHT
-        );
-    }
-
-    #[test]
-    fn test_profile_serialization() {
-        let mut profile = Profile::default_with_name("Test".to_string(), String::new());
-        profile.thumbnail_default_position_enabled = true;
-        profile.thumbnail_default_position = Position::new(321, 654);
-        profile.character_thumbnails.insert(
-            "TestChar".to_string(),
-            CharacterSettings::new(100, 200, 480, 270),
-        );
-
-        let json = serde_json::to_string(&profile).unwrap();
-        let deserialized: Profile = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.profile_name, "Test");
-        assert!(deserialized.thumbnail_default_position_enabled);
-        assert_eq!(
-            deserialized.thumbnail_default_position,
-            Position::new(321, 654)
-        );
-        assert_eq!(deserialized.character_thumbnails.len(), 1);
-        assert!(deserialized.character_thumbnails.contains_key("TestChar"));
-    }
-
-    #[test]
-    fn test_disabled_default_position_retains_coordinates() {
-        let mut profile = Profile::default_with_name("Test".to_string(), String::new());
-        profile.thumbnail_default_position_enabled = false;
-        profile.thumbnail_default_position = Position::new(321, 654);
-
-        let json = serde_json::to_string(&profile).unwrap();
-        let deserialized: Profile = serde_json::from_str(&json).unwrap();
-
-        assert!(!deserialized.thumbnail_default_position_enabled);
-        assert_eq!(
-            deserialized.thumbnail_default_position,
-            Position::new(321, 654)
-        );
-    }
-
-    #[test]
-    fn test_legacy_default_position_option_enables_setting() {
-        let profile = Profile::default_with_name("Legacy Position".to_string(), String::new());
-        let mut json_value = serde_json::to_value(&profile).unwrap();
-
-        if let Some(obj) = json_value.as_object_mut() {
-            obj.remove("thumbnail_default_position_enabled");
-            obj.insert(
-                "thumbnail_default_position".to_string(),
-                serde_json::json!({ "x": 321, "y": 654 }),
-            );
-        }
-
-        let deserialized: Profile = serde_json::from_value(json_value).unwrap();
-        assert!(deserialized.thumbnail_default_position_enabled);
-        assert_eq!(
-            deserialized.thumbnail_default_position,
-            Position::new(321, 654)
-        );
-    }
-
-    #[test]
-    fn test_config_serialization_roundtrip() {
-        let mut config = Config::default();
-        config.profiles[0].character_thumbnails.insert(
-            "Character1".to_string(),
-            CharacterSettings::new(50, 100, 640, 360),
-        );
-
-        let json = serde_json::to_string_pretty(&config).unwrap();
-        let deserialized: Config = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.profiles.len(), config.profiles.len());
-        assert_eq!(
-            deserialized.profiles[0].character_thumbnails.len(),
-            config.profiles[0].character_thumbnails.len()
-        );
-    }
-
-    #[test]
-    fn test_global_settings_defaults() {
-        let settings = GlobalSettings::default();
-
-        assert_eq!(settings.selected_profile, "default");
-        assert_eq!(
-            settings.window_width,
-            crate::common::constants::defaults::manager::WINDOW_WIDTH
-        );
-        assert_eq!(
-            settings.window_height,
-            crate::common::constants::defaults::manager::WINDOW_HEIGHT
-        );
-        assert_eq!(
-            settings.backup_enabled,
-            crate::common::constants::config::backup::ENABLED
-        );
-        assert_eq!(
-            settings.backup_interval_days,
-            crate::common::constants::config::backup::INTERVAL_DAYS
-        );
-        assert_eq!(
-            settings.backup_retention_count,
-            crate::common::constants::config::backup::RETENTION_COUNT
-        );
-        assert!(!settings.minimize_to_tray);
-        assert!(!settings.start_minimized_to_tray);
-    }
-
-    #[test]
-    fn test_profile_behavior_defaults() {
-        let profile = Profile::default_with_name("Test".to_string(), String::new());
-
-        // Test migrated behavior settings are properly defaulted
-        assert_eq!(
-            profile.thumbnail_snap_threshold,
-            crate::common::constants::defaults::behavior::SNAP_THRESHOLD
-        );
-        assert_eq!(
-            profile.thumbnail_preserve_position_on_swap,
-            crate::common::constants::defaults::behavior::PRESERVE_POSITION_ON_SWAP
-        );
-        assert!(!profile.thumbnail_show_logged_out_character_name);
-        assert_eq!(
-            profile.hotkey_logged_out_unidentified_cycle_mode,
-            LoggedOutUnidentifiedCycleMode::SeparateHotkeys
-        );
-        assert!(
-            profile
-                .hotkey_logged_out_unidentified_cycle_forward
-                .is_none()
-        );
-        assert!(
-            profile
-                .hotkey_logged_out_unidentified_cycle_backward
-                .is_none()
-        );
-        assert_eq!(
-            profile.thumbnail_default_width,
-            crate::common::constants::defaults::thumbnail::WIDTH
-        );
-        assert_eq!(
-            profile.thumbnail_default_height,
-            crate::common::constants::defaults::thumbnail::HEIGHT
-        );
-        assert!(!profile.thumbnail_default_position_enabled);
-        assert_eq!(profile.thumbnail_default_position, Position::default());
-        assert_eq!(
-            profile.client_minimize_on_switch,
-            crate::common::constants::defaults::behavior::MINIMIZE_CLIENTS_ON_SWITCH
-        );
-        assert_eq!(
-            profile.thumbnail_hide_not_focused,
-            crate::common::constants::defaults::behavior::HIDE_WHEN_NO_FOCUS
-        );
-    }
-
-    #[test]
-    fn test_profile_with_hotkeys() {
-        let mut profile = Profile::default_with_name("Hotkey Test".to_string(), String::new());
-        profile.cycle_groups[0].hotkey_forward = Some(crate::config::HotkeyBinding::new(
-            15, false, false, false, false,
-        ));
-        profile.cycle_groups[0].hotkey_backward = Some(crate::config::HotkeyBinding::new(
-            15, false, true, false, false,
-        ));
-
-        assert!(profile.cycle_groups[0].hotkey_forward.is_some());
-        assert!(profile.cycle_groups[0].hotkey_backward.is_some());
-
-        let json = serde_json::to_string(&profile).unwrap();
-        let deserialized: Profile = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(
-            deserialized.cycle_groups[0].hotkey_forward,
-            profile.cycle_groups[0].hotkey_forward
-        );
-        assert_eq!(
-            deserialized.cycle_groups[0].hotkey_backward,
-            profile.cycle_groups[0].hotkey_backward
-        );
-    }
-
-    #[test]
-    fn test_logged_out_unidentified_cycle_mode_serialization() {
-        let mut profile =
-            Profile::default_with_name("Unidentified Test".to_string(), String::new());
-        profile.hotkey_logged_out_unidentified_cycle_mode =
-            LoggedOutUnidentifiedCycleMode::AppendToGroups;
-        profile.hotkey_logged_out_unidentified_cycle_forward = Some(
-            crate::config::HotkeyBinding::new(16, false, false, false, false),
-        );
-        profile.hotkey_logged_out_unidentified_cycle_backward = Some(
-            crate::config::HotkeyBinding::new(17, false, false, false, false),
-        );
-
-        let json = serde_json::to_string(&profile).unwrap();
-        assert!(json.contains("append_to_groups"));
-
-        let deserialized: Profile = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            deserialized.hotkey_logged_out_unidentified_cycle_mode,
-            LoggedOutUnidentifiedCycleMode::AppendToGroups
-        );
-        assert_eq!(
-            deserialized.hotkey_logged_out_unidentified_cycle_forward,
-            profile.hotkey_logged_out_unidentified_cycle_forward
-        );
-        assert_eq!(
-            deserialized.hotkey_logged_out_unidentified_cycle_backward,
-            profile.hotkey_logged_out_unidentified_cycle_backward
-        );
-    }
-
-    #[test]
-    fn test_logged_out_unidentified_cycle_missing_fields_default() {
-        let profile = Profile::default_with_name("Missing Fields".to_string(), String::new());
-        let mut json_value = serde_json::to_value(&profile).unwrap();
-
-        if let Some(obj) = json_value.as_object_mut() {
-            obj.remove("thumbnail_default_position_enabled");
-            obj.remove("thumbnail_default_position");
-            obj.remove("hotkey_logged_out_unidentified_cycle");
-            obj.remove("hotkey_logged_out_unidentified_cycle_mode");
-            obj.remove("hotkey_logged_out_unidentified_cycle_forward");
-            obj.remove("hotkey_logged_out_unidentified_cycle_backward");
-        }
-
-        let deserialized: Profile = serde_json::from_value(json_value).unwrap();
-        assert!(!deserialized.thumbnail_default_position_enabled);
-        assert_eq!(deserialized.thumbnail_default_position, Position::default());
-        assert_eq!(
-            deserialized.hotkey_logged_out_unidentified_cycle_mode,
-            LoggedOutUnidentifiedCycleMode::SeparateHotkeys
-        );
-        assert!(
-            deserialized
-                .hotkey_logged_out_unidentified_cycle_forward
-                .is_none()
-        );
-        assert!(
-            deserialized
-                .hotkey_logged_out_unidentified_cycle_backward
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_profile_cycle_group() {
-        let mut profile = Profile::default_with_name("Cycle Test".to_string(), String::new());
-        // Populate the default group
-        profile.cycle_groups[0].cycle_list = vec![
-            CycleSlot::Eve("Character1".to_string()),
-            CycleSlot::Eve("Character2".to_string()),
-            CycleSlot::Eve("Character3".to_string()),
-        ];
-
-        assert_eq!(profile.cycle_groups[0].cycle_list.len(), 3);
-        assert_eq!(
-            profile.cycle_groups[0].cycle_list[0],
-            CycleSlot::Eve("Character1".to_string())
-        );
-    }
-
-    #[test]
-    fn test_migration_legacy_hotkeys() {
-        // Start with a valid default profile to ensure all required fields are present
-        let default_profile = Profile::default_with_name("Legacy Test".to_string(), String::new());
-        let mut json_value = serde_json::to_value(&default_profile).unwrap();
-
-        // 1. Remove the new `cycle_groups` field to simulate an old config
-        if let Some(obj) = json_value.as_object_mut() {
-            obj.remove("cycle_groups");
-
-            // 2. Inject legacy fields
-            obj.insert(
-                "hotkey_cycle_group".to_string(),
-                serde_json::json!(["A", "B"]),
-            );
-            // We need to match the actual serialization format of HotkeyBinding, or mostly likely just "keys" if that's how it's defined
-            // Based on HotkeyBinding usage elsewhere, it likely serializes to a struct.
-            // Let's create a binding object.
-            // Assuming HotkeyBinding deserialization is robust or standard.
-            // If HotkeyBinding is complex, we can use serde_json::to_value on a real binding.
-            let dummy_binding = crate::config::HotkeyBinding::new(15, false, false, false, false); // Tab key?
-
-            obj.insert(
-                "hotkey_cycle_forward".to_string(),
-                serde_json::to_value(&dummy_binding).unwrap(),
-            );
-            obj.insert(
-                "hotkey_cycle_backward".to_string(),
-                serde_json::to_value(&dummy_binding).unwrap(),
-            );
-        }
-
-        let legacy_json = serde_json::to_string(&json_value).unwrap();
-
-        let profile: Profile =
-            serde_json::from_str(&legacy_json).expect("Failed to deserialize legacy profile");
-
-        // Verify migration
-        assert_eq!(profile.cycle_groups.len(), 1);
-        let group = &profile.cycle_groups[0];
-        assert_eq!(group.name, "Default");
-        assert_eq!(group.cycle_list.len(), 2);
-        assert_eq!(group.cycle_list[0], CycleSlot::Eve("A".to_string()));
-        assert_eq!(group.cycle_list[1], CycleSlot::Eve("B".to_string()));
-        assert!(group.hotkey_forward.is_some());
-        assert!(group.hotkey_backward.is_some());
-    }
-
-    #[test]
-    fn test_filesystem_roundtrip() {
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let config_path = temp_dir.path().join("config.json");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(&config_path, b"{}").expect("Failed to create existing config");
-            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640))
-                .expect("Failed to set config permissions");
-        }
-
-        let mut config = Config::default();
-        config.global.selected_profile = "filesystem_test".to_string();
-
-        // Save to isolated path
-        config
-            .save_to(&config_path)
-            .expect("Failed to save config to temp path");
-        assert!(config_path.exists());
-
-        let saved = fs::read(&config_path).expect("Failed to read saved config");
-        let saved_config: Config =
-            serde_json::from_slice(&saved).expect("Saved config was not complete JSON");
-        assert_eq!(saved_config.global.selected_profile, "filesystem_test");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
-                0o640
-            );
-        }
-
-        assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
-
-        // Load from isolated path
-        let loaded = Config::load_from(&config_path).expect("Failed to load config from temp path");
-        assert_eq!(loaded.global.selected_profile, "filesystem_test");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn save_atomically_replaces_existing_file() {
-        use std::io::{Read, Seek};
-
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let config_path = temp_dir.path().join("config.json");
-
-        let mut old_config = Config::default();
-        old_config.global.selected_profile = "old".to_string();
-        old_config.save_to(&config_path).unwrap();
-        let old_contents = fs::read(&config_path).unwrap();
-        let mut old_handle = fs::File::open(&config_path).unwrap();
-
-        let mut new_config = old_config;
-        new_config.global.selected_profile = "new".to_string();
-        new_config.save_to(&config_path).unwrap();
-
-        old_handle.rewind().unwrap();
-        let mut contents_from_old_handle = Vec::new();
-        old_handle
-            .read_to_end(&mut contents_from_old_handle)
-            .unwrap();
-        assert_eq!(contents_from_old_handle, old_contents);
-
-        let loaded = Config::load_from(&config_path).unwrap();
-        assert_eq!(loaded.global.selected_profile, "new");
-        assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn save_cleans_temporary_file_after_failed_replacement() {
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let config_path = temp_dir.path().join("config.json");
-        fs::create_dir(&config_path).unwrap();
-        fs::write(config_path.join("marker"), b"unchanged").unwrap();
-
-        Config::default()
-            .save_to(&config_path)
-            .expect_err("Replacing a non-empty directory must fail");
-
-        assert_eq!(fs::read(config_path.join("marker")).unwrap(), b"unchanged");
-        assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn test_default_config_creation() {
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let config_path = temp_dir
-            .path()
-            .join("nested")
-            .join("non_existent_config.json");
-
-        assert!(!config_path.exists());
-
-        // Should create default file
-        let loaded = Config::load_from(&config_path).expect("Failed to load/create default config");
-
-        assert!(config_path.exists());
-        assert_eq!(
-            loaded.global.selected_profile,
-            crate::common::constants::defaults::behavior::PROFILE_NAME
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-    }
-    #[test]
-    fn preview_hiding_json_defaults_and_round_trips() {
-        let profile = Profile::default();
-        assert!(!profile.thumbnail_hide_when_single_client);
-        assert!(!profile.thumbnail_hide_active);
-        let mut old = serde_json::to_value(&profile).unwrap();
-        old.as_object_mut()
-            .unwrap()
-            .remove("thumbnail_hide_when_single_client");
-        old.as_object_mut().unwrap().remove("thumbnail_hide_active");
-        let restored: Profile = serde_json::from_value(old.clone()).unwrap();
-        assert!(!restored.thumbnail_hide_when_single_client && !restored.thumbnail_hide_active);
-        for single in [false, true] {
-            for active in [false, true] {
-                let profile = Profile {
-                    thumbnail_hide_when_single_client: single,
-                    thumbnail_hide_active: active,
-                    ..profile.clone()
-                };
-                let json = serde_json::to_value(&profile).unwrap();
-                assert_eq!(json["thumbnail_hide_when_single_client"], single);
-                assert_eq!(json["thumbnail_hide_active"], active);
-                let restored: Profile = serde_json::from_value(json).unwrap();
-                assert_eq!(restored.thumbnail_hide_when_single_client, single);
-                assert_eq!(restored.thumbnail_hide_active, active);
-            }
-        }
-        for key in ["thumbnail_hide_when_single_client", "thumbnail_hide_active"] {
-            let mut invalid = old.clone();
-            invalid[key] = serde_json::json!("true");
-            assert!(serde_json::from_value::<Profile>(invalid).is_err());
-        }
-    }
-}
+mod tests;

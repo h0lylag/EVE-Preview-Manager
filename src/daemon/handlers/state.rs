@@ -19,7 +19,20 @@ pub fn handle_focus_out(ctx: &mut EventContext, event: FocusOutEvent) -> Result<
     Ok(())
 }
 
-pub fn handle_net_wm_state(ctx: &mut EventContext, window: Window, atom: Atom) -> Result<()> {
+/// Follow a change of `_NET_WM_STATE` or `WM_STATE` on a source window.
+pub fn handle_window_state(ctx: &mut EventContext, window: Window, atom: Atom) -> Result<()> {
+    let Some(thumbnail) = ctx.eve_clients.get(&window) else {
+        return Ok(());
+    };
+    if thumbnail.state.is_minimized() {
+        super::window::show_if_restored(ctx, window);
+        return Ok(());
+    }
+    // WM_STATE alone doesn't start it: some window managers also set that to iconic for
+    // windows on another workspace.
+    if atom != ctx.app_ctx.atoms.net_wm_state {
+        return Ok(());
+    }
     if let Some(thumbnail) = ctx.eve_clients.get_mut(&window)
         && let Some(mut state) = ctx
             .app_ctx

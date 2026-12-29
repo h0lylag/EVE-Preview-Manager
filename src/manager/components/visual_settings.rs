@@ -1,5 +1,5 @@
 use super::color_edit;
-use crate::common::constants::manager_ui::*;
+use crate::common::constants::{defaults, manager_ui::*};
 use crate::common::types::{Dimensions, Position};
 use crate::config::profile::Profile;
 use crate::manager::key_capture::{PositionPickResult, start_position_pick};
@@ -48,6 +48,37 @@ impl VisualSettingsState {
             position_pick_cancel_tx: None,
             position_pick_status: None,
         }
+    }
+
+    /// Drop everything that was meant for the previous profile. The font list stays.
+    pub fn cancel_pending(&mut self) {
+        if let Some(cancel_tx) = self.position_pick_cancel_tx.take() {
+            let _ = cancel_tx.send(());
+        }
+        self.clear_position_picker();
+        self.position_pick_status = None;
+        self.show_resize_confirmation = false;
+        self.pending_resize_all = None;
+        self.show_position_apply_confirmation = false;
+        self.pending_position_all = None;
+        // Makes the size sliders read the selected character's size from the new profile.
+        self.last_target = "---".to_string();
+    }
+
+    /// Both confirmations are open and the picker waits for a click.
+    #[cfg(test)]
+    pub(crate) fn pending_for_test() -> (Self, Sender<PositionPickResult>, Receiver<()>) {
+        let mut state = Self::new();
+        state.show_resize_confirmation = true;
+        state.pending_resize_all = Some(Dimensions::new(640, 360));
+        state.show_position_apply_confirmation = true;
+        state.pending_position_all = Some(Position::new(1, 2));
+        state.last_target = "Alice".into();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        state.position_pick_rx = Some(result_rx);
+        state.position_pick_cancel_tx = Some(cancel_tx);
+        (state, result_tx, cancel_rx)
     }
 
     fn is_position_picking(&self) -> bool {
@@ -340,138 +371,13 @@ fn render_size_controls(
             ui.label(egui::RichText::new("Default Thumbnail Size").strong());
             ui.add_space(ITEM_SPACING);
 
-            // Aspect ratio preset definitions
-            let aspect_ratios = [
-                ("16:9", 16.0 / 9.0),
-                ("16:10", 16.0 / 10.0),
-                ("4:3", 4.0 / 3.0),
-                ("21:9", 21.0 / 9.0),
-                ("Custom", 0.0),
-            ];
-
-            // Calculate current aspect ratio and find closest matching preset
-            let current_ratio =
-                profile.thumbnail_default_width as f32 / profile.thumbnail_default_height as f32;
-            let detected_preset = {
-                let mut preset = "Custom";
-                for (name, ratio) in &aspect_ratios[..aspect_ratios.len() - 1] {
-                    if (current_ratio - ratio).abs() < 0.01 {
-                        preset = name;
-                        break;
-                    }
-                }
-                preset
-            };
-
-            // Use egui memory to persist the selected mode
-            let id = ui.make_persistent_id("default_thumbnail_aspect_mode");
-            let mut selected_mode = ui.data_mut(|d| {
-                d.get_temp::<String>(id)
-                    .unwrap_or_else(|| detected_preset.to_string())
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Aspect Ratio:");
-
-                let mut mode_changed = false;
-                egui::ComboBox::from_id_salt("default_thumbnail_aspect_ratio")
-                    .selected_text(&selected_mode)
-                    .show_ui(ui, |ui| {
-                        for (name, ratio) in &aspect_ratios {
-                            if ui
-                                .selectable_value(&mut selected_mode, name.to_string(), *name)
-                                .changed()
-                            {
-                                mode_changed = true;
-                                if *ratio > 0.0 {
-                                    // Update height based on width and selected ratio
-                                    profile.thumbnail_default_height =
-                                        (profile.thumbnail_default_width as f32 / ratio).round()
-                                            as u16;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    });
-
-                // Save the selected mode to egui memory
-                if mode_changed {
-                    ui.data_mut(|d| d.insert_temp(id, selected_mode.clone()));
-                }
-            });
-
-            ui.add_space(ITEM_SPACING / 2.0);
-
-            // Width slider (primary control)
-            ui.horizontal(|ui| {
-                ui.label("Width:");
-                if ui
-                    .add(
-                        egui::Slider::new(
-                            &mut profile.thumbnail_default_width,
-                            crate::common::constants::defaults::thumbnail::MIN_WIDTH
-                                ..=crate::common::constants::defaults::thumbnail::MAX_WIDTH,
-                        )
-                        .suffix(" px"),
-                    )
-                    .changed()
-                {
-                    // If not custom, maintain aspect ratio
-                    if selected_mode != "Custom" {
-                        for (name, ratio) in &aspect_ratios[..aspect_ratios.len() - 1] {
-                            if name == &selected_mode.as_str() {
-                                profile.thumbnail_default_height =
-                                    (profile.thumbnail_default_width as f32 / ratio).round() as u16;
-                                break;
-                            }
-                        }
-                    }
-                    changed = true;
-                }
-            });
-
-            // Height slider (locked unless custom)
-            let is_custom = selected_mode == "Custom";
-            ui.horizontal(|ui| {
-                ui.label("Height:");
-
-                if is_custom {
-                    if ui
-                        .add(
-                            egui::Slider::new(
-                                &mut profile.thumbnail_default_height,
-                                crate::common::constants::defaults::thumbnail::MIN_HEIGHT
-                                    ..=crate::common::constants::defaults::thumbnail::MAX_HEIGHT,
-                            )
-                            .suffix(" px"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                } else {
-                    ui.add_enabled(
-                        false,
-                        egui::Slider::new(
-                            &mut profile.thumbnail_default_height,
-                            crate::common::constants::defaults::thumbnail::MIN_HEIGHT
-                                ..=crate::common::constants::defaults::thumbnail::MAX_HEIGHT,
-                        )
-                        .suffix(" px"),
-                    );
-                }
-            });
-
-            // Preview display
-            ui.horizontal(|ui| {
-                ui.weak(format!(
-                    "Preview: {}×{} ({:.2}:1 ratio)",
-                    profile.thumbnail_default_width,
-                    profile.thumbnail_default_height,
-                    profile.thumbnail_default_width as f32
-                        / profile.thumbnail_default_height as f32
-                ));
-            });
+            changed |= super::size_edit::ui(
+                ui,
+                "default_thumbnail_size",
+                &mut profile.thumbnail_default_width,
+                &mut profile.thumbnail_default_height,
+                defaults::thumbnail::SIZE_RANGE,
+            );
 
             ui.add_space(ITEM_SPACING / 2.0);
 
@@ -555,124 +461,14 @@ fn render_size_controls(
                 state.last_target = selected_target.clone();
             }
 
-            // Aspect ratio controls (same as default settings)
-            let aspect_ratios = [
-                ("16:9", 16.0 / 9.0),
-                ("16:10", 16.0 / 10.0),
-                ("4:3", 4.0 / 3.0),
-                ("21:9", 21.0 / 9.0),
-                ("Custom", 0.0),
-            ];
-
-            let current_ratio = state.current_width as f32 / state.current_height as f32;
-            let detected_preset = {
-                let mut preset = "Custom";
-                for (name, ratio) in &aspect_ratios[..aspect_ratios.len() - 1] {
-                    if (current_ratio - ratio).abs() < 0.01 {
-                        preset = name;
-                        break;
-                    }
-                }
-                preset
-            };
-
-            let mode_id = ui.make_persistent_id(format!("resize_aspect_mode_{}", selected_target));
-            let mut aspect_mode = ui.data_mut(|d| {
-                d.get_temp::<String>(mode_id)
-                    .unwrap_or_else(|| detected_preset.to_string())
-            });
-
             ui.add_enabled_ui(is_enabled, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Aspect Ratio:");
-
-                    let mut mode_changed = false;
-                    egui::ComboBox::from_id_salt(format!("resize_aspect_{}", selected_target))
-                        .selected_text(&aspect_mode)
-                        .show_ui(ui, |ui| {
-                            for (name, ratio) in &aspect_ratios {
-                                if ui
-                                    .selectable_value(&mut aspect_mode, name.to_string(), *name)
-                                    .changed()
-                                {
-                                    mode_changed = true;
-                                    if *ratio > 0.0 {
-                                        state.current_height =
-                                            (state.current_width as f32 / ratio).round() as u16;
-                                    }
-                                }
-                            }
-                        });
-
-                    if mode_changed {
-                        ui.data_mut(|d| d.insert_temp(mode_id, aspect_mode.clone()));
-                    }
-                });
-
-                ui.add_space(ITEM_SPACING / 2.0);
-
-                // Width slider
-                ui.horizontal(|ui| {
-                    ui.label("Width:");
-                    if ui
-                        .add(
-                            egui::Slider::new(
-                                &mut state.current_width,
-                                crate::common::constants::defaults::thumbnail::MIN_WIDTH
-                                    ..=crate::common::constants::defaults::thumbnail::MAX_WIDTH,
-                            )
-                            .suffix(" px"),
-                        )
-                        .changed()
-                    {
-                        // Maintain aspect ratio if not custom
-                        if aspect_mode != "Custom" {
-                            for (name, ratio) in &aspect_ratios[..aspect_ratios.len() - 1] {
-                                if name == &aspect_mode.as_str() {
-                                    state.current_height =
-                                        (state.current_width as f32 / ratio).round() as u16;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
-
-                // Height slider
-                let is_custom = aspect_mode == "Custom";
-                ui.horizontal(|ui| {
-                    ui.label("Height:");
-
-                    if is_custom {
-                        ui.add(
-                            egui::Slider::new(
-                                &mut state.current_height,
-                                crate::common::constants::defaults::thumbnail::MIN_HEIGHT
-                                    ..=crate::common::constants::defaults::thumbnail::MAX_HEIGHT,
-                            )
-                            .suffix(" px"),
-                        );
-                    } else {
-                        ui.add_enabled(
-                            false,
-                            egui::Slider::new(
-                                &mut state.current_height,
-                                crate::common::constants::defaults::thumbnail::MIN_HEIGHT
-                                    ..=crate::common::constants::defaults::thumbnail::MAX_HEIGHT,
-                            )
-                            .suffix(" px"),
-                        );
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    ui.weak(format!(
-                        "Preview: {}×{} ({:.2}:1 ratio)",
-                        state.current_width,
-                        state.current_height,
-                        state.current_width as f32 / state.current_height as f32
-                    ));
-                });
+                super::size_edit::ui(
+                    ui,
+                    ("thumbnail_resize", &selected_target),
+                    &mut state.current_width,
+                    &mut state.current_height,
+                    defaults::thumbnail::SIZE_RANGE,
+                );
 
                 ui.add_space(ITEM_SPACING / 2.0);
 

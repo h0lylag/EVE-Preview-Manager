@@ -4,8 +4,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use eframe::egui;
+
+/// How long the tray may be gone before a window hidden in it is shown. Restarting the desktop's
+/// panel takes the tray away for a moment only.
+const LOST_TRAY_GRACE: Duration = Duration::from_secs(5);
 
 /// The Manager window state owned by the application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +32,8 @@ pub(crate) enum StartupMode {
 pub(crate) enum WindowAction {
     HideToTray,
     ShowAndFocus,
+    /// Nobody asked for the window, so it must not take the focus.
+    Show,
 }
 
 /// Coalesces show requests sent from the tray thread.
@@ -52,6 +59,7 @@ pub(crate) struct WindowConditions {
     pub(crate) start_hidden_enabled: bool,
     pub(crate) tray_ready: bool,
     pub(crate) is_minimized: bool,
+    pub(crate) now: Instant,
 }
 
 /// Owns Manager window state and emits the required eframe viewport commands.
@@ -60,6 +68,10 @@ pub(crate) struct WindowLifecycle {
     state: WindowState,
     startup_mode: StartupMode,
     show_signal: ShowWindowSignal,
+    /// When the tray was first seen gone while the window was hidden in it.
+    tray_lost_at: Option<Instant>,
+    /// The window is shown only because the tray went away, and nobody has used it since.
+    shown_for_lost_tray: bool,
 }
 
 impl WindowLifecycle {
@@ -68,6 +80,8 @@ impl WindowLifecycle {
             state: WindowState::Shown,
             startup_mode,
             show_signal: ShowWindowSignal::default(),
+            tray_lost_at: None,
+            shown_for_lost_tray: false,
         }
     }
 
@@ -75,10 +89,17 @@ impl WindowLifecycle {
         self.show_signal.clone()
     }
 
+    /// Someone clicked or typed in the window, so it stays when a tray appears or returns.
+    pub(crate) fn window_used(&mut self) {
+        self.startup_mode = StartupMode::Show;
+        self.shown_for_lost_tray = false;
+    }
+
     /// Reconcile external requests, configuration, and native window state.
     pub(crate) fn update(&mut self, ctx: &egui::Context, conditions: WindowConditions) {
         if self.show_signal.take() {
             self.startup_mode = StartupMode::Show;
+            self.shown_for_lost_tray = false;
             self.apply(ctx, WindowAction::ShowAndFocus);
             return;
         }
@@ -100,8 +121,21 @@ impl WindowLifecycle {
         }
 
         if !conditions.tray_ready {
+            if self.state == WindowState::HiddenToTray {
+                let lost_at = *self.tray_lost_at.get_or_insert(conditions.now);
+                if conditions.now.duration_since(lost_at) >= LOST_TRAY_GRACE {
+                    tracing::warn!("The system tray is gone; showing the window hidden in it");
+                    self.tray_lost_at = None;
+                    self.shown_for_lost_tray = true;
+                    self.apply(ctx, WindowAction::Show);
+                }
+            }
             return;
         }
+        self.tray_lost_at = None;
+        // GNOME takes the tray away while the screen is locked. Unlocking should not leave the
+        // window open.
+        let hide_again = std::mem::take(&mut self.shown_for_lost_tray);
 
         if self.startup_mode == StartupMode::HideWhenTrayReady {
             self.startup_mode = StartupMode::Show;
@@ -110,7 +144,7 @@ impl WindowLifecycle {
         }
 
         if conditions.minimize_to_tray_enabled
-            && conditions.is_minimized
+            && (conditions.is_minimized || hide_again)
             && self.state == WindowState::Shown
         {
             self.apply(ctx, WindowAction::HideToTray);
@@ -132,6 +166,11 @@ impl WindowLifecycle {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.state = WindowState::RestoringFromTray;
+            }
+            WindowAction::Show => {
+                // Hiding already ended the minimized state, and doing that on X11 asks for focus.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 self.state = WindowState::RestoringFromTray;
             }
         }
@@ -171,7 +210,102 @@ mod tests {
             start_hidden_enabled: false,
             tray_ready: true,
             is_minimized: true,
+            now: Instant::now(),
         }
+    }
+
+    const HIDE: &[egui::ViewportCommand] = &[
+        egui::ViewportCommand::Minimized(false),
+        egui::ViewportCommand::Visible(false),
+    ];
+    const SHOW_WITHOUT_FOCUS: &[egui::ViewportCommand] = &[egui::ViewportCommand::Visible(true)];
+
+    /// Hides a window in the tray, then returns what each step, in seconds since then, queues.
+    fn after_hiding(
+        lifecycle: &mut WindowLifecycle,
+        steps: &[(u64, bool)],
+    ) -> Vec<Vec<egui::ViewportCommand>> {
+        let start = ready_conditions();
+        assert_eq!(root_commands(&run_update(lifecycle, start)), HIDE);
+        let steps = steps.iter().map(|&(seconds, tray_ready)| {
+            let conditions = WindowConditions {
+                tray_ready,
+                is_minimized: false,
+                now: start.now + Duration::from_secs(seconds),
+                ..start
+            };
+            root_commands(&run_update(lifecycle, conditions)).to_vec()
+        });
+        steps.collect()
+    }
+
+    #[test]
+    fn a_window_hidden_in_a_lost_tray_is_shown_until_the_tray_returns() {
+        let mut lifecycle = WindowLifecycle::new(StartupMode::Show);
+        let steps = [
+            (10, false),
+            (14, false),
+            (15, false),
+            (16, false),
+            (60, false),
+            (61, true),
+            (62, true),
+        ];
+        let nothing: &[egui::ViewportCommand] = &[];
+        assert_eq!(
+            after_hiding(&mut lifecycle, &steps),
+            [
+                nothing,
+                nothing,
+                SHOW_WITHOUT_FOCUS,
+                nothing,
+                nothing,
+                HIDE,
+                nothing,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_used_after_the_tray_was_lost_stays_when_it_returns() {
+        let mut lifecycle = WindowLifecycle::new(StartupMode::Show);
+        let shown = after_hiding(&mut lifecycle, &[(0, false), (5, false), (6, false)]);
+        assert_eq!(shown[1], SHOW_WITHOUT_FOCUS);
+        lifecycle.window_used();
+
+        let returned = WindowConditions {
+            is_minimized: false,
+            ..ready_conditions()
+        };
+        assert!(root_commands(&run_update(&mut lifecycle, returned)).is_empty());
+        // Minimizing hides it as before.
+        assert_eq!(
+            root_commands(&run_update(&mut lifecycle, ready_conditions())),
+            HIDE
+        );
+    }
+
+    #[test]
+    fn a_window_used_before_a_late_tray_appears_is_not_hidden_by_the_startup_setting() {
+        let mut lifecycle = WindowLifecycle::new(StartupMode::HideWhenTrayReady);
+        let mut conditions = WindowConditions {
+            start_hidden_enabled: true,
+            tray_ready: false,
+            is_minimized: false,
+            ..ready_conditions()
+        };
+        assert!(root_commands(&run_update(&mut lifecycle, conditions)).is_empty());
+        lifecycle.window_used();
+        conditions.tray_ready = true;
+        assert!(root_commands(&run_update(&mut lifecycle, conditions)).is_empty());
+    }
+
+    #[test]
+    fn short_tray_interruptions_do_not_show_the_window() {
+        let mut lifecycle = WindowLifecycle::new(StartupMode::Show);
+        let steps = [(0, false), (4, false), (4, true), (6, false), (10, false)];
+        let queued = after_hiding(&mut lifecycle, &steps);
+        assert!(queued.iter().all(Vec::is_empty), "{queued:?}");
     }
 
     #[test]

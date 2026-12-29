@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::types::{Dimensions, Position, SourceIdentity};
 use crate::config::DaemonConfig;
 
-/// Spatial state for one thumbnail, shared by Manager/Daemon batch updates.
+/// Spatial state for one thumbnail, reported by the Daemon in batches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ThumbnailSpatialUpdate {
     pub source: SourceIdentity,
@@ -32,14 +32,6 @@ pub enum ConfigMessage {
     /// restarting the daemon and sending a new startup snapshot.
     InitialConfig(Box<DaemonConfig>),
 
-    /// Lightweight spatial deltas for one or more thumbnails.
-    ///
-    /// Used to acknowledge daemon-originated position batches without serializing the full
-    /// configuration. The Daemon applies each update idempotently.
-    ThumbnailMoves {
-        updates: Vec<ThumbnailSpatialUpdate>,
-    },
-
     /// Request a graceful daemon shutdown.
     ///
     /// The daemon should return from its event loop normally so X11 resources
@@ -62,14 +54,16 @@ pub enum DaemonMessage {
     },
     /// Notification that a thumbnail's spatial state was detected or changed by the Daemon.
     ///
-    /// The Manager applies the complete batch to its active profile. When position auto-save
-    /// is enabled, it persists the batch and acknowledges it with `ThumbnailMoves` without
-    /// restarting the daemon.
+    /// The Manager applies the complete batch to its active profile and, when position auto-save
+    /// is enabled, persists it. It never sends positions back: the Daemon owns live geometry, and
+    /// a source identity can't address one preview when several windows share a custom alias.
     PositionsChanged {
         updates: Vec<ThumbnailSpatialUpdate>,
     },
     /// Daemon encountered an error
     Error(String),
+    /// The shortcuts another application holds, sent when they change. Empty once all of them work.
+    RefusedShortcuts(Vec<String>),
     /// Generic status update for the Manager UI
     Status(String),
     RequestProfileSwitch(String),
@@ -123,8 +117,6 @@ mod tests {
 
         let config = DaemonConfig {
             profile,
-            character_thumbnails: HashMap::new(),
-            custom_source_thumbnails: HashMap::new(),
             profile_hotkeys,
             runtime_hidden: false,
         };
@@ -185,25 +177,8 @@ mod tests {
                 Dimensions::new(640, 360),
             ),
         ];
-        let (config_sender, config_receiver) =
-            ipc::channel::<ConfigMessage>().expect("config IPC channel should be created");
         let (status_sender, status_receiver) =
             ipc::channel::<DaemonMessage>().expect("status IPC channel should be created");
-
-        config_sender
-            .send(ConfigMessage::ThumbnailMoves {
-                updates: updates.clone(),
-            })
-            .expect("thumbnail move batch should be sent");
-        let ConfigMessage::ThumbnailMoves {
-            updates: received_config,
-        } = config_receiver
-            .recv()
-            .expect("thumbnail move batch should be received")
-        else {
-            panic!("expected thumbnail move batch");
-        };
-        assert_eq!(received_config, updates);
 
         status_sender
             .send(DaemonMessage::PositionsChanged {
@@ -268,8 +243,6 @@ mod tests {
                         thumbnail_opacity: 73,
                         ..Profile::default()
                     },
-                    character_thumbnails: HashMap::new(),
-                    custom_source_thumbnails: HashMap::new(),
                     profile_hotkeys: HashMap::new(),
                     runtime_hidden: false,
                 };

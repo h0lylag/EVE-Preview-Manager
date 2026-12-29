@@ -7,6 +7,14 @@ use crate::manager::key_capture::{self, CaptureResult, CaptureState};
 use eframe::egui;
 use std::sync::mpsc::Receiver;
 
+/// Which of a cycle group's two hotkeys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupHotkey {
+    Forward,
+    Backward,
+}
+
+/// Groups and rules are named by index, so removing one must cancel a capture for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CaptureTarget {
     ToggleSkip,
@@ -15,6 +23,7 @@ enum CaptureTarget {
     LoggedOutUnidentifiedBackward,
     Profile,
     Character(String),
+    CycleGroup(usize, GroupHotkey),
     CustomRule(usize),
 }
 
@@ -45,7 +54,7 @@ impl HotkeySettingsState {
         state.capture_target = Some(if custom_rule {
             CaptureTarget::CustomRule(0)
         } else {
-            CaptureTarget::Character("GROUP:0:FWD".into())
+            CaptureTarget::CycleGroup(0, GroupHotkey::Forward)
         });
         // Model a completed capture awaiting Accept, without grabbing desktop input.
         state.capture_result = Some(CaptureResult::Captured(crate::config::HotkeyBinding::new(
@@ -120,13 +129,21 @@ impl HotkeySettingsState {
     }
 
     /// Public method for starting EVE character-specific hotkey capture.
-    /// Used by the character/cycle hotkey UI.
     pub fn start_key_capture_for_character(
         &mut self,
         character_name: String,
         backend: crate::config::HotkeyBackendType,
     ) {
         self.start_key_capture(CaptureTarget::Character(character_name), backend);
+    }
+
+    pub fn start_key_capture_for_group(
+        &mut self,
+        group_idx: usize,
+        hotkey: GroupHotkey,
+        backend: crate::config::HotkeyBackendType,
+    ) {
+        self.start_key_capture(CaptureTarget::CycleGroup(group_idx, hotkey), backend);
     }
 
     /// Public method for starting custom rule hotkey capture
@@ -144,6 +161,11 @@ impl HotkeySettingsState {
         } else {
             false
         }
+    }
+
+    pub fn is_capturing_for_group(&self, group_idx: usize, hotkey: GroupHotkey) -> bool {
+        self.show_key_capture_dialog
+            && self.capture_target == Some(CaptureTarget::CycleGroup(group_idx, hotkey))
     }
 
     pub fn is_capturing_custom_rule(&self, rule_idx: usize) -> bool {
@@ -569,6 +591,11 @@ pub fn render_key_capture_modal(
                 }
                 Some(CaptureTarget::Profile) => "Switch to Profile".to_string(),
                 Some(CaptureTarget::Character(ref name)) => format!("Character: {}", name),
+                Some(CaptureTarget::CycleGroup(group_idx, hotkey)) => {
+                    let group = profile.cycle_groups.get(group_idx);
+                    let name = group.map_or("Unknown", |group| group.name.as_str());
+                    format!("Cycle Group: {name} ({hotkey:?})")
+                }
                 Some(CaptureTarget::CustomRule(rule_idx)) => profile
                     .custom_windows
                     .get(rule_idx)
@@ -702,39 +729,20 @@ pub fn render_key_capture_modal(
                                     changed = true;
                                 }
                                 Some(CaptureTarget::Character(ref char_name)) => {
-                                    // Check for special Cycle Group binding protocol
-                                    if char_name.starts_with("GROUP:") {
-                                        // Format: GROUP:<index>:FWD or GROUP:<index>:BWD
-                                        let parts: Vec<&str> = char_name.split(':').collect();
-                                        #[allow(clippy::collapsible_if)]
-                                        if parts.len() == 3 {
-                                            if let Ok(idx) = parts[1].parse::<usize>()
-                                                && idx < profile.cycle_groups.len()
-                                            {
-                                                match parts[2] {
-                                                    "FWD" => {
-                                                        profile.cycle_groups[idx].hotkey_forward =
-                                                            Some(binding_clone);
-                                                        changed = true;
-                                                    }
-                                                    "BWD" => {
-                                                        profile.cycle_groups[idx].hotkey_backward =
-                                                            Some(binding_clone);
-                                                        changed = true;
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        // Standard character hotkey
-                                        profile
-                                            .character_hotkeys
-                                            .insert(char_name.clone(), binding_clone);
+                                    profile
+                                        .character_hotkeys
+                                        .insert(char_name.clone(), binding_clone);
+                                    changed = true;
+                                }
+                                Some(CaptureTarget::CycleGroup(group_idx, hotkey)) => {
+                                    if let Some(group) = profile.cycle_groups.get_mut(group_idx) {
+                                        *match hotkey {
+                                            GroupHotkey::Forward => &mut group.hotkey_forward,
+                                            GroupHotkey::Backward => &mut group.hotkey_backward,
+                                        } = Some(binding_clone);
                                         changed = true;
                                     }
                                 }
-
                                 Some(CaptureTarget::CustomRule(rule_idx)) => {
                                     if let Some(rule) = profile.custom_windows.get_mut(rule_idx) {
                                         rule.hotkey = Some(binding_clone);

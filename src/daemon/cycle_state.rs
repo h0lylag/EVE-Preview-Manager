@@ -4,12 +4,15 @@
 //! follows configured cycle groups. Optional logged-out modes can include remembered
 //! logged-out clients or unidentified login-screen clients.
 
+use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, warn};
 use x11rb::protocol::xproto::Window;
 
 use super::source_registry::SourceRegistry;
 use crate::common::types::SourceIdentity;
+use crate::config::profile::{CycleSlot, LoggedOutUnidentifiedCycleMode, Profile};
+use crate::input::listener::CycleDirection;
 
 /// State for a single cycle group
 #[derive(Debug, Clone)]
@@ -18,53 +21,61 @@ struct GroupState {
     current_index: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CycleDirection {
-    Forward,
-    Backward,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CycleCandidate {
-    Named(SourceIdentity),
-    Unidentified(Window),
-}
-
-pub type CycleActivation = (Window, Option<SourceIdentity>);
-
-/// Whether logged-out EVE clients take part in cycling under their last character.
-/// Never-identified clients are handled separately by the unidentified cycle modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoggedOutCycling {
-    LiveOnly,
-    IncludeRemembered,
-}
-
-impl LoggedOutCycling {
-    /// The identity `window` cycles as: its live identity, or under `IncludeRemembered`
-    /// also a logged-out client's last character.
-    fn identity_of(self, sources: &SourceRegistry, window: Window) -> Option<SourceIdentity> {
+impl CycleDirection {
+    /// The index after `index` in this direction, of `len` that form a circle.
+    fn step(self, index: usize, len: usize) -> usize {
         match self {
-            Self::LiveOnly => sources.live_identity(window),
-            Self::IncludeRemembered => sources.effective_identity(window),
+            Self::Forward => (index + 1) % len,
+            Self::Backward => (index + len - 1) % len,
         }
     }
 
-    /// A logged-out client last logged in as `identity`, when the policy includes them.
-    fn logged_out_window(
-        self,
-        sources: &SourceRegistry,
-        identity: &SourceIdentity,
-    ) -> Option<Window> {
+    /// The index from which a step leads to the first of `len` entries in this direction.
+    fn before_first(self, len: usize) -> usize {
         match self {
-            Self::LiveOnly => None,
-            Self::IncludeRemembered => sources.logged_out_window_for(identity),
+            Self::Forward => len - 1,
+            Self::Backward => 0,
         }
+    }
+}
+
+/// The window to switch to, and the source it is if that is known.
+pub type CycleActivation = (Window, Option<SourceIdentity>);
+
+/// The profile's choices about cycling.
+#[derive(Debug, Clone, Copy)]
+struct CycleOptions {
+    /// Logged-out clients take part as their last character.
+    include_logged_out: bool,
+    /// The clients that never had a character come after the entries of each group.
+    append_unidentified: bool,
+    /// A group starts at its first entry again after another group was used.
+    restart_groups: bool,
+}
+
+impl CycleOptions {
+    /// The source that `window` takes part as.
+    fn identity_of(self, sources: &SourceRegistry, window: Window) -> Option<SourceIdentity> {
+        if self.include_logged_out {
+            sources.effective_identity(window)
+        } else {
+            sources.live_identity(window)
+        }
+    }
+
+    /// The window that takes part as `identity`.
+    fn window_of(self, sources: &SourceRegistry, identity: &SourceIdentity) -> Option<Window> {
+        let logged_out = || sources.logged_out_window_for(identity);
+        sources
+            .window_for_identity(identity)
+            .or_else(|| self.include_logged_out.then(logged_out).flatten())
     }
 }
 
 /// Cycle positions, cursor, and skip state over the registered sources.
 pub struct CycleState {
+    options: CycleOptions,
+
     /// Active cycle groups: group_name -> GroupState
     groups: HashMap<String, GroupState>,
 
@@ -80,35 +91,35 @@ pub struct CycleState {
 }
 
 impl CycleState {
-    pub fn new(cycle_groups: Vec<crate::config::profile::CycleGroup>) -> Self {
-        let mut groups = HashMap::new();
-        for group in cycle_groups {
-            groups.insert(
-                group.name,
-                GroupState {
-                    order: group
-                        .cycle_list
-                        .iter()
-                        .map(|slot| match slot {
-                            crate::config::profile::CycleSlot::Eve(name) => {
-                                SourceIdentity::eve(name.clone())
-                            }
-                            crate::config::profile::CycleSlot::Source(name) => {
-                                SourceIdentity::custom(name.clone())
-                            }
-                        })
-                        .collect(),
-                    current_index: 0,
-                },
-            );
-        }
+    /// Fails if the names of the profile's cycle groups do not tell them apart.
+    pub fn new(profile: &Profile) -> Result<Self> {
+        profile
+            .validate_cycle_group_names()
+            .map_err(anyhow::Error::msg)?;
+        let groups = profile.cycle_groups.iter().map(|group| {
+            let order = group.cycle_list.iter().map(|slot| match slot {
+                CycleSlot::Eve(name) => SourceIdentity::eve(name.clone()),
+                CycleSlot::Source(name) => SourceIdentity::custom(name.clone()),
+            });
+            let state = GroupState {
+                order: order.collect(),
+                current_index: 0,
+            };
+            (group.name.clone(), state)
+        });
 
-        Self {
-            groups,
+        Ok(Self {
+            options: CycleOptions {
+                include_logged_out: profile.hotkey_logged_out_cycle,
+                append_unidentified: profile.hotkey_logged_out_unidentified_cycle_mode
+                    == LoggedOutUnidentifiedCycleMode::AppendToGroups,
+                restart_groups: profile.hotkey_cycle_reset_index,
+            },
+            groups: groups.collect(),
             current_window: None,
             skipped_sources: HashSet::new(),
             last_active_group: None,
-        }
+        })
     }
 
     /// Keep cycle positions valid after `window` left the registry.
@@ -121,26 +132,6 @@ impl CycleState {
         if self.current_window == Some(window) {
             self.current_window = None;
         }
-    }
-
-    fn cycle_candidates(
-        order: &[SourceIdentity],
-        sources: &SourceRegistry,
-        append_unidentified: bool,
-    ) -> Vec<CycleCandidate> {
-        let mut candidates: Vec<CycleCandidate> =
-            order.iter().cloned().map(CycleCandidate::Named).collect();
-
-        if append_unidentified {
-            candidates.extend(
-                sources
-                    .unidentified_logged_out()
-                    .into_iter()
-                    .map(CycleCandidate::Unidentified),
-            );
-        }
-
-        candidates
     }
 
     /// Toggle skip status for a source.
@@ -162,325 +153,128 @@ impl CycleState {
         identity.is_some_and(|identity| self.skipped_sources.contains(identity))
     }
 
-    /// Move to the next source in the specified group (forward cycle hotkey).
-    /// Returns the window and typed identity to activate, or None if no source is active.
-    ///
-    /// # Parameters
-    /// - `group_name`: Name of the cycle group to use
-    /// - `logged_out`: Whether logged-out clients take part under their last character
-    pub fn cycle_forward(
+    /// Move to the next entry of a group that is running and not skipped.
+    pub fn cycle_group(
         &mut self,
         sources: &SourceRegistry,
         group_name: &str,
-        logged_out: LoggedOutCycling,
-        reset_on_switch: bool,
-    ) -> Option<CycleActivation> {
-        self.cycle_group(
-            sources,
-            group_name,
-            logged_out,
-            false,
-            reset_on_switch,
-            CycleDirection::Forward,
-        )
-    }
-
-    /// Move to next configured group entry, then any unidentified logged-out
-    /// clients appended in discovery order.
-    pub fn cycle_forward_with_unidentified(
-        &mut self,
-        sources: &SourceRegistry,
-        group_name: &str,
-        logged_out: LoggedOutCycling,
-        reset_on_switch: bool,
-    ) -> Option<CycleActivation> {
-        self.cycle_group(
-            sources,
-            group_name,
-            logged_out,
-            true,
-            reset_on_switch,
-            CycleDirection::Forward,
-        )
-    }
-
-    /// Move to the previous source in the specified group (backward cycle hotkey).
-    pub fn cycle_backward(
-        &mut self,
-        sources: &SourceRegistry,
-        group_name: &str,
-        logged_out: LoggedOutCycling,
-        reset_on_switch: bool,
-    ) -> Option<CycleActivation> {
-        self.cycle_group(
-            sources,
-            group_name,
-            logged_out,
-            false,
-            reset_on_switch,
-            CycleDirection::Backward,
-        )
-    }
-
-    /// Move to previous configured group entry, including unidentified
-    /// logged-out clients appended after the configured entries.
-    pub fn cycle_backward_with_unidentified(
-        &mut self,
-        sources: &SourceRegistry,
-        group_name: &str,
-        logged_out: LoggedOutCycling,
-        reset_on_switch: bool,
-    ) -> Option<CycleActivation> {
-        self.cycle_group(
-            sources,
-            group_name,
-            logged_out,
-            true,
-            reset_on_switch,
-            CycleDirection::Backward,
-        )
-    }
-
-    fn cycle_group(
-        &mut self,
-        sources: &SourceRegistry,
-        group_name: &str,
-        logged_out: LoggedOutCycling,
-        append_unidentified: bool,
-        reset_on_switch: bool,
         direction: CycleDirection,
     ) -> Option<CycleActivation> {
-        let group_order = match self.groups.get(group_name) {
-            Some(group) => group.order.clone(),
-            None => {
-                warn!(group = group_name, "Cycle group not found");
-                return None;
-            }
+        let Some(group) = self.groups.get_mut(group_name) else {
+            warn!(group = group_name, "Cycle group not found");
+            return None;
         };
-
-        let candidates = Self::cycle_candidates(&group_order, sources, append_unidentified);
-
-        if candidates.is_empty() {
-            if append_unidentified {
-                warn!(
-                    group = group_name,
-                    "Cycle group has no configured entries or unidentified logged-out clients"
-                );
-            } else {
-                warn!(
-                    group = group_name,
-                    "Cycle group order is empty - add sources to this group in settings"
-                );
-            }
+        let appended = if self.options.append_unidentified {
+            sources.unidentified_logged_out()
+        } else {
+            Vec::new()
+        };
+        let len = group.order.len() + appended.len();
+        if len == 0 {
+            warn!(
+                group = group_name,
+                "Cycle group is empty - add sources to this group in settings"
+            );
+            return None;
+        }
+        if sources.is_empty() && !self.options.include_logged_out {
+            warn!("No active windows to cycle");
             return None;
         }
 
-        if sources.is_empty() && logged_out == LoggedOutCycling::LiveOnly {
-            warn!(active_windows = sources.len(), "No active windows to cycle");
-            return None;
-        }
-
-        let group_state = self
-            .groups
-            .get_mut(group_name)
-            .expect("cycle group was checked above");
-
-        if group_state.current_index >= candidates.len() {
-            group_state.current_index = 0;
-        }
-
-        // Appended clients have no named slot for the focus handler to synchronize.
-        // Resolve their current index against the live candidate list before cycling.
-        if let Some(window) = self.current_window
-            && let Some(index) = candidates
-                .iter()
-                .position(|candidate| *candidate == CycleCandidate::Unidentified(window))
+        // The focus handler only knows the group's own entries, so find an appended client here.
+        if let Some(position) = appended
+            .iter()
+            .position(|window| Some(*window) == self.current_window)
         {
-            group_state.current_index = index;
+            group.current_index = group.order.len() + position;
+        } else if group.current_index >= len {
+            group.current_index = 0;
         }
-
-        if reset_on_switch {
-            let group_changed = self.last_active_group.as_deref() != Some(group_name);
-            if group_changed {
-                match direction {
-                    CycleDirection::Forward => {
-                        debug!(
-                            group = group_name,
-                            "Switched to new cycle group with reset enabled - resetting index to prev"
-                        );
-                        group_state.current_index = candidates.len().saturating_sub(1);
-                    }
-                    CycleDirection::Backward => {
-                        debug!(
-                            group = group_name,
-                            "Switched to new cycle group with reset enabled - resetting index to 0"
-                        );
-                        group_state.current_index = 0;
-                    }
-                }
-            }
+        let group_changed = self.last_active_group.as_deref() != Some(group_name);
+        if group_changed && self.options.restart_groups {
+            debug!(group = group_name, "Starting the cycle group again");
+            group.current_index = direction.before_first(len);
         }
         self.last_active_group = Some(group_name.to_string());
 
-        let start_index = group_state.current_index;
-        loop {
-            group_state.current_index = match direction {
-                CycleDirection::Forward => (group_state.current_index + 1) % candidates.len(),
-                CycleDirection::Backward => {
-                    if group_state.current_index == 0 {
-                        candidates.len() - 1
-                    } else {
-                        group_state.current_index - 1
-                    }
-                }
+        for _ in 0..len {
+            let index = direction.step(group.current_index, len);
+            group.current_index = index;
+            let Some(identity) = group.order.get(index) else {
+                let window = appended[index - group.order.len()];
+                debug!(
+                    group = group_name,
+                    window,
+                    index,
+                    ?direction,
+                    "Cycling to unidentified logged-out client"
+                );
+                return Some((window, None));
             };
-
-            match &candidates[group_state.current_index] {
-                CycleCandidate::Named(identity) => {
-                    if self.skipped_sources.contains(identity) {
-                        if group_state.current_index == start_index {
-                            warn!("All active sources in group are skipped");
-                            return None;
-                        }
-                        continue;
-                    }
-
-                    if let Some(window) = sources.window_for_identity(identity) {
-                        debug!(group = group_name, identity = ?identity, index = group_state.current_index, direction = ?direction, "Cycling to active source");
-                        return Some((window, Some(identity.clone())));
-                    }
-
-                    if let Some(window) = logged_out.logged_out_window(sources, identity) {
-                        debug!(group = group_name, identity = ?identity, index = group_state.current_index, window = window, direction = ?direction, "Cycling to logged-out EVE character");
-                        return Some((window, Some(identity.clone())));
-                    }
-                }
-                CycleCandidate::Unidentified(window) => {
-                    debug!(group = group_name, window = window, index = group_state.current_index, direction = ?direction, "Cycling to unidentified logged-out client");
-                    return Some((*window, None));
-                }
+            if self.skipped_sources.contains(identity) {
+                continue;
             }
-
-            if group_state.current_index == start_index {
-                return None;
+            if let Some(window) = self.options.window_of(sources, identity) {
+                debug!(
+                    group = group_name,
+                    ?identity,
+                    window,
+                    index,
+                    ?direction,
+                    "Cycling to source"
+                );
+                return Some((window, Some(identity.clone())));
             }
         }
+        None
     }
 
-    /// Activate specific source by typed identity.
-    /// Returns target window and identity to activate, or None if not active.
-    /// Updates current_index to maintain consistency with cycle state
-    pub fn activate_identity(
-        &mut self,
-        sources: &SourceRegistry,
-        identity: &SourceIdentity,
-        logged_out: LoggedOutCycling,
-    ) -> Option<CycleActivation> {
-        let window = if let Some(window) = sources.window_for_identity(identity) {
-            debug!(identity = ?identity, window = window, "Activating source via direct hotkey");
-            window
-        } else if let Some(window) = logged_out.logged_out_window(sources, identity) {
-            debug!(identity = ?identity, window = window, "Activating logged-out EVE character via direct hotkey");
-            window
-        } else {
-            debug!(identity = ?identity, "Source not active, cannot activate");
-            return None;
-        };
-
-        for group in self.groups.values_mut() {
-            if let Some(index) = group
-                .order
-                .iter()
-                .position(|candidate| candidate == identity)
-            {
-                group.current_index = index;
-            }
-        }
-
-        Some((window, Some(identity.clone())))
-    }
-
-    fn set_current_group_index(&mut self, identity: &SourceIdentity) -> bool {
-        if identity.name.is_empty() {
-            return false;
-        }
-
-        let mut found_in_any_group = false;
-
-        for group in self.groups.values_mut() {
-            if let Some(index) = group
-                .order
-                .iter()
-                .position(|candidate| candidate == identity)
-            {
-                group.current_index = index;
-                found_in_any_group = true;
-            }
-        }
-
-        if found_in_any_group {
-            debug!(identity = ?identity, "Updated current cycle group index");
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn cycle_unidentified_logged_out_forward(
-        &mut self,
-        sources: &SourceRegistry,
-    ) -> Option<CycleActivation> {
-        self.cycle_unidentified_logged_out(sources, CycleDirection::Forward)
-    }
-
-    pub fn cycle_unidentified_logged_out_backward(
-        &mut self,
-        sources: &SourceRegistry,
-    ) -> Option<CycleActivation> {
-        self.cycle_unidentified_logged_out(sources, CycleDirection::Backward)
-    }
-
-    fn cycle_unidentified_logged_out(
-        &mut self,
+    /// Move to the next client that never had a character.
+    pub fn cycle_unidentified(
+        &self,
         sources: &SourceRegistry,
         direction: CycleDirection,
     ) -> Option<CycleActivation> {
         let candidates = sources.unidentified_logged_out();
-
         if candidates.is_empty() {
             warn!("No unidentified logged-out clients to cycle");
             return None;
         }
-
-        let start_pos = if let Some(current_window) = self.current_window {
-            candidates
-                .iter()
-                .position(|window| *window == current_window)
-                .unwrap_or_else(|| match direction {
-                    CycleDirection::Forward => candidates.len().saturating_sub(1),
-                    CycleDirection::Backward => 0,
-                })
-        } else {
-            match direction {
-                CycleDirection::Forward => candidates.len().saturating_sub(1),
-                CycleDirection::Backward => 0,
-            }
-        };
-
-        let next_pos = match direction {
-            CycleDirection::Forward => (start_pos + 1) % candidates.len(),
-            CycleDirection::Backward => {
-                if start_pos == 0 {
-                    candidates.len() - 1
-                } else {
-                    start_pos - 1
-                }
-            }
-        };
-
-        let window = candidates[next_pos];
-        debug!(window = window, direction = ?direction, "Cycling to unidentified logged-out client");
+        let start = candidates
+            .iter()
+            .position(|window| Some(*window) == self.current_window)
+            .unwrap_or_else(|| direction.before_first(candidates.len()));
+        let window = candidates[direction.step(start, candidates.len())];
+        debug!(
+            window,
+            ?direction,
+            "Cycling to unidentified logged-out client"
+        );
         Some((window, None))
+    }
+
+    /// The window of `identity` if it is running. Every group with it goes on from there.
+    fn activate_identity(
+        &mut self,
+        sources: &SourceRegistry,
+        identity: &SourceIdentity,
+    ) -> Option<CycleActivation> {
+        let window = self.options.window_of(sources, identity)?;
+        self.set_current_group_index(identity);
+        Some((window, Some(identity.clone())))
+    }
+
+    /// Make every group with `identity` go on from there, and tell whether there is one.
+    fn set_current_group_index(&mut self, identity: &SourceIdentity) -> bool {
+        let mut found = false;
+        for group in self.groups.values_mut() {
+            if let Some(index) = group.order.iter().position(|entry| entry == identity) {
+                group.current_index = index;
+                found = true;
+            }
+        }
+        found
     }
 
     /// Set current cycle position by exact window ID, with an optional typed identity for
@@ -516,96 +310,53 @@ impl CycleState {
         }
     }
 
-    /// Cycles to the next available source within a specific subgroup.
-    /// Used for shared hotkeys (e.g. F1 bound to multiple sources) to toggle between them.
-    ///
-    /// # Sorting Logic
-    /// 1. Sources present in the Default cycle group are prioritized by that group order.
-    /// 2. Sources outside the Default group are appended in stable name/kind order.
-    pub fn activate_next_in_group(
+    /// Move to the next of the sources that share a shortcut. They take turns in the order of the
+    /// Default group; the ones that are not in it follow by name.
+    pub fn activate_next_of(
         &mut self,
         sources: &SourceRegistry,
-        group: &[SourceIdentity],
-        logged_out: LoggedOutCycling,
+        sharing: &[SourceIdentity],
     ) -> Option<CycleActivation> {
-        // Prefer Default-group order when available, then append remaining shared-hotkey
-        // candidates alphabetically for stable cycling.
-        let mut in_group_indices: Vec<(usize, &SourceIdentity)> = Vec::new();
-        let mut out_of_group: Vec<&SourceIdentity> = Vec::new();
-
-        for identity in group {
-            let in_default = self
-                .groups
-                .get("Default")
-                .and_then(|g| g.order.iter().position(|candidate| candidate == identity));
-
-            if let Some(idx) = in_default {
-                in_group_indices.push((idx, identity));
-            } else {
-                out_of_group.push(identity);
-            }
-        }
-
-        in_group_indices.sort_by_key(|(idx, _)| *idx);
-        out_of_group.sort_by(|left, right| {
-            left.name
-                .cmp(&right.name)
-                .then_with(|| (left.kind as u8).cmp(&(right.kind as u8)))
+        let default_group = self.groups.get("Default");
+        let default_position = |identity: &SourceIdentity| {
+            let order = &default_group?.order;
+            order.iter().position(|entry| entry == identity)
+        };
+        let mut candidates: Vec<&SourceIdentity> = sharing.iter().collect();
+        candidates.sort_by_key(|identity| {
+            (
+                default_position(identity).unwrap_or(usize::MAX),
+                &identity.name,
+                identity.kind as u8,
+            )
         });
 
-        let sorted_candidates: Vec<&SourceIdentity> = in_group_indices
-            .into_iter()
-            .map(|(_, identity)| identity)
-            .chain(out_of_group)
-            .collect();
-
-        if sorted_candidates.is_empty() {
-            debug!("No sources found in hotkey group");
-            return None;
-        }
-
-        // Start from the exact current window when possible, so remembered
-        // logged-out EVE clients cycle from the clicked or focused source.
-        let start_pos = if let Some(curr_win) = self.current_window
-            && let Some(curr_identity) = logged_out.identity_of(sources, curr_win)
-            && let Some(pos) = sorted_candidates
+        // Go on from the current window, or else from the Default group's position.
+        let position = |identity: &SourceIdentity| {
+            candidates
                 .iter()
-                .position(|candidate| **candidate == curr_identity)
-        {
-            pos
-        } else if let Some(default_group) = self.groups.get("Default")
-            && let Some(current_identity) = default_group.order.get(default_group.current_index)
-        {
-            // Fallback to "Default" group index logic if available
-            if let Some(pos) = sorted_candidates
-                .iter()
-                .position(|candidate| *candidate == current_identity)
-            {
-                pos
-            } else {
-                sorted_candidates.len().saturating_sub(1)
-            }
-        } else {
-            sorted_candidates.len().saturating_sub(1)
+                .position(|candidate| *candidate == identity)
         };
+        let start = self
+            .current_window
+            .and_then(|window| self.options.identity_of(sources, window))
+            .and_then(|identity| position(&identity))
+            .or_else(|| {
+                default_group.and_then(|group| position(group.order.get(group.current_index)?))
+            })
+            .unwrap_or(candidates.len().saturating_sub(1));
 
-        for i in 1..=sorted_candidates.len() {
-            let idx = (start_pos + i) % sorted_candidates.len();
-            let identity = sorted_candidates[idx];
-
-            // Respect skipped status
+        for step in 1..=candidates.len() {
+            let identity = candidates[(start + step) % candidates.len()];
             if self.skipped_sources.contains(identity) {
                 continue;
             }
-
-            if let Some((window, identity)) = self.activate_identity(sources, identity, logged_out)
-            {
-                debug!(identity = ?identity, "Activated next in group (advanced)");
-                return Some((window, identity));
+            if let Some(activation) = self.activate_identity(sources, identity) {
+                debug!(?activation, "Activating source via its own shortcut");
+                return Some(activation);
             }
         }
-
-        debug!("No active sources found in extended hotkey group");
+        debug!(?sharing, "No source with this shortcut is active");
         None
     }
 
@@ -622,8 +373,9 @@ impl CycleState {
 
 #[cfg(test)]
 mod tests {
+    use super::CycleDirection::{Backward, Forward};
     use super::*;
-    use crate::config::profile::{CycleGroup, CycleSlot};
+    use crate::config::profile::CycleGroup;
     use crate::daemon::source_registry::TrackedSource;
 
     fn test_group(name: &str, characters: &[&str]) -> crate::config::profile::CycleGroup {
@@ -636,6 +388,14 @@ mod tests {
             hotkey_forward: None,
             hotkey_backward: None,
         }
+    }
+
+    fn cycle_state(cycle_groups: Vec<CycleGroup>) -> CycleState {
+        CycleState::new(&Profile {
+            cycle_groups,
+            ..Profile::default()
+        })
+        .unwrap()
     }
 
     fn mixed_group(name: &str, slots: Vec<CycleSlot>) -> CycleGroup {
@@ -687,13 +447,13 @@ mod tests {
     #[test]
     fn test_cycle_forward_multi_group() {
         let group1 = test_group("G1", &["A", "B"]);
-        let mut state = CycleState::new(vec![group1]);
+        let mut state = cycle_state(vec![group1]);
         let mut sources = SourceRegistry::default();
         add_eve(&mut sources, "A", 100);
         add_eve(&mut sources, "B", 200);
 
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(200, "B")
         );
     }
@@ -703,7 +463,7 @@ mod tests {
         let group1 = test_group("G1", &["A", "B", "C"]);
         let group2 = test_group("G2", &["D", "E"]);
 
-        let mut state = CycleState::new(vec![group1, group2]);
+        let mut state = cycle_state(vec![group1, group2]);
 
         let mut sources = SourceRegistry::default();
         add_eve(&mut sources, "A", 100);
@@ -713,23 +473,24 @@ mod tests {
         add_eve(&mut sources, "E", 500);
 
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(200, "B")
         );
         assert_eq!(
-            state.cycle_forward(&sources, "G2", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G2", Forward),
             eve_activation(500, "E")
         );
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(300, "C")
         );
         assert_eq!(
-            state.cycle_forward(&sources, "G2", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G2", Forward),
             eve_activation(400, "D")
         );
+        state.options.restart_groups = true;
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, true),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(100, "A")
         );
     }
@@ -737,7 +498,8 @@ mod tests {
     #[test]
     fn test_logged_out_click_preserves_clicked_window() {
         let group = test_group("G1", &["A", "B"]);
-        let mut state = CycleState::new(vec![group]);
+        let mut state = cycle_state(vec![group]);
+        state.options.include_logged_out = true;
         let mut sources = SourceRegistry::default();
 
         // Multiple logged-out thumbnails all have an empty live character name,
@@ -753,7 +515,7 @@ mod tests {
         remember(&mut sources, 111, "A");
         remember(&mut sources, 222, "B");
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::IncludeRemembered, false),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(222, "B")
         );
     }
@@ -765,14 +527,14 @@ mod tests {
         add_logged_out(&mut sources, 111);
         add_logged_out(&mut sources, 222);
 
-        assert_eq!(sources.len(), 2);
+        assert_eq!(sources.windows().count(), 2);
         assert_eq!(sources.get(111), Some(&TrackedSource::eve("")));
         assert_eq!(sources.get(222), Some(&TrackedSource::eve("")));
     }
 
     #[test]
     fn test_remove_logged_out_window_removes_exact_source_and_current() {
-        let mut state = CycleState::new(vec![test_group("G1", &["A", "B"])]);
+        let mut state = cycle_state(vec![test_group("G1", &["A", "B"])]);
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
         add_logged_out(&mut sources, 222);
@@ -791,7 +553,8 @@ mod tests {
 
     #[test]
     fn test_cycle_forward_uses_remembered_logged_out_identity() {
-        let mut state = CycleState::new(vec![test_group("G1", &["A", "B"])]);
+        let mut state = cycle_state(vec![test_group("G1", &["A", "B"])]);
+        state.options.include_logged_out = true;
 
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
@@ -801,68 +564,63 @@ mod tests {
         remember(&mut sources, 222, "B");
 
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::IncludeRemembered, false),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(222, "B")
         );
     }
 
     #[test]
     fn test_unidentified_logged_out_window_is_not_cycle_candidate() {
-        let mut state = CycleState::new(vec![test_group("G1", &["A"])]);
+        let mut state = cycle_state(vec![test_group("G1", &["A"])]);
+        state.options.include_logged_out = true;
 
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
 
         assert!(state.set_current_by_window_with_identity(&sources, 111, None));
         assert_eq!(state.get_current_window(), Some(111));
-        assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::IncludeRemembered, false),
-            None
-        );
+        assert_eq!(state.cycle_group(&sources, "G1", Forward), None);
     }
 
     #[test]
     fn test_live_only_cycling_ignores_remembered_logged_out_clients() {
-        let mut state = CycleState::new(vec![test_group("G1", &["A"])]);
+        let mut state = cycle_state(vec![test_group("G1", &["A"])]);
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
         remember(&mut sources, 111, "A");
         let alice = SourceIdentity::eve("A");
 
-        for policy in [
-            LoggedOutCycling::LiveOnly,
-            LoggedOutCycling::IncludeRemembered,
-        ] {
-            let expected =
-                (policy == LoggedOutCycling::IncludeRemembered).then(|| (111, Some(alice.clone())));
-            assert_eq!(state.cycle_forward(&sources, "G1", policy, false), expected);
-            assert_eq!(state.activate_identity(&sources, &alice, policy), expected);
+        for include in [false, true] {
+            state.options.include_logged_out = include;
+            let expected = include.then(|| (111, Some(alice.clone())));
+            assert_eq!(state.cycle_group(&sources, "G1", Forward), expected);
+            assert_eq!(state.activate_identity(&sources, &alice), expected);
         }
     }
 
     #[test]
     fn test_unidentified_logged_out_cycle_uses_discovery_order() {
-        let mut state = CycleState::new(vec![test_group("G1", &[])]);
+        let mut state = cycle_state(vec![test_group("G1", &[])]);
 
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
         add_logged_out(&mut sources, 222);
 
         assert_eq!(
-            state.cycle_unidentified_logged_out_forward(&sources),
+            state.cycle_unidentified(&sources, Forward),
             unidentified_activation(111)
         );
 
         assert!(state.set_current_by_window_with_identity(&sources, 111, None));
         assert_eq!(
-            state.cycle_unidentified_logged_out_forward(&sources),
+            state.cycle_unidentified(&sources, Forward),
             unidentified_activation(222)
         );
     }
 
     #[test]
     fn test_unidentified_logged_out_backward_starts_from_current_source() {
-        let mut state = CycleState::new(vec![test_group("G1", &[])]);
+        let mut state = cycle_state(vec![test_group("G1", &[])]);
 
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
@@ -870,14 +628,14 @@ mod tests {
 
         assert!(state.set_current_by_window_with_identity(&sources, 111, None));
         assert_eq!(
-            state.cycle_unidentified_logged_out_backward(&sources),
+            state.cycle_unidentified(&sources, Backward),
             unidentified_activation(222)
         );
     }
 
     #[test]
     fn test_identified_logged_out_window_is_not_unidentified_candidate() {
-        let mut state = CycleState::new(vec![test_group("G1", &[])]);
+        let state = cycle_state(vec![test_group("G1", &[])]);
 
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
@@ -886,14 +644,14 @@ mod tests {
         remember(&mut sources, 111, "A");
 
         assert_eq!(
-            state.cycle_unidentified_logged_out_forward(&sources),
+            state.cycle_unidentified(&sources, Forward),
             unidentified_activation(222)
         );
     }
 
     #[test]
     fn test_removed_unidentified_window_leaves_discovery_order() {
-        let mut state = CycleState::new(vec![test_group("G1", &[])]);
+        let mut state = cycle_state(vec![test_group("G1", &[])]);
 
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
@@ -901,14 +659,15 @@ mod tests {
         remove(&mut state, &mut sources, 111);
 
         assert_eq!(
-            state.cycle_unidentified_logged_out_forward(&sources),
+            state.cycle_unidentified(&sources, Forward),
             unidentified_activation(222)
         );
     }
 
     #[test]
     fn test_append_mode_cycles_group_entries_then_unidentified_clients() {
-        let mut state = CycleState::new(vec![test_group("G1", &["A", "B"])]);
+        let mut state = cycle_state(vec![test_group("G1", &["A", "B"])]);
+        state.options.append_unidentified = true;
 
         let mut sources = SourceRegistry::default();
         add_eve(&mut sources, "A", 100);
@@ -916,46 +675,37 @@ mod tests {
         add_logged_out(&mut sources, 333);
 
         assert_eq!(
-            state.cycle_forward_with_unidentified(
-                &sources,
-                "G1",
-                LoggedOutCycling::LiveOnly,
-                false
-            ),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(200, "B")
         );
         assert_eq!(
-            state.cycle_forward_with_unidentified(
-                &sources,
-                "G1",
-                LoggedOutCycling::LiveOnly,
-                false
-            ),
+            state.cycle_group(&sources, "G1", Forward),
             unidentified_activation(333)
         );
     }
 
     #[test]
     fn test_unidentified_logged_out_cycle_disabled_preserves_group_behavior() {
-        let mut state = CycleState::new(vec![test_group("G1", &["A", "B"])]);
+        let mut state = cycle_state(vec![test_group("G1", &["A", "B"])]);
         let mut sources = SourceRegistry::default();
         add_eve(&mut sources, "A", 100);
         add_eve(&mut sources, "B", 200);
         add_logged_out(&mut sources, 333);
 
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(200, "B")
         );
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(100, "A")
         );
     }
 
     #[test]
     fn test_shared_hotkey_starts_from_remembered_logged_out_current_window() {
-        let mut state = CycleState::new(vec![test_group("Default", &["A", "B"])]);
+        let mut state = cycle_state(vec![test_group("Default", &["A", "B"])]);
+        state.options.include_logged_out = true;
 
         let mut sources = SourceRegistry::default();
         add_logged_out(&mut sources, 111);
@@ -967,13 +717,12 @@ mod tests {
         assert!(state.set_current_by_window_with_identity(&sources, 111, Some(&identity)));
 
         assert_eq!(
-            state.activate_next_in_group(
+            state.activate_next_of(
                 &sources,
                 &[
                     SourceIdentity::eve("A".to_string()),
                     SourceIdentity::eve("B".to_string())
-                ],
-                LoggedOutCycling::IncludeRemembered
+                ]
             ),
             eve_activation(222, "B")
         );
@@ -981,7 +730,7 @@ mod tests {
 
     #[test]
     fn test_same_name_eve_and_custom_source_are_distinct() {
-        let mut state = CycleState::new(vec![mixed_group(
+        let mut state = cycle_state(vec![mixed_group(
             "G1",
             vec![
                 CycleSlot::Eve("h0ly lag".to_string()),
@@ -994,57 +743,47 @@ mod tests {
         add_source(&mut sources, "h0ly lag", 200);
 
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G1", Forward),
             source_activation(200, "h0ly lag")
         );
         assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "G1", Forward),
             eve_activation(100, "h0ly lag")
         );
     }
 
     #[test]
     fn test_eve_cycle_slot_does_not_match_same_name_custom_source() {
-        let mut state = CycleState::new(vec![test_group("G1", &["h0ly lag"])]);
+        let mut state = cycle_state(vec![test_group("G1", &["h0ly lag"])]);
         let mut sources = SourceRegistry::default();
         add_source(&mut sources, "h0ly lag", 200);
 
-        assert_eq!(
-            state.cycle_forward(&sources, "G1", LoggedOutCycling::LiveOnly, false),
-            None
-        );
+        assert_eq!(state.cycle_group(&sources, "G1", Forward), None);
     }
 
     #[test]
     fn direct_hotkey_after_appended_unidentified_client() {
-        let mut state = CycleState::new(vec![test_group("Default", &["Pilot"])]);
+        let mut state = cycle_state(vec![test_group("Default", &["Pilot"])]);
+        state.options.append_unidentified = true;
         let mut sources = SourceRegistry::default();
         add_eve(&mut sources, "Pilot", 10);
         add_logged_out(&mut sources, 20);
         assert_eq!(
-            state.cycle_forward_with_unidentified(
-                &sources,
-                "Default",
-                LoggedOutCycling::LiveOnly,
-                false
-            ),
+            state.cycle_group(&sources, "Default", Forward),
             unidentified_activation(20)
         );
         state.set_current_by_window_with_identity(&sources, 20, None);
 
         assert_eq!(
-            state.activate_next_in_group(
-                &sources,
-                &[SourceIdentity::eve("Pilot")],
-                LoggedOutCycling::LiveOnly
-            ),
+            state.activate_next_of(&sources, &[SourceIdentity::eve("Pilot")]),
             eve_activation(10, "Pilot")
         );
     }
 
     #[test]
     fn manually_focused_appended_client_sets_forward_and_backward_start() {
-        let mut state = CycleState::new(vec![test_group("Default", &["Pilot"])]);
+        let mut state = cycle_state(vec![test_group("Default", &["Pilot"])]);
+        state.options.append_unidentified = true;
         let mut sources = SourceRegistry::default();
         add_eve(&mut sources, "Pilot", 10);
         add_logged_out(&mut sources, 20);
@@ -1052,40 +791,27 @@ mod tests {
         state.set_current_by_window_with_identity(&sources, 30, None);
 
         assert_eq!(
-            state.cycle_forward_with_unidentified(
-                &sources,
-                "Default",
-                LoggedOutCycling::LiveOnly,
-                false
-            ),
+            state.cycle_group(&sources, "Default", Forward),
             eve_activation(10, "Pilot")
         );
         assert_eq!(
-            state.cycle_backward_with_unidentified(
-                &sources,
-                "Default",
-                LoggedOutCycling::LiveOnly,
-                false
-            ),
+            state.cycle_group(&sources, "Default", Backward),
             unidentified_activation(20)
         );
 
         // Removing an earlier appended client must not leave a stale index.
         remove(&mut state, &mut sources, 20);
         assert_eq!(
-            state.cycle_backward_with_unidentified(
-                &sources,
-                "Default",
-                LoggedOutCycling::LiveOnly,
-                false
-            ),
+            state.cycle_group(&sources, "Default", Backward),
             eve_activation(10, "Pilot")
         );
     }
 
     #[test]
     fn group_reset_takes_precedence_over_focused_appended_client() {
-        let mut state = CycleState::new(vec![test_group("Default", &["Pilot"])]);
+        let mut state = cycle_state(vec![test_group("Default", &["Pilot"])]);
+        state.options.restart_groups = true;
+        state.options.append_unidentified = true;
         let mut sources = SourceRegistry::default();
         add_eve(&mut sources, "Pilot", 10);
         add_logged_out(&mut sources, 20);
@@ -1093,18 +819,13 @@ mod tests {
         state.set_current_by_window_with_identity(&sources, 20, None);
 
         assert_eq!(
-            state.cycle_forward_with_unidentified(
-                &sources,
-                "Default",
-                LoggedOutCycling::LiveOnly,
-                true
-            ),
+            state.cycle_group(&sources, "Default", Forward),
             eve_activation(10, "Pilot")
         );
     }
     #[test]
     fn clearing_focus_retains_cycle_group_positions() {
-        let mut state = CycleState::new(vec![crate::config::profile::CycleGroup {
+        let mut state = cycle_state(vec![crate::config::profile::CycleGroup {
             name: "Default".into(),
             cycle_list: vec![
                 CycleSlot::Eve("Alice".into()),
@@ -1124,7 +845,7 @@ mod tests {
         assert_eq!(state.get_current_window(), None);
         assert_eq!(state.groups["Default"].current_index, index);
         assert_eq!(
-            state.cycle_forward(&sources, "Default", LoggedOutCycling::LiveOnly, false),
+            state.cycle_group(&sources, "Default", Forward),
             Some((30, Some(SourceIdentity::eve("Charlie"))))
         );
     }

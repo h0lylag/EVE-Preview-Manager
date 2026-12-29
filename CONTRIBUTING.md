@@ -18,6 +18,16 @@ Bug reports and feature ideas are always welcome as issues. For a larger feature
    cargo test --locked --all-features
    ```
 
+   Tests that open windows are skipped by these commands. Run them on a private display with `xvfb-run`, which `nix develop` includes, and not on your own desktop:
+
+   ```bash
+   xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -noreset" \
+     env EPM_X11_TESTS=1 \
+     cargo test --locked --all-features -- --ignored --test-threads=1
+   ```
+
+   CI also runs a two-screen test and one of the whole program. Their commands are in [ci.yml](.github/workflows/ci.yml).
+
 4. Open a pull request against the `dev` branch.
 5. Give a quick rundown of what changed, why, and how you tested it. Screenshots or a short recording are especially helpful for visible UI changes.
 
