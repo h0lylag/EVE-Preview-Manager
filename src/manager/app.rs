@@ -222,6 +222,7 @@ impl ManagerApp {
 
             runtime.block_on(async move {
                 let is_flatpak = std::env::var("FLATPAK_ID").is_ok();
+                // True until ksni says otherwise, which it does while it creates the icon.
                 let (tray_online, mut online) = watch::channel(true);
                 let tray = AppTray {
                     state: state_clone,
@@ -232,12 +233,16 @@ impl ManagerApp {
                     online: tray_online,
                 };
 
-                let result = if is_flatpak {
+                if is_flatpak {
                     info!("Running in Flatpak: spawning tray without D-Bus name");
-                    tray.disable_dbus_name(true).spawn().await
-                } else {
-                    tray.spawn().await
-                };
+                }
+                // At login EPM may start before the desktop's tray. ksni then reports the tray as
+                // offline and adds the icon once there is one, instead of giving up.
+                let result = tray
+                    .disable_dbus_name(is_flatpak)
+                    .assume_sni_available(true)
+                    .spawn()
+                    .await;
 
                 match result {
                     Ok(handle) => {
