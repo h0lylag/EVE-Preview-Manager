@@ -107,6 +107,9 @@ pub enum PreviewMode {
 }
 
 impl PreviewMode {
+    /// The color a static preview starts with.
+    pub const DEFAULT_STATIC_COLOR: &str = "#000000";
+
     /// What a static preview is filled with, or `None` for a live one. Black stands in for a
     /// color that isn't complete.
     pub fn static_fill(&self) -> Option<HexColor> {

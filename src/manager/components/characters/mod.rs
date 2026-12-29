@@ -25,6 +25,7 @@ pub struct CachedOverrides {
     pub(crate) active_border_size: Option<u16>,
     pub(crate) inactive_border_size: Option<u16>,
     pub(crate) text_color: Option<String>,
+    pub(crate) static_color: Option<String>,
 }
 
 impl CharactersState {

@@ -1,8 +1,9 @@
-use super::color_edit;
+use super::{color_edit, static_mode};
+use crate::common::types::PreviewMode;
 use crate::config::profile::CustomWindowRule;
 use crate::manager::x11_utils::{WindowInfo, get_running_applications};
 use egui::{ScrollArea, Ui};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 fn edit_source_alias(ui: &mut Ui, id: egui::Id, alias: &str) -> Option<String> {
     let mut draft = ui
@@ -28,6 +29,8 @@ pub struct SourcesTab {
     error_msg: Option<String>,
     // Track expanded rows for editing: index -> expanded
     expanded_rows: HashSet<usize>,
+    /// The last color of a source whose static mode is off, by profile and source name
+    static_colors: HashMap<(String, String), Option<String>>,
 }
 
 impl Default for SourcesTab {
@@ -57,6 +60,7 @@ impl Default for SourcesTab {
             selected_app_idx: None,
             error_msg: None,
             expanded_rows: HashSet::new(),
+            static_colors: HashMap::new(),
         }
     }
 }
@@ -363,43 +367,15 @@ impl SourcesTab {
                                             });
                                         }
 
-                                        // Preview Mode (Static Mode)
-                                        ui.horizontal(|ui| {
-                                            ui.label("Static Mode:");
-                                            let mut is_static = matches!(
-                                                rule.preview_mode,
-                                                Some(
-                                                    crate::common::types::PreviewMode::Static { .. }
-                                                )
-                                            );
-
-                                            if ui.checkbox(&mut is_static, "Enabled").changed() {
-                                                if is_static {
-                                                    // Enable Static Mode (Default to Black)
-                                                    rule.preview_mode = Some(
-                                                        crate::common::types::PreviewMode::Static {
-                                                            color: "#000000".to_string(),
-                                                        },
-                                                    );
-                                                } else {
-                                                    // Disable Static Mode (Revert to Live/None)
-                                                    rule.preview_mode = None;
-                                                }
-                                                changed = true;
-                                            }
-                                        });
-
-                                        // Static Mode Settings (Indented)
-                                        if let Some(crate::common::types::PreviewMode::Static {
-                                            ref mut color,
-                                        }) = rule.preview_mode
-                                        {
-                                            ui.indent("static_mode_details", |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.label("Color:");
-                                                    changed |= color_edit::ui(ui, color);
-                                                });
-                                            });
+                                        let last_color = self
+                                            .static_colors
+                                            .entry((profile.profile_name.clone(), rule.alias.clone()))
+                                            .or_default();
+                                        let mut mode = rule.preview_mode.clone().unwrap_or_default();
+                                        if static_mode::ui(ui, &mut mode, last_color) {
+                                            rule.preview_mode =
+                                                (mode != PreviewMode::Live).then_some(mode);
+                                            changed = true;
                                         }
 
                                         // Minimize Exemption
