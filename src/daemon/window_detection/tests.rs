@@ -76,7 +76,7 @@ fn clients_are_found_before_a_window_manager_lists_any() {
             .unwrap();
         let src = window(ctx, "EVE - Alice", "eve");
         with_sources(ctx, |events, _| {
-            super::scan_eve_windows(events).unwrap();
+            super::scan_eve_windows(events, &HashMap::new()).unwrap();
             assert_eq!(events.eve_clients.keys().collect::<Vec<_>>(), [&src]);
         });
     });
@@ -2685,7 +2685,7 @@ fn visibility_new_and_recreated_previews_never_map_while_blocked() {
                                 .unwrap()
                                 .check()
                                 .unwrap();
-                            super::scan_eve_windows(events).unwrap();
+                            super::scan_eve_windows(events, &HashMap::new()).unwrap();
                         } else {
                             handle_event(events, create_event(ctx, src)).unwrap();
                         }
@@ -2978,7 +2978,7 @@ fn single_client_startup_never_maps_sole_eve_preview() {
                         .unwrap();
                     queued_events(ctx);
                     with_config(ctx, hiding_config(single, false), |events, _| {
-                        super::scan_eve_windows(events).unwrap();
+                        super::scan_eve_windows(events, &HashMap::new()).unwrap();
                         assert_eq!(events.sources.eve_client_count(), count);
                         let hidden = single && count == 1;
                         for &source in &sources {
@@ -3447,7 +3447,7 @@ fn preview_hiding_startup_never_maps_focused_framed_or_sole_previews() {
                             .unwrap();
                         queued_events(ctx);
                         with_config(ctx, hiding_config(single, active), |events, _| {
-                            super::scan_eve_windows(events).unwrap();
+                            super::scan_eve_windows(events, &HashMap::new()).unwrap();
                             // The event loop observes focus before handling any event.
                             crate::daemon::activation::reconcile(events, std::time::Instant::now());
                             let hidden = |source: Window| {
@@ -4421,7 +4421,7 @@ fn provisional_startup_reveal_preserves_minimized_rendering() {
                 .check()
                 .unwrap();
             queued_events(ctx);
-            super::scan_eve_windows(events).unwrap();
+            super::scan_eve_windows(events, &HashMap::new()).unwrap();
             assert_visible(ctx, events, active, false);
             assert_visible(ctx, events, minimized, false);
             assert_never_mapped(
@@ -4457,7 +4457,7 @@ fn startup_scan<'a>(ctx: &AppContext<'a>, events: &mut EventContext<'a, '_>, win
         .unwrap()
         .check()
         .unwrap();
-    super::scan_eve_windows(events).unwrap();
+    super::scan_eve_windows(events, &HashMap::new()).unwrap();
 }
 
 /// Collect every spatial update sent to the Manager, then drain the rest.

@@ -229,7 +229,7 @@ fn successful_bootstrap_sends_initial_config_and_marks_daemon_running() {
 
     assert!(matches!(
         config_receiver.recv().unwrap(),
-        ConfigMessage::InitialConfig(_)
+        ConfigMessage::InitialConfig(..)
     ));
     assert_eq!(state.daemon_status, DaemonStatus::Starting);
     assert!(state.ipc_healthy);
@@ -620,6 +620,37 @@ fn discard_keeps_the_daemon_after_saved_moves_and_reverts_unsaved_ones() {
         let expected = if automatic { 777 } else { 10 };
         assert_eq!(layout_x(&state.config), [expected; 2]);
         state.stop_daemon().unwrap();
+    }
+}
+
+#[test]
+fn a_stopped_daemon_hands_its_memory_to_the_next_one_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut state = running_state(&two_profiles(true), &path);
+    let memory = SessionMemory {
+        characters: [(7, "Alice".to_string())].into(),
+        skipped: [SourceIdentity::custom("Browser")].into(),
+    };
+    let (sender, receiver) = mpsc::channel();
+    state.daemon_status_rx = Some(receiver);
+    let moved = vec![spatial(SourceIdentity::eve("Alice"), 88)];
+    let moved = DaemonMessage::PositionsChanged { updates: moved };
+    sender.send(moved).unwrap();
+    let last = DaemonMessage::SessionMemory(memory.clone());
+    sender.send(last).unwrap();
+    drop(sender);
+    state.stop_daemon().unwrap();
+    assert_eq!(layout_x(&state.config), [10; 2]);
+
+    for expected in [memory, SessionMemory::default()] {
+        let (sender, receiver) = ipc_channel::ipc::channel().unwrap();
+        state.ipc_config_tx = Some(sender);
+        state.send_initial_config_to_daemon().unwrap();
+        let ConfigMessage::InitialConfig(_, received) = receiver.recv().unwrap() else {
+            panic!("expected initial configuration");
+        };
+        assert_eq!(received, expected);
     }
 }
 

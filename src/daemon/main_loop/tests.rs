@@ -266,6 +266,99 @@ fn stop_before_initial_config_is_a_clean_exit() {
 
 #[test]
 #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn a_restarted_daemon_knows_a_logged_out_client_and_what_was_skipped() {
+    use x11rb::wrapper::ConnectionExt as _;
+
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let screen = &conn.setup().roots[screen];
+    let atoms = crate::x11::CachedAtoms::new(&conn).unwrap();
+    let window = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        window,
+        screen.root,
+        0,
+        0,
+        300,
+        200,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new(),
+    )
+    .unwrap();
+    let title = |title: &str| {
+        let property = AtomEnum::WM_NAME;
+        conn.change_property8(
+            PropMode::REPLACE,
+            window,
+            property,
+            AtomEnum::STRING,
+            title.as_bytes(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    };
+    title("EVE - Alice");
+    conn.map_window(window).unwrap();
+    let list = atoms.net_client_list;
+    conn.change_property32(
+        PropMode::REPLACE,
+        screen.root,
+        list,
+        AtomEnum::WINDOW,
+        &[window],
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+
+    // Runs a daemon until it is ready, and returns what it found and what it leaves.
+    let run = |memory: SessionMemory| {
+        let (daemon, (config_tx, status_rx)) = launch_daemon();
+        let config = Box::new(DaemonConfig {
+            profile: Profile::default(),
+            profile_hotkeys: HashMap::new(),
+            runtime_hidden: false,
+        });
+        config_tx
+            .send(ConfigMessage::InitialConfig(config, memory))
+            .unwrap();
+        let mut found = Vec::new();
+        loop {
+            match status_rx.recv().unwrap() {
+                DaemonMessage::CharacterDetected { name, .. } => found.push(name),
+                DaemonMessage::Heartbeat => config_tx.send(ConfigMessage::Shutdown).unwrap(),
+                DaemonMessage::SessionMemory(memory) => {
+                    daemon.join().unwrap().unwrap();
+                    return (found, memory);
+                }
+                _ => {}
+            }
+        }
+    };
+    let skipped = std::collections::HashSet::from([SourceIdentity::eve("Bob")]);
+    let expected = SessionMemory {
+        characters: HashMap::from([(window, "Alice".to_string())]),
+        skipped: skipped.clone(),
+    };
+    let (found, memory) = run(SessionMemory {
+        skipped,
+        ..SessionMemory::default()
+    });
+    assert_eq!(found, ["Alice"]);
+    assert_eq!(memory, expected);
+
+    title("EVE");
+    let (found, memory) = run(memory);
+    // Its settings were deleted meanwhile, and a login screen must not bring them back.
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(memory, expected);
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
 fn unidentified_commands_work_in_both_modes() {
     with_x11(|ctx| {
         for mode in [

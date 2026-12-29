@@ -11,7 +11,7 @@ use x11rb::protocol::damage::ConnectionExt as DamageExt;
 use x11rb::protocol::xproto::*;
 
 use crate::common::constants::eve;
-use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage};
+use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage, SessionMemory};
 use crate::common::types::SourceIdentity;
 use crate::config::{DaemonConfig, HotkeyBackendType, HotkeyBinding};
 use crate::input::listener::{
@@ -392,9 +392,16 @@ async fn run_event_loop(
                     }
                     DaemonControlMessage::Config(ConfigMessage::Shutdown) => {
                         info!("Graceful shutdown requested by Manager");
+                        let memory = SessionMemory {
+                            characters: ctx.sources.remembered_characters(),
+                            skipped: ctx.cycle_state.skipped().clone(),
+                        };
+                        if let Err(error) = ctx.status_tx.send(DaemonMessage::SessionMemory(memory)) {
+                            warn!(%error, "Failed to leave the session's state for the next daemon");
+                        }
                         return Ok(());
                     }
-                    DaemonControlMessage::Config(ConfigMessage::InitialConfig(_)) => {
+                    DaemonControlMessage::Config(ConfigMessage::InitialConfig(..)) => {
                         return Err(anyhow::anyhow!(
                             "Received InitialConfig after daemon initialization"
                         ));
@@ -496,8 +503,8 @@ async fn run_connected(
     status_tx: IpcSender<DaemonMessage>,
 ) -> Result<()> {
     debug!("Waiting for initial configuration...");
-    let mut daemon_config = match config_rx.recv() {
-        Ok(ConfigMessage::InitialConfig(config)) => *config,
+    let (mut daemon_config, memory) = match config_rx.recv() {
+        Ok(ConfigMessage::InitialConfig(config, memory)) => (*config, memory),
         // The Manager stops a child it could not configure, or goes away while it starts.
         // Neither is a daemon failure; a message that cannot be decoded is.
         Ok(ConfigMessage::Shutdown) => {
@@ -515,6 +522,7 @@ async fn run_connected(
     debug!("Received initial configuration");
 
     let mut cycle_state = CycleState::new(&daemon_config.profile)?;
+    cycle_state.restore_skipped(memory.skipped);
     let display_config = daemon_config.build_display_config();
     let sigusr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
         .context("Failed to register SIGUSR1 handler")?;
@@ -546,7 +554,7 @@ async fn run_connected(
         font_renderer: &font_renderer,
         display_config: &display_config,
     };
-    super::window_detection::scan_eve_windows(&mut ctx)
+    super::window_detection::scan_eve_windows(&mut ctx, &memory.characters)
         .context("Failed to get initial list of tracked source windows")?;
     initialize_thumbnail_borders(&mut ctx);
 

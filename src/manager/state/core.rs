@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, error, info, warn};
 
 use crate::common::constants::manager_ui::*;
-use crate::common::ipc::{ConfigMessage, DaemonMessage};
+use crate::common::ipc::{ConfigMessage, DaemonMessage, SessionMemory};
 use crate::config::DaemonConfig;
 use crate::config::profile::{Config, Profile};
 use ipc_channel::ipc::IpcSender;
@@ -75,6 +75,9 @@ pub struct SharedState {
     pub(super) applied_config: Option<DaemonConfig>,
     /// Where the previews of each profile are in the file and on the screen.
     pub(super) layouts: Vec<ProfileLayout>,
+
+    /// What the last daemon knew, for the next one.
+    pub(super) session_memory: SessionMemory,
 
     // IPC
     pub ipc_config_tx: Option<IpcSender<ConfigMessage>>,
@@ -213,6 +216,7 @@ impl SharedState {
             should_quit: false,
             last_save_attempt: Instant::now(),
             applied_config: None,
+            session_memory: SessionMemory::default(),
 
             ipc_config_tx: None,
             pending_launch: None,
@@ -243,9 +247,10 @@ impl SharedState {
         };
         let daemon_config = startup_config(&self.config, disk.as_ref())?;
 
-        if let Err(e) = tx.send(ConfigMessage::InitialConfig(Box::new(
-            daemon_config.clone(),
-        ))) {
+        if let Err(e) = tx.send(ConfigMessage::InitialConfig(
+            Box::new(daemon_config.clone()),
+            self.session_memory.clone(),
+        )) {
             error!(error = %e, "Failed to send initial config to daemon");
             return Err(anyhow::anyhow!(
                 "Failed to send initial config to daemon: {}",
@@ -253,6 +258,7 @@ impl SharedState {
             ));
         }
         self.applied_config = Some(daemon_config);
+        self.session_memory = SessionMemory::default();
         if let Some(disk) = &disk {
             self.forget_manual_moves(disk);
         }

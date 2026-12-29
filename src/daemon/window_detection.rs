@@ -8,6 +8,8 @@ use x11rb::protocol::ErrorKind;
 use x11rb::protocol::xproto::*;
 
 use crate::common::constants;
+use std::collections::HashMap;
+
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind};
 use crate::config::profile::CustomWindowRule;
@@ -453,7 +455,11 @@ pub(super) fn discover_without_preview(
 }
 
 /// Find the EVE clients and custom sources that are already open, and create their previews.
-pub(super) fn scan_eve_windows(ctx: &mut EventContext) -> Result<()> {
+/// `characters` is what the previous daemon knew about the clients.
+pub(super) fn scan_eve_windows(
+    ctx: &mut EventContext,
+    characters: &HashMap<Window, String>,
+) -> Result<()> {
     let app_ctx = ctx.app_ctx;
     // NOTE: Use _NET_CLIENT_LIST (EWMH) rather than query_tree(root) to get application
     // window IDs. Under reparenting WMs (e.g. KWin), query_tree(root) returns WM frame
@@ -468,6 +474,9 @@ pub(super) fn scan_eve_windows(ctx: &mut EventContext) -> Result<()> {
             // A rejected identity contradicts an earlier admission, so no preview may use it.
             Ok(Some(identity)) => {
                 if ctx.sources.register(window, identity.tracked_source()) {
+                    if let Some(character) = characters.get(&window) {
+                        ctx.sources.recall(window, character);
+                    }
                     detected.push((window, identity));
                 }
             }
@@ -486,10 +495,12 @@ pub(super) fn scan_eve_windows(ctx: &mut EventContext) -> Result<()> {
                 if let Some(source) = thumbnail.effective_source_identity() {
                     let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
                     let profile = &mut ctx.daemon_config.profile;
-                    if profile.thumbnail_settings(&source).is_none() {
-                        publish_source(ctx, source, position, size);
-                    } else {
+                    if profile.thumbnail_settings(&source).is_some() {
                         profile.update_thumbnail_spatial(&source, position, size);
+                    } else if !identity.name.is_empty() {
+                        // Only a character on the screen is new. One recalled for a login screen
+                        // was deleted in the Manager, or belongs to another profile.
+                        publish_source(ctx, source, position, size);
                     }
                 }
                 ctx.eve_clients.insert(window, thumbnail);
