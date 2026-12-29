@@ -48,6 +48,12 @@ pub struct ProfileDetails {
     pub description: String,
 }
 
+/// A profile's name in the file and the one it is about to be saved under.
+struct Renamed {
+    from: String,
+    to: String,
+}
+
 // Core application state shared between Manager and Tray
 pub struct SharedState {
     pub config: Config,
@@ -273,13 +279,16 @@ impl SharedState {
 
     pub fn save_config(&mut self, mode: SaveMode) -> Result<()> {
         self.persist_config(mode)?;
+        self.report_saved();
+        Ok(())
+    }
 
+    fn report_saved(&mut self) {
         self.config_status_message = Some(StatusMessage {
             text: "Configuration saved successfully".to_string(),
             color: COLOR_SUCCESS,
         });
         info!("Configuration saved to disk");
-        Ok(())
     }
 
     /// Save on a clean exit. Pending setting edits keep the whole implicit save. Otherwise
@@ -369,6 +378,11 @@ impl SharedState {
     /// Persist Manager-owned configuration without sending a daemon command.
     /// Runtime application is handled by explicit daemon restart or narrow IPC deltas.
     pub(super) fn persist_config(&mut self, mode: SaveMode) -> Result<()> {
+        self.persist_renamed(mode, None)
+    }
+
+    /// Like [`Self::persist_config`], for a profile that the file still has under another name.
+    fn persist_renamed(&mut self, mode: SaveMode, renamed: Option<Renamed>) -> Result<()> {
         if let Some(error) = &self.config_load_error {
             anyhow::bail!("{error}");
         }
@@ -385,7 +399,10 @@ impl SharedState {
 
         if mode == SaveMode::Implicit {
             for profile in &mut config_to_save.profiles {
-                let name = &profile.profile_name;
+                let name = match &renamed {
+                    Some(renamed) if renamed.to == profile.profile_name => &renamed.from,
+                    _ => &profile.profile_name,
+                };
                 if !profile.thumbnail_auto_save_position
                     && let Some(disk) = disk_config.profile(name)
                     && let Some(layout) = self.layouts.iter().find(|l| l.profile_name() == name)
@@ -488,8 +505,15 @@ impl SharedState {
     pub fn change_profiles(&mut self, change: ProfileChange) -> bool {
         let previous = self.config.clone();
         let deletes = matches!(change, ProfileChange::Delete(_));
+        let renamed = match &change {
+            ProfileChange::Edit(idx, details) => Some(Renamed {
+                from: previous.profiles[*idx].profile_name.clone(),
+                to: details.name.clone(),
+            }),
+            _ => None,
+        };
         change_profile_list(&mut self.config, change);
-        if let Err(err) = self.save_config(SaveMode::Implicit) {
+        if let Err(err) = self.persist_renamed(SaveMode::Implicit, renamed) {
             error!(error = ?err, "Failed to save config after a profile change");
             // Moves from the running daemon must still reach the profile it was started with.
             self.config = previous;
@@ -499,6 +523,7 @@ impl SharedState {
             });
             return false;
         }
+        self.report_saved();
         self.profile_editors_reload_pending |= deletes;
         self.reload_daemon_config();
         true

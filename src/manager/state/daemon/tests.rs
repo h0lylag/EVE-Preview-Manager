@@ -725,6 +725,25 @@ fn move_both(state: &mut SharedState, x: i16) {
 }
 
 #[test]
+fn renaming_a_profile_saves_no_moves_unless_they_are_saved_automatically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    for (automatic, saved) in [(false, [10; 2]), (true, [777; 2])] {
+        let mut state = running_state(&two_profiles(automatic), &path);
+        move_both(&mut state, 777);
+        let details = crate::manager::state::ProfileDetails {
+            name: "Renamed".to_string(),
+            description: String::new(),
+        };
+        assert!(state.change_profiles(ProfileChange::Edit(0, details)));
+        let file = Config::read_from(&path).unwrap();
+        assert_eq!(file.profiles[0].profile_name, "Renamed");
+        assert_eq!(layout_x(&file), saved);
+        state.stop_daemon().unwrap();
+    }
+}
+
+#[test]
 fn leaving_a_profile_drops_its_moves_unless_they_are_saved_automatically() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
