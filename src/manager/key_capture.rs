@@ -166,7 +166,7 @@ fn capture_position_overlay(cancel_rx: &Receiver<()>) -> Result<PositionPickResu
     )
     .context("Failed to raise position picker overlay")?;
     conn.flush().context("Failed to flush X11 picker overlay")?;
-    info!(
+    debug!(
         keyboard_grabbed,
         width = screen.width_in_pixels,
         height = screen.height_in_pixels,
@@ -381,7 +381,7 @@ fn capture_position_root_grab(cancel_rx: &Receiver<()>) -> Result<PositionPickRe
         .is_some_and(|reply| reply.status == GrabStatus::SUCCESS);
 
     conn.flush().context("Failed to flush X11 picker grabs")?;
-    info!(
+    debug!(
         keyboard_grabbed,
         "Pointer grabbed for preview position picker"
     );
@@ -562,7 +562,7 @@ fn capture_key_x11(
     // This often fixes issues where events aren't delivered immediately after a grab.
     let _ = conn.get_input_focus()?.reply()?;
 
-    info!("Keyboard grabbed for X11 key capture");
+    debug!("Keyboard grabbed for X11 key capture");
 
     let mut state = CaptureState::new();
     let _ = state_tx.send(state.clone());
@@ -697,7 +697,7 @@ fn capture_key_blocking(
         })
         .collect();
 
-    info!(
+    debug!(
         count = devices_and_ids.len(),
         "Starting key capture on all input devices (non-blocking mode)"
     );

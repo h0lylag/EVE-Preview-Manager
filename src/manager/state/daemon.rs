@@ -41,7 +41,7 @@ impl PendingLaunch {
             .name("daemon-connect".into())
             .spawn(move || match server.accept() {
                 Ok((_, channels)) => {
-                    info!("Daemon connected via IPC");
+                    debug!("Daemon connected via IPC");
                     let _ = tx.send(channels);
                 }
                 Err(IpcError::Disconnected) => debug!("Launch ended before the daemon connected"),
@@ -140,7 +140,7 @@ impl SharedState {
     pub fn stop_daemon(&mut self) -> Result<()> {
         if let Some(mut child) = self.daemon.take() {
             let pid = child.id();
-            info!(pid, "Stopping daemon process");
+            debug!(pid, "Stopping daemon process");
 
             let config_tx = self.ipc_config_tx.take();
             let messages = self.daemon_status_rx.take();
@@ -197,7 +197,11 @@ impl SharedState {
                     .context("Failed to wait for daemon after SIGKILL")?
             };
 
-            info!(pid, status = ?status, "Daemon exited");
+            if status.success() {
+                debug!(pid, "Daemon exited");
+            } else {
+                warn!(pid, %status, "The preview daemon did not stop cleanly");
+            }
             if let Some(memory) = messages.and_then(|messages| last_memory(&messages)) {
                 self.session_memory = memory;
             }
@@ -220,7 +224,7 @@ impl SharedState {
             });
             return;
         }
-        info!("Restart requested");
+        debug!("Restart requested");
         self.replace_daemon();
     }
 
@@ -237,7 +241,7 @@ impl SharedState {
     }
 
     pub fn reload_daemon_config(&mut self) {
-        info!("Config reload requested - restarting daemon");
+        info!("Restarting the previews to apply the settings");
         self.restart_daemon();
     }
 
@@ -456,20 +460,20 @@ impl SharedState {
                 }
                 DaemonMessage::CharacterDetected { name, is_custom } => {
                     if is_custom {
-                        info!("Daemon detected custom source: {}", name);
+                        debug!("Daemon detected custom source: {}", name);
                     } else {
-                        info!("Daemon detected character: {}", name);
+                        debug!("Daemon detected character: {}", name);
                     }
                 }
                 // Sent after a shutdown request, when stop_daemon reads it.
                 DaemonMessage::SessionMemory(_) => {}
                 DaemonMessage::RequestProfileSwitch(name) => {
-                    info!("Daemon requested profile switch: {}", name);
+                    debug!("Daemon requested profile switch: {}", name);
                     profile_switch_request = Some(name);
                 }
                 DaemonMessage::Heartbeat => {
                     if self.daemon_status == DaemonStatus::Starting {
-                        info!("Daemon is ready");
+                        info!("Previews are running");
                         self.daemon_status = DaemonStatus::Running;
                     }
                     self.ipc_healthy = true;

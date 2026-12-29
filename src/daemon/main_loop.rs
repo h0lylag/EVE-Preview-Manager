@@ -10,7 +10,6 @@ use x11rb::connection::Connection;
 use x11rb::protocol::damage::ConnectionExt as DamageExt;
 use x11rb::protocol::xproto::*;
 
-use crate::common::constants::eve;
 use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage, SessionMemory};
 use crate::common::types::SourceIdentity;
 use crate::config::{DaemonConfig, HotkeyBackendType, HotkeyBinding};
@@ -239,7 +238,7 @@ fn listen_for_shortcuts(
     let profile = &daemon_config.profile;
     let shortcuts = shortcuts(daemon_config);
     if shortcuts.is_empty() {
-        info!("No hotkeys configured - hotkey support disabled");
+        debug!("No hotkeys configured - hotkey support disabled");
         return receiver;
     }
     match profile.hotkey_backend {
@@ -251,7 +250,7 @@ fn listen_for_shortcuts(
             status_tx.clone(),
         ),
         HotkeyBackendType::Evdev => {
-            info!("Using evdev hotkey backend (requires input group membership)");
+            debug!("Using evdev hotkey backend (requires input group membership)");
             let device = profile.hotkey_input_device.as_deref();
             if let Err(e) = evdev_backend::spawn(sender, shortcuts, device, status_tx) {
                 evdev_backend::print_permission_error();
@@ -391,7 +390,7 @@ async fn run_event_loop(
                         return Ok(());
                     }
                     DaemonControlMessage::Config(ConfigMessage::Shutdown) => {
-                        info!("Graceful shutdown requested by Manager");
+                        debug!("Graceful shutdown requested by Manager");
                         let memory = SessionMemory {
                             characters: ctx.sources.remembered_characters(),
                             skipped: ctx.cycle_state.skipped().clone(),
@@ -508,7 +507,7 @@ async fn run_connected(
         // The Manager stops a child it could not configure, or goes away while it starts.
         // Neither is a daemon failure; a message that cannot be decoded is.
         Ok(ConfigMessage::Shutdown) => {
-            info!("Manager stopped the daemon before sending its configuration");
+            debug!("Manager stopped the daemon before sending its configuration");
             return Ok(());
         }
         Err(ipc_channel::IpcError::Disconnected) => {
@@ -536,7 +535,7 @@ async fn run_connected(
         daemon_config.profile.thumbnail_text_size as f32,
     )
     .context("Failed to initialize font renderer")?;
-    info!(
+    debug!(
         size = daemon_config.profile.thumbnail_text_size,
         font = %daemon_config.profile.thumbnail_text_font,
         "Font renderer initialized"
@@ -567,7 +566,8 @@ fn handle_hotkey(ctx: &mut EventContext<'_, '_>, hotkey: TimestampedCommand) {
     let focused = focused_source(ctx.app_ctx, ctx.eve_clients, ctx.sources);
     // Shortcuts must not fire while the user types in another application, such as Discord.
     if focused.is_none() && ctx.daemon_config.profile.hotkey_require_eve_focus {
-        info!("Hotkey ignored: no tracked source window has the focus");
+        info!("Shortcut ignored: no EVE client or custom source has the focus");
+        debug!(?command, "Ignored shortcut");
         return;
     }
     debug!(?command, "Received hotkey command");
@@ -575,12 +575,6 @@ fn handle_hotkey(ctx: &mut EventContext<'_, '_>, hotkey: TimestampedCommand) {
     let Some((window, identity)) = handle_command(ctx, &command, focused) else {
         return;
     };
-    let display_name = identity
-        .as_ref()
-        .map(|identity| identity.name.as_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(eve::LOGGED_OUT_DISPLAY_NAME);
-    info!(window, source = %display_name, "Activating window via hotkey");
     activation::begin(
         ctx,
         window,
@@ -596,8 +590,7 @@ fn handle_command(
     command: &HotkeyCommand,
     focused: Option<Window>,
 ) -> Option<CycleActivation> {
-    // Commands that do not switch windows return early, so None means that a switch found none.
-    let target = match command {
+    match command {
         HotkeyCommand::CycleGroup { name, direction } => {
             ctx.cycle_state.cycle_group(ctx.sources, name, *direction)
         }
@@ -608,18 +601,18 @@ fn handle_command(
             ctx.cycle_state.activate_next_of(ctx.sources, sharing)
         }
         HotkeyCommand::SwitchProfile(name) => {
-            info!(target_profile = %name, "Requesting profile switch via IPC");
+            debug!(target_profile = %name, "Requesting profile switch via IPC");
             if let Err(e) = ctx
                 .status_tx
                 .send(DaemonMessage::RequestProfileSwitch(name.clone()))
             {
                 error!(error = %e, "Failed to send profile switch request to Manager");
             }
-            return None;
+            None
         }
         HotkeyCommand::ToggleSkip => {
             let Some(window) = activation::current_client(ctx.session_state, focused) else {
-                warn!("Cannot toggle skip: No tracked window focused");
+                warn!("Nothing to skip: no EVE client or custom source has the focus");
                 return None;
             };
             // Remembered identity remains usable even when logged-out cycling is disabled.
@@ -628,11 +621,15 @@ fn handle_command(
                 .effective_identity(window)
                 .filter(|identity| !identity.name.is_empty())
             else {
-                warn!("Cannot toggle skip: Focused window has no source identity");
+                warn!("Nothing to skip: this client has not shown a character yet");
                 return None;
             };
             let is_skipped = ctx.cycle_state.toggle_skip(&identity);
-            info!(identity = ?identity, skipped = is_skipped, "Toggled skip status");
+            if is_skipped {
+                info!("Skipping {} when cycling", identity.name);
+            } else {
+                info!("Including {} when cycling again", identity.name);
+            }
 
             if let Some(thumbnail) = ctx.eve_clients.get_mut(&window) {
                 let focused = thumbnail.state.is_focused();
@@ -642,20 +639,16 @@ fn handle_command(
                     warn!(identity = ?identity, error = %e, "Failed to update border after toggle skip");
                 }
             }
-            return None;
+            None
         }
         HotkeyCommand::TogglePreviews => {
             if let Err(error) = super::handlers::input::cancel_group_drag(ctx, None) {
                 warn!(%error, "Failed to restore group drag before the preview toggle");
             }
             super::handlers::state::toggle_previews(ctx);
-            return None;
+            None
         }
-    };
-    if target.is_none() {
-        warn!("No window to activate via hotkey");
     }
-    target
 }
 
 #[cfg(test)]

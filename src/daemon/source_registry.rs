@@ -115,6 +115,21 @@ impl TrackedSource {
     }
 }
 
+/// The name that log messages use.
+impl std::fmt::Display for TrackedSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Eve(EveSession::LoggedIn(name)) | Self::Custom { alias: name } => {
+                f.write_str(name)
+            }
+            Self::Eve(EveSession::LoggedOut { last: Some(name) }) => {
+                write!(f, "{name} (logged out)")
+            }
+            Self::Eve(EveSession::LoggedOut { last: None }) => f.write_str("a login screen"),
+        }
+    }
+}
+
 #[cfg(test)]
 impl TrackedSource {
     /// A logged-out EVE client that was last logged in as `character`.
@@ -153,7 +168,10 @@ impl SourceRegistry {
     pub fn register(&mut self, window: Window, source: TrackedSource) -> bool {
         match (self.sources.get_mut(&window), source) {
             (None, source) => {
-                info!(source = ?source, window, "Registering source window");
+                match source.kind() {
+                    SourceKind::Eve => info!(window, "Found EVE client: {source}"),
+                    SourceKind::Custom => info!(window, "Found custom source: {source}"),
+                }
                 self.order.push(window);
                 self.sources.insert(window, source);
             }
@@ -192,7 +210,7 @@ impl SourceRegistry {
             self.sources.get_mut(&window)
             && !character.is_empty()
         {
-            info!(window, character, "Remembering the client's last character");
+            info!(window, "The login screen last showed {character}");
             *last = Some(character.to_string());
         }
     }
@@ -208,7 +226,7 @@ impl SourceRegistry {
     /// Forget a destroyed source and its history, returning what it was admitted as.
     pub fn remove(&mut self, window: Window) -> Option<TrackedSource> {
         let removed = self.sources.remove(&window)?;
-        debug!(source = ?removed, window, "Removing source window");
+        info!(window, "Closed: {removed}");
         self.order.retain(|tracked| *tracked != window);
         Some(removed)
     }
@@ -307,8 +325,13 @@ impl SourceRegistry {
 /// Apply a title observation to an admitted EVE client. Changes are logged at info level,
 /// so default logs show which character each window was last tied to.
 fn observe_session(window: Window, session: &mut EveSession, character: String) {
+    let before = session.live().map(str::to_string);
     if session.observe(character) {
-        info!(window, session = ?session, "EVE client session changed");
+        match (before, session.live()) {
+            (Some(before), Some(now)) => info!(window, "{before} changed to {now}"),
+            (Some(before), None) => info!(window, "{before} logged out"),
+            (None, now) => info!(window, "{} logged in", now.unwrap_or_default()),
+        }
     }
 }
 
@@ -333,6 +356,21 @@ mod tests {
                 last: Some("Bob".into())
             }
         );
+    }
+
+    #[test]
+    fn log_names_tell_logged_out_clients_apart() {
+        for (source, name) in [
+            (TrackedSource::eve("Alice"), "Alice"),
+            (
+                TrackedSource::logged_out_after("Alice"),
+                "Alice (logged out)",
+            ),
+            (TrackedSource::eve(""), "a login screen"),
+            (TrackedSource::custom("Browser"), "Browser"),
+        ] {
+            assert_eq!(source.to_string(), name);
+        }
     }
 
     #[test]

@@ -267,7 +267,7 @@ impl ManagerApp {
                 };
 
                 if is_flatpak {
-                    info!("Running in Flatpak: spawning tray without D-Bus name");
+                    debug!("Running in Flatpak: spawning tray without D-Bus name");
                 }
                 // At login EPM may start before the desktop's tray. ksni then reports the tray as
                 // offline and adds the icon once there is one, instead of giving up.
@@ -614,7 +614,7 @@ impl eframe::App for ManagerApp {
         }
 
         self.shutdown_signal.notify_one();
-        info!("Signaled tray thread to shutdown");
+        debug!("Signaled tray thread to shutdown");
 
         info!("Manager exiting");
     }

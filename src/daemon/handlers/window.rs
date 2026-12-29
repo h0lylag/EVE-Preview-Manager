@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::ErrorKind;
@@ -451,7 +451,7 @@ pub fn handle_destroy_notify(ctx: &mut EventContext, event: DestroyNotifyEvent) 
         || super::super::activation::structure_change_affects_focus(ctx, event.window);
 
     if let Some(win) = window_to_remove {
-        info!(
+        debug!(
             destroyed_window = event.window,
             client_window = win,
             "DestroyNotify matched tracked source (direct or parent)"

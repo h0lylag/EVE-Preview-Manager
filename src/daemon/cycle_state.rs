@@ -170,7 +170,7 @@ impl CycleState {
         direction: CycleDirection,
     ) -> Option<CycleActivation> {
         let Some(group) = self.groups.get_mut(group_name) else {
-            warn!(group = group_name, "Cycle group not found");
+            warn!("Nothing to switch to: there is no cycle group {group_name}");
             return None;
         };
         let appended = if self.options.append_unidentified {
@@ -180,14 +180,11 @@ impl CycleState {
         };
         let len = group.order.len() + appended.len();
         if len == 0 {
-            warn!(
-                group = group_name,
-                "Cycle group is empty - add sources to this group in settings"
-            );
+            warn!("Nothing to switch to: the cycle group {group_name} is empty");
             return None;
         }
         if sources.is_empty() && !self.options.include_logged_out {
-            warn!("No active windows to cycle");
+            warn!("Nothing to switch to: no client or custom source is open");
             return None;
         }
 
@@ -222,6 +219,11 @@ impl CycleState {
                 return Some((window, None));
             };
             if self.skipped_sources.contains(identity) {
+                debug!(
+                    group = group_name,
+                    ?identity,
+                    "Passing over a skipped source"
+                );
                 continue;
             }
             if let Some(window) = self.options.window_of(sources, identity) {
@@ -235,7 +237,15 @@ impl CycleState {
                 );
                 return Some((window, Some(identity.clone())));
             }
+            debug!(
+                group = group_name,
+                ?identity,
+                "Passing over a source that is not available"
+            );
         }
+        warn!(
+            "Nothing to switch to: everything in the cycle group {group_name} is closed, logged out or skipped"
+        );
         None
     }
 
@@ -247,7 +257,7 @@ impl CycleState {
     ) -> Option<CycleActivation> {
         let candidates = sources.unidentified_logged_out();
         if candidates.is_empty() {
-            warn!("No unidentified logged-out clients to cycle");
+            warn!("Nothing to switch to: every login screen belongs to a known character");
             return None;
         }
         let start = candidates
@@ -359,6 +369,7 @@ impl CycleState {
         for step in 1..=candidates.len() {
             let identity = candidates[(start + step) % candidates.len()];
             if candidates.len() > 1 && self.skipped_sources.contains(identity) {
+                debug!(?identity, "Passing over a skipped source");
                 continue;
             }
             if let Some(activation) = self.activate_identity(sources, identity) {
@@ -366,7 +377,9 @@ impl CycleState {
                 return Some(activation);
             }
         }
-        debug!(?sharing, "No source with this shortcut is active");
+        let names: Vec<_> = sharing.iter().map(|source| source.name.as_str()).collect();
+        let names = names.join(", ");
+        warn!("Nothing to switch to: {names} closed, logged out or skipped");
         None
     }
 

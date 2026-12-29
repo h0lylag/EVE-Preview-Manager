@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use anyhow::{Context, Result};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 use x11rb::NONE;
 use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
@@ -500,7 +500,7 @@ impl<'a> ThumbnailRenderer<'a> {
             .render_free_picture(old_picture)
             .with_context(|| format!("Failed to free old source picture for '{character_name}'"))?
             .ignore_error();
-        info!(
+        debug!(
             character = %character_name,
             window = self.src,
             old_capture_window,
@@ -714,7 +714,7 @@ impl<'a> ThumbnailRenderer<'a> {
     ) -> Result<Picture> {
         // Determine source format based on the depth of the window read
         let src_format = if capture_depth == 32 {
-            info!(character = %character_name, depth = capture_depth, format = "ARGB32", "Using ARGB format for source window");
+            debug!(character = %character_name, depth = capture_depth, format = "ARGB32", "Using ARGB format for source window");
             ctx.formats.argb
         } else {
             // Default to RGB (usually 24-bit)
@@ -889,7 +889,7 @@ impl<'a> ThumbnailRenderer<'a> {
         // Find the existing parent and the window to read (handles already-running windowed clients)
         let ancestry = query_ancestry(ctx.conn, src, src_depth);
         if let Some(parent) = ancestry.parent {
-            info!(
+            debug!(
                 window = src,
                 parent,
                 capture_window = ancestry.capture,

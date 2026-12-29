@@ -5,14 +5,14 @@ use tracing::debug;
 use x11rb::protocol::xproto::*;
 
 /// Every focus event is a hint to query current ownership, including grab and pointer events.
-#[tracing::instrument(skip(ctx), fields(window = event.event))]
+#[tracing::instrument(level = "debug", skip(ctx), fields(window = event.event))]
 pub fn handle_focus_in(ctx: &mut EventContext, event: FocusInEvent) -> Result<()> {
     debug!(window = event.event, mode = ?event.mode, detail = ?event.detail, "FocusIn received");
     super::super::activation::reconcile(ctx, std::time::Instant::now());
     Ok(())
 }
 
-#[tracing::instrument(skip(ctx), fields(window = event.event))]
+#[tracing::instrument(level = "debug", skip(ctx), fields(window = event.event))]
 pub fn handle_focus_out(ctx: &mut EventContext, event: FocusOutEvent) -> Result<()> {
     debug!(window = event.event, mode = ?event.mode, detail = ?event.detail, "FocusOut received");
     super::super::activation::reconcile(ctx, std::time::Instant::now());
@@ -116,10 +116,8 @@ pub(in crate::daemon) fn reconcile_previews(ctx: &mut EventContext) {
 
 pub fn toggle_previews(ctx: &mut EventContext) {
     ctx.daemon_config.runtime_hidden = !ctx.daemon_config.runtime_hidden;
-    tracing::info!(
-        hidden = ctx.daemon_config.runtime_hidden,
-        "Toggled previews visibility"
-    );
+    let hidden = ctx.daemon_config.runtime_hidden;
+    tracing::info!("Previews {}", if hidden { "hidden" } else { "shown again" });
     reconcile_previews(ctx);
 }
 

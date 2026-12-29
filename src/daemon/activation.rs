@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, Window};
 
@@ -28,13 +28,18 @@ pub(super) enum ActivationOrigin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivationOutcome {
     Confirmed,
-    Cancelled(&'static str),
+    TargetClosed,
+    TimedOut,
+    /// The focus went to a window that is neither the target nor the one the user came from.
+    WentElsewhere,
 }
 
 #[derive(Debug)]
 struct PendingActivation {
     generation: u64,
     target: Window,
+    /// For the log, which may have to name a target that is gone.
+    name: String,
     origin: Option<FocusObservation>,
     requested_at: Instant,
     deadline: Instant,
@@ -69,6 +74,7 @@ impl FocusRuntime {
     fn request(
         &mut self,
         target: Window,
+        name: String,
         origin: Option<FocusObservation>,
         minimize: bool,
         kind: ActivationOrigin,
@@ -85,6 +91,7 @@ impl FocusRuntime {
         self.pending = Some(PendingActivation {
             generation: self.generation,
             target,
+            name,
             origin,
             requested_at: now,
             deadline: now + ACTIVATION_TIMEOUT,
@@ -102,10 +109,10 @@ impl FocusRuntime {
     ) -> Option<ActivationOutcome> {
         let pending = self.pending.as_ref()?;
         if !target_exists {
-            return Some(ActivationOutcome::Cancelled("target removed"));
+            return Some(ActivationOutcome::TargetClosed);
         }
         if now >= pending.deadline {
-            return Some(ActivationOutcome::Cancelled("timeout"));
+            return Some(ActivationOutcome::TimedOut);
         }
         let observation = observation?;
         if observation.explicit_source() == Some(pending.target) {
@@ -117,7 +124,7 @@ impl FocusRuntime {
                 .origin
                 .is_some_and(|origin| origin.pointer_root || origin.owner != observation.owner)
         {
-            return Some(ActivationOutcome::Cancelled("outside focus departure"));
+            return Some(ActivationOutcome::WentElsewhere);
         }
         None
     }
@@ -177,9 +184,13 @@ pub(super) fn begin(
     let origin = focus::observe(ctx.app_ctx, ctx.eve_clients, ctx.sources).ok();
     let now = Instant::now();
     let minimize = ctx.daemon_config.profile.client_minimize_on_switch;
+    let name = ctx
+        .sources
+        .get(target)
+        .map_or_else(|| "a closed window".to_string(), ToString::to_string);
     ctx.session_state
         .focus
-        .request(target, origin, minimize, kind, now);
+        .request(target, name.clone(), origin, minimize, kind, now);
     ctx.cycle_state
         .set_current_by_window_with_identity(ctx.sources, target, identity);
     sync_focused_borders(
@@ -222,7 +233,7 @@ pub(super) fn begin(
         )
     })();
     if let Err(error) = result {
-        warn!(generation = ctx.session_state.focus.generation, target, %error, "Activation cancelled: request failed");
+        warn!(target, ?kind, %error, "Could not switch to {name}: the request failed");
         ctx.session_state.focus.pending = None;
     } else if kind == ActivationOrigin::Hotkey
         && let Err(error) = refresh_pointer_state(ctx.app_ctx.conn, target, timestamp)
@@ -306,7 +317,7 @@ pub(super) fn reconcile(ctx: &mut EventContext<'_, '_>, now: Instant) {
         .is_none_or(|pending| {
             ctx.sources.contains(pending.target) || ctx.eve_clients.contains_key(&pending.target)
         });
-    if let Some(reason) = ctx
+    if let Some(outcome) = ctx
         .session_state
         .focus
         .outcome(observation, target_exists, now)
@@ -315,13 +326,41 @@ pub(super) fn reconcile(ctx: &mut EventContext<'_, '_>, now: Instant) {
         debug!(
             generation = pending.generation,
             target = pending.target,
-            ?reason,
-            elapsed_ms = now.duration_since(pending.requested_at).as_millis(),
+            ?outcome,
             ?observation,
             "Activation completed"
         );
-        if reason == ActivationOutcome::Confirmed {
-            minimize_after_confirmation(ctx, &pending);
+        let (name, target, kind) = (&pending.name, pending.target, pending.kind);
+        let elapsed_ms = now.duration_since(pending.requested_at).as_millis();
+        match outcome {
+            ActivationOutcome::Confirmed => {
+                info!(target, ?kind, elapsed_ms, "Switched to {name}");
+                minimize_after_confirmation(ctx, &pending);
+            }
+            ActivationOutcome::TargetClosed => {
+                warn!(
+                    target,
+                    ?kind,
+                    elapsed_ms,
+                    "Could not switch to {name}: it was closed"
+                );
+            }
+            ActivationOutcome::TimedOut => {
+                warn!(
+                    target,
+                    ?kind,
+                    elapsed_ms,
+                    "Could not switch to {name}: it did not get the focus in time"
+                );
+            }
+            ActivationOutcome::WentElsewhere => {
+                warn!(
+                    target,
+                    ?kind,
+                    elapsed_ms,
+                    "Could not switch to {name}: another window got the focus"
+                );
+            }
         }
     }
 
