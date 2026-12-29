@@ -70,6 +70,8 @@ Turn this setting off if you want hotkeys to work while other applications are f
 
 Activate the tray icon to show and focus the manager. Depending on your desktop, this may use a single or double click.
 
+To keep the manager in the tray, set **Hide in the tray** on the Behavior tab to when it is minimized, closed, or both. With closing included, use **Quit** in the icon's menu to exit.
+
 Right-click the tray icon to open its menu:
 
 - **Show Window** — open the manager.

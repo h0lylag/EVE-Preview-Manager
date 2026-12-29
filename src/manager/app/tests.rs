@@ -219,6 +219,7 @@ fn test_app(config: Config) -> ManagerApp {
         tray_ready: Arc::new(AtomicBool::new(false)),
         active_tab: ManagerTab::Behavior,
         window_lifecycle: WindowLifecycle::new(startup_mode),
+        native_window: OnceCell::new(),
     }
 }
 
@@ -251,7 +252,7 @@ fn root_commands(output: &egui::FullOutput) -> &[egui::ViewportCommand] {
 
 fn tray_config(startup_mode: StartupMode) -> Config {
     let mut config = Config::default();
-    config.global.minimize_to_tray = true;
+    config.global.hide_in_tray = HideInTray::WhenMinimized;
     config.global.start_minimized_to_tray = startup_mode == StartupMode::HideWhenTrayReady;
     config
 }
@@ -269,10 +270,7 @@ fn minimized_window_hides_when_tray_is_ready() {
 
     assert_eq!(
         root_commands(&output),
-        &[
-            egui::ViewportCommand::Minimized(false),
-            egui::ViewportCommand::Visible(false),
-        ]
+        &[egui::ViewportCommand::Visible(false),]
     );
 }
 
@@ -296,24 +294,21 @@ fn startup_hide_waits_until_tray_is_ready() {
     let ready_output = run_logic(&mut app, false);
     assert_eq!(
         root_commands(&ready_output),
-        &[
-            egui::ViewportCommand::Minimized(false),
-            egui::ViewportCommand::Visible(false),
-        ]
+        &[egui::ViewportCommand::Visible(false),]
     );
 }
 
 #[test]
 fn disabling_either_setting_cancels_pending_startup_hide() {
-    for disable_minimize_to_tray in [false, true] {
+    for disable_tray in [false, true] {
         let mut app = test_app(tray_config(StartupMode::HideWhenTrayReady));
         {
             let mut state = app
                 .state
                 .lock()
                 .expect("test shared state lock should not be poisoned");
-            if disable_minimize_to_tray {
-                state.config.global.minimize_to_tray = false;
+            if disable_tray {
+                state.config.global.hide_in_tray = HideInTray::Never;
             } else {
                 state.config.global.start_minimized_to_tray = false;
             }
@@ -326,7 +321,7 @@ fn disabling_either_setting_cancels_pending_startup_hide() {
                 .state
                 .lock()
                 .expect("test shared state lock should not be poisoned");
-            state.config.global.minimize_to_tray = true;
+            state.config.global.hide_in_tray = HideInTray::WhenMinimized;
             state.config.global.start_minimized_to_tray = true;
         }
         mark_tray_ready(&app);
@@ -347,7 +342,6 @@ fn tray_show_request_overrides_pending_startup_hide() {
         root_commands(&output),
         &[
             egui::ViewportCommand::Minimized(false),
-            egui::ViewportCommand::Visible(true),
             egui::ViewportCommand::Focus,
         ]
     );
@@ -361,6 +355,31 @@ fn tray_show_request_overrides_pending_startup_hide() {
     mark_tray_ready(&app);
     let ready_output = run_logic(&mut app, false);
     assert!(root_commands(&ready_output).is_empty());
+}
+
+#[test]
+fn closing_to_the_tray_keeps_running_until_the_tray_quits() {
+    let mut app = test_app(tray_config(StartupMode::Show));
+    app.state.lock().unwrap().config.global.hide_in_tray = HideInTray::WhenClosed;
+    let close = |app: &mut ManagerApp| {
+        let mut raw_input = egui::RawInput::default();
+        let viewport = raw_input.viewports.entry(egui::ViewportId::ROOT);
+        let close = egui::ViewportEvent::Close;
+        viewport.or_default().events.push(close);
+        let mut output = egui::Context::default().run_ui(raw_input, |ui| {
+            app.update_logic(ui.ctx());
+        });
+        output.textures_delta.clear();
+        root_commands(&output).contains(&egui::ViewportCommand::CancelClose)
+    };
+
+    // Without a tray there would be no way back.
+    assert!(!close(&mut app));
+    mark_tray_ready(&app);
+    assert!(close(&mut app));
+    assert!(close(&mut app), "a second click must not end EPM");
+    app.state.lock().unwrap().should_quit = true;
+    assert!(!close(&mut app));
 }
 
 #[test]
