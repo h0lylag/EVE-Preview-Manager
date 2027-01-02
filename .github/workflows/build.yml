@@ -120,7 +120,6 @@ jobs:
           mkdir -p dist/stage
           install -m 755 target/release/eve-preview-manager dist/stage/
           (cd dist/stage && zip -9 "../${name}.zip" eve-preview-manager)
-          (cd dist && sha256sum "${name}.zip" > "${name}.zip.sha256")
           echo "zip=${name}.zip" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
@@ -148,18 +147,11 @@ jobs:
           fi
           EOF
 
-      # archive: false uploads each file as is and names the artifact after the file.
+      # archive: false uploads the zip as is and names the artifact after it.
       - name: Upload the zip
         uses: actions/upload-artifact@v7
         with:
           path: dist/${{ steps.package.outputs.zip }}
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload the checksum
-        uses: actions/upload-artifact@v7
-        with:
-          path: dist/${{ steps.package.outputs.zip }}.sha256
           archive: false
           if-no-files-found: error
 
@@ -208,7 +200,7 @@ jobs:
           EOF
           cat notes.md
 
-      - name: Check the release assets
+      - name: Check the release zip
         env:
           TAG: ${{ github.ref_name }}
           ZIP: ${{ needs.build.outputs.zip }}
@@ -221,24 +213,18 @@ jobs:
           fi
           shopt -s nullglob dotglob
           found=(*)
-          if [ "${#found[@]}" -ne 2 ] || [ ! -f "$ZIP" ] || [ ! -f "$ZIP.sha256" ]; then
-            echo "::error::Expected exactly $ZIP and $ZIP.sha256, found: ${found[*]}"
-            exit 1
-          fi
-          # Same hash and same file name, byte for byte.
-          if [ "$(cat "$ZIP.sha256")" != "$(sha256sum "$ZIP")" ]; then
-            echo "::error::$ZIP.sha256 does not match $ZIP"
+          if [ "${#found[@]}" -ne 1 ] || [ ! -f "$ZIP" ]; then
+            echo "::error::Expected exactly $ZIP, found: ${found[*]}"
             exit 1
           fi
 
-      - name: Create the draft, or refresh a draft's assets
+      - name: Create the draft, or replace a draft's zip
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           ZIP: ${{ needs.build.outputs.zip }}
         run: |
-          files=("dist/$ZIP" "dist/$ZIP.sha256")
           # Lists drafts too. Any API failure stops the job; only a clean empty answer means
           # the release does not exist yet.
           if ! drafts="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG) | .draft')"; then
@@ -249,12 +235,12 @@ jobs:
             "")
               prerelease=false
               case "$TAG" in *-*) prerelease=true ;; esac
-              gh release create "$TAG" "${files[@]}" --draft --verify-tag \
+              gh release create "$TAG" "dist/$ZIP" --draft --verify-tag \
                 --prerelease="$prerelease" --title "$TAG" --notes-file notes.md
               ;;
             true)
-              echo "Replacing the assets of the existing draft $TAG"
-              gh release upload "$TAG" "${files[@]}" --clobber
+              echo "Replacing the zip on the existing draft $TAG"
+              gh release upload "$TAG" "dist/$ZIP" --clobber
               ;;
             *false*)
               echo "::error::Release $TAG is already published; refusing to change it"
