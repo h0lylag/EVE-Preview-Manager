@@ -111,7 +111,7 @@ fn commit_thumbnail_positions(ctx: &mut EventContext<'_, '_>, source_windows: &[
             continue;
         };
         let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
-        if let Some(source) = thumbnail.effective_source_identity() {
+        if let Some(source) = thumbnail.saved_source_identity(&ctx.daemon_config.profile) {
             let saved = ctx.daemon_config.profile.thumbnail_settings(&source);
             if saved.is_none_or(|saved| saved.position() != position) {
                 info!(

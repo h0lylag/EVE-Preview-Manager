@@ -465,11 +465,17 @@ impl SourcesTab {
                 }
 
                 if let Some((idx, alias)) = pending_alias_rename {
-                    let id = egui::Id::unique(("source_alias", &profile.profile_name, idx, &profile.custom_windows[idx].alias));
+                    let old_alias = profile.custom_windows[idx].alias.clone();
+                    let id = egui::Id::unique(("source_alias", &profile.profile_name, idx, &old_alias));
                     match profile.rename_custom_source_alias(idx, &alias) {
                         Ok(alias_changed) => {
                             ui.data_mut(|data| data.remove::<String>(id));
                             if alias_changed {
+                                let profile_name = &profile.profile_name;
+                                if let Some(color) = self.static_colors.remove(&(profile_name.clone(), old_alias)) {
+                                    let new_alias = profile.custom_windows[idx].alias.clone();
+                                    self.static_colors.insert((profile_name.clone(), new_alias), color);
+                                }
                                 changed = true;
                             }
                             self.error_msg = None;
@@ -481,6 +487,8 @@ impl SourcesTab {
                 }
 
                 if let Some(idx) = remove_idx {
+                    let removed = profile.custom_windows[idx].alias.clone();
+                    self.static_colors.remove(&(profile.profile_name.clone(), removed));
                     profile.remove_custom_source_rule(idx);
                     self.expanded_rows.remove(&idx);
                     // The rules after it move up, so a pending capture could bind another.
@@ -724,6 +732,10 @@ mod tests {
         profile.custom_windows.push(rule);
         profile.cycle_groups[0].cycle_list = vec![CycleSlot::Source("Browser".to_string())];
         tab.expanded_rows.insert(0);
+        let color_of = |alias: &str| (profile.profile_name.clone(), alias.to_string());
+        let (old_color, new_color) = (color_of("Browser"), color_of("Browser Tools Two"));
+        tab.static_colors
+            .insert(old_color.clone(), Some("#123456".to_string()));
         let mut hotkeys = HotkeySettingsState::new();
         let id = egui::Id::unique(("source_alias", &profile.profile_name, 0_usize, "Browser"));
         let mut frame = |events| {
@@ -762,6 +774,9 @@ mod tests {
             profile.cycle_groups[0].cycle_list,
             vec![CycleSlot::Source("Browser Tools Two".to_string())]
         );
+        // The color of its switched-off static mode follows the new name.
+        assert_eq!(tab.static_colors[&new_color].as_deref(), Some("#123456"));
+        assert!(!tab.static_colors.contains_key(&old_color));
     }
 
     /// Runs in debug builds, where egui panics on layout calls that a grid does not support.

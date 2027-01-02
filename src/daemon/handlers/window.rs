@@ -241,7 +241,7 @@ pub fn process_detected_window(
 
     match check_and_create_window(ctx, window, &identity) {
         Ok(Some(thumbnail)) => {
-            if let Some(source) = thumbnail.effective_source_identity() {
+            if let Some(source) = thumbnail.saved_source_identity(&ctx.daemon_config.profile) {
                 publish_source(
                     ctx,
                     source,
@@ -386,9 +386,7 @@ fn refresh_tracked_window(
             );
         }
 
-        let effective_character_name = thumbnail.effective_character_name().to_string();
-        if !effective_character_name.is_empty() {
-            let source = SourceIdentity::new(identity.kind, effective_character_name);
+        if let Some(source) = thumbnail.saved_source_identity(&ctx.daemon_config.profile) {
             let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
             if ctx
                 .daemon_config
