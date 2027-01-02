@@ -379,7 +379,8 @@ impl CycleState {
         }
         let names: Vec<_> = sharing.iter().map(|source| source.name.as_str()).collect();
         let names = names.join(", ");
-        warn!("Nothing to switch to: {names} closed, logged out or skipped");
+        let verb = if sharing.len() == 1 { "is" } else { "are" };
+        warn!("Nothing to switch to: {names} {verb} closed, logged out or skipped");
         None
     }
 
