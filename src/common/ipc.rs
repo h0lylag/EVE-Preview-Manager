@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use ipc_channel::ipc::{IpcReceiver, IpcSender};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,17 @@ impl ThumbnailSpatialUpdate {
     }
 }
 
+/// What a daemon learned while it ran and its successor cannot find out by itself.
+///
+/// The Manager only passes it on. It is not configuration and is never saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMemory {
+    /// The character each EVE client window shows, or last showed before it logged out.
+    pub characters: HashMap<u32, String>,
+    /// Sources skipped with the Toggle Skip hotkey.
+    pub skipped: HashSet<SourceIdentity>,
+}
+
 /// Messages sent from Manager to Daemon
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ConfigMessage {
@@ -30,7 +43,7 @@ pub enum ConfigMessage {
     /// Config-derived runtime resources such as cycle state and hotkey listeners are
     /// constructed from this payload. Applying later configuration changes requires
     /// restarting the daemon and sending a new startup snapshot.
-    InitialConfig(Box<DaemonConfig>),
+    InitialConfig(Box<DaemonConfig>, SessionMemory),
 
     /// Request a graceful daemon shutdown.
     ///
@@ -67,6 +80,8 @@ pub enum DaemonMessage {
     /// Generic status update for the Manager UI
     Status(String),
     RequestProfileSwitch(String),
+    /// Sent once, when the daemon is asked to shut down.
+    SessionMemory(SessionMemory),
     /// Periodic heartbeat (optional)
     Heartbeat,
 }
@@ -77,8 +92,6 @@ pub type BootstrapMessage = (IpcSender<ConfigMessage>, IpcReceiver<DaemonMessage
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use ipc_channel::ipc::{self, IpcOneShotServer};
 
     use super::*;
@@ -120,18 +133,26 @@ mod tests {
             profile_hotkeys,
             runtime_hidden: false,
         };
+        let memory = SessionMemory {
+            characters: HashMap::from([(7, "Alice".to_string())]),
+            skipped: HashSet::from([SourceIdentity::custom("Browser")]),
+        };
         let (sender, receiver) =
             ipc::channel::<ConfigMessage>().expect("config IPC channel should be created");
 
         sender
-            .send(ConfigMessage::InitialConfig(Box::new(config)))
+            .send(ConfigMessage::InitialConfig(
+                Box::new(config),
+                memory.clone(),
+            ))
             .expect("initial config should serialize and send");
 
-        let ConfigMessage::InitialConfig(received) =
+        let ConfigMessage::InitialConfig(received, received_memory) =
             receiver.recv().expect("initial config should be received")
         else {
             panic!("expected an initial config message");
         };
+        assert_eq!(received_memory, memory);
         assert_eq!(
             received.profile.hotkey_toggle_previews.as_ref(),
             Some(&binding)
@@ -247,9 +268,12 @@ mod tests {
                     runtime_hidden: false,
                 };
                 let (tx, rx) = ipc::channel::<ConfigMessage>().unwrap();
-                tx.send(ConfigMessage::InitialConfig(Box::new(config)))
-                    .unwrap();
-                let ConfigMessage::InitialConfig(received) = rx.recv().unwrap() else {
+                tx.send(ConfigMessage::InitialConfig(
+                    Box::new(config),
+                    SessionMemory::default(),
+                ))
+                .unwrap();
+                let ConfigMessage::InitialConfig(received, _) = rx.recv().unwrap() else {
                     panic!("expected startup config");
                 };
                 assert_eq!(received.profile.thumbnail_hide_not_focused, !single);

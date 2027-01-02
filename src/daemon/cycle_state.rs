@@ -148,6 +148,15 @@ impl CycleState {
         }
     }
 
+    pub fn skipped(&self) -> &HashSet<SourceIdentity> {
+        &self.skipped_sources
+    }
+
+    /// Keep skipping what the previous daemon skipped.
+    pub fn restore_skipped(&mut self, skipped: HashSet<SourceIdentity>) {
+        self.skipped_sources = skipped;
+    }
+
     /// Check if a source is currently skipped.
     pub fn is_skipped(&self, identity: Option<&SourceIdentity>) -> bool {
         identity.is_some_and(|identity| self.skipped_sources.contains(identity))

@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::common::constants::manager_ui::*;
-use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage, ThumbnailSpatialUpdate};
+use crate::common::ipc::{
+    BootstrapMessage, ConfigMessage, DaemonMessage, SessionMemory, ThumbnailSpatialUpdate,
+};
 
 use super::core::SaveMode;
 use crate::manager::utils::spawn_daemon;
@@ -82,6 +84,17 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<Ex
     }
 }
 
+/// The memory that a stopped daemon left. Nothing else it still reported matters any more.
+fn last_memory(messages: &mpsc::Receiver<DaemonMessage>) -> Option<SessionMemory> {
+    // Ends when the thread that forwards the messages sees the daemon's side close.
+    std::iter::from_fn(|| messages.recv_timeout(Duration::from_millis(100)).ok())
+        .filter_map(|message| match message {
+            DaemonMessage::SessionMemory(memory) => Some(memory),
+            _ => None,
+        })
+        .last()
+}
+
 impl SharedState {
     fn clear_daemon_ipc_state(&mut self) {
         self.ipc_config_tx = None;
@@ -99,6 +112,8 @@ impl SharedState {
         if let Err(err) = self.validate_config() {
             warn!(error = ?err, "Daemon start blocked by invalid configuration");
             self.daemon_status = DaemonStatus::Stopped;
+            // Until this is fixed, a new client can get the window id of a closed one.
+            self.session_memory.characters.clear();
             self.status_message = Some(super::types::StatusMessage {
                 text: format!("Daemon not started: {err:#}"),
                 color: STATUS_STOPPED,
@@ -128,6 +143,7 @@ impl SharedState {
             info!(pid, "Stopping daemon process");
 
             let config_tx = self.ipc_config_tx.take();
+            let messages = self.daemon_status_rx.take();
             // Retire the child's channels first: whatever it still reports belongs to settings
             // that are being replaced, even if waiting for it fails below.
             self.clear_daemon_ipc_state();
@@ -182,6 +198,9 @@ impl SharedState {
             };
 
             info!(pid, status = ?status, "Daemon exited");
+            if let Some(memory) = messages.and_then(|messages| last_memory(&messages)) {
+                self.session_memory = memory;
+            }
             self.daemon_status = if status.success() {
                 DaemonStatus::Stopped
             } else {
@@ -442,6 +461,8 @@ impl SharedState {
                         info!("Daemon detected character: {}", name);
                     }
                 }
+                // Sent after a shutdown request, when stop_daemon reads it.
+                DaemonMessage::SessionMemory(_) => {}
                 DaemonMessage::RequestProfileSwitch(name) => {
                     info!("Daemon requested profile switch: {}", name);
                     profile_switch_request = Some(name);

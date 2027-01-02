@@ -33,7 +33,7 @@ Use the exact modifier combination you assigned. For example, a binding for **Ct
 | **Character hotkey** | Switch directly to a character. Assign the same binding to multiple characters to cycle between them. |
 | **Custom-source hotkey** | Switch to a configured custom source window. |
 | **Load Profile Hotkey** | Switch to the associated profile. |
-| **Toggle Skip Hotkey** | Temporarily skip the focused EVE character or custom source when cycling. Press again to include it. This also works while its preview is hidden or turned off. |
+| **Toggle Skip Hotkey** | Temporarily skip the focused EVE character or custom source when cycling. Press again to include it. It stays skipped until you do, or until EPM exits. This also works while its preview is hidden or turned off. |
 | **Toggle Previews Hotkey** | Temporarily hide or show previews. Previews you have individually disabled stay hidden. |
 
 For characters sharing a hotkey, those in the group named **Default** come first in that group's order; the remaining characters follow alphabetically.

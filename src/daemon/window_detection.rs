@@ -1,5 +1,7 @@
 //! EVE window detection and thumbnail creation logic
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use tracing::debug;
 use x11rb::connection::Connection;
@@ -453,7 +455,11 @@ pub(super) fn discover_without_preview(
 }
 
 /// Find the EVE clients and custom sources that are already open, and create their previews.
-pub(super) fn scan_eve_windows(ctx: &mut EventContext) -> Result<()> {
+/// `characters` is what the previous daemon knew about the clients.
+pub(super) fn scan_eve_windows(
+    ctx: &mut EventContext,
+    characters: &HashMap<Window, String>,
+) -> Result<()> {
     let app_ctx = ctx.app_ctx;
     // NOTE: Use _NET_CLIENT_LIST (EWMH) rather than query_tree(root) to get application
     // window IDs. Under reparenting WMs (e.g. KWin), query_tree(root) returns WM frame
@@ -468,6 +474,9 @@ pub(super) fn scan_eve_windows(ctx: &mut EventContext) -> Result<()> {
             // A rejected identity contradicts an earlier admission, so no preview may use it.
             Ok(Some(identity)) => {
                 if ctx.sources.register(window, identity.tracked_source()) {
+                    if let Some(character) = characters.get(&window) {
+                        ctx.sources.recall(window, character);
+                    }
                     detected.push((window, identity));
                 }
             }
@@ -483,13 +492,13 @@ pub(super) fn scan_eve_windows(ctx: &mut EventContext) -> Result<()> {
     for (window, identity) in detected {
         match check_and_create_window(ctx, window, &identity) {
             Ok(Some(thumbnail)) => {
-                if let Some(source) = thumbnail.effective_source_identity() {
+                let profile = &mut ctx.daemon_config.profile;
+                if let Some(source) = thumbnail.saved_source_identity(profile) {
                     let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
-                    let profile = &mut ctx.daemon_config.profile;
-                    if profile.thumbnail_settings(&source).is_none() {
-                        publish_source(ctx, source, position, size);
-                    } else {
+                    if profile.thumbnail_settings(&source).is_some() {
                         profile.update_thumbnail_spatial(&source, position, size);
+                    } else {
+                        publish_source(ctx, source, position, size);
                     }
                 }
                 ctx.eve_clients.insert(window, thumbnail);

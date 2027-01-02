@@ -186,6 +186,25 @@ impl SourceRegistry {
         }
     }
 
+    /// Give a logged-out client without history the character that the previous daemon saw in it.
+    pub fn recall(&mut self, window: Window, character: &str) {
+        if let Some(TrackedSource::Eve(EveSession::LoggedOut { last: last @ None })) =
+            self.sources.get_mut(&window)
+            && !character.is_empty()
+        {
+            info!(window, character, "Remembering the client's last character");
+            *last = Some(character.to_string());
+        }
+    }
+
+    /// Every EVE client's live or last character.
+    pub fn remembered_characters(&self) -> HashMap<Window, String> {
+        self.sources
+            .keys()
+            .filter_map(|&window| Some((window, self.remembered_character(window)?.to_string())))
+            .collect()
+    }
+
     /// Forget a destroyed source and its history, returning what it was admitted as.
     pub fn remove(&mut self, window: Window) -> Option<TrackedSource> {
         let removed = self.sources.remove(&window)?;
@@ -313,6 +332,26 @@ mod tests {
             EveSession::LoggedOut {
                 last: Some("Bob".into())
             }
+        );
+    }
+
+    #[test]
+    fn only_logged_out_clients_without_history_recall_a_character() {
+        let mut sources = SourceRegistry::default();
+        sources.register(1, TrackedSource::eve(""));
+        sources.register(2, TrackedSource::eve("Bob"));
+        sources.register(3, TrackedSource::custom("Browser"));
+        sources.register(4, TrackedSource::logged_out_after("Carol"));
+        for window in 1..=5 {
+            sources.recall(window, "Alice");
+        }
+        let expected = [(1, "Alice"), (2, "Bob"), (4, "Carol")];
+        let expected = expected.map(|(window, name)| (window, name.to_string()));
+        assert_eq!(sources.remembered_characters(), expected.into());
+        assert!(!sources.contains(5));
+        assert_eq!(
+            sources.get(1),
+            Some(&TrackedSource::logged_out_after("Alice"))
         );
     }
 

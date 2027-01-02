@@ -238,7 +238,7 @@ fn send_initial_config_to_daemon_emits_initial_config() {
 
     state.send_initial_config_to_daemon().unwrap();
 
-    let ConfigMessage::InitialConfig(config) = receiver.recv().unwrap() else {
+    let ConfigMessage::InitialConfig(config, _) = receiver.recv().unwrap() else {
         panic!("expected startup path to send InitialConfig");
     };
     assert_eq!(config.profile.profile_name, "default");
@@ -721,7 +721,7 @@ fn startup_snapshot_preserves_customizations_with_consistent_saved_geometry() {
         state.config.global.selected_profile = profile.profile_name.clone();
         let memory = serde_json::to_value(&state.config).unwrap();
         state.send_initial_config_to_daemon().unwrap();
-        let ConfigMessage::InitialConfig(snapshot) = rx.recv().unwrap() else {
+        let ConfigMessage::InitialConfig(snapshot, _) = rx.recv().unwrap() else {
             panic!("expected initial configuration");
         };
         assert_eq!(
@@ -743,7 +743,7 @@ fn startup_snapshot_keeps_current_settings_when_disk_is_unreadable() {
     let (tx, rx) = ipc_channel::ipc::channel().unwrap();
     state.ipc_config_tx = Some(tx);
     state.send_initial_config_to_daemon().unwrap();
-    let ConfigMessage::InitialConfig(snapshot) = rx.recv().unwrap() else {
+    let ConfigMessage::InitialConfig(snapshot, _) = rx.recv().unwrap() else {
         panic!("expected initial configuration");
     };
     let profile = edited.get_active_profile().unwrap();
