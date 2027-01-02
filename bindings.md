@@ -53,7 +53,7 @@ With X11, a key you press while still holding a hotkey may not reach the game. R
 
 ### When hotkeys work
 
-**Require EVE window focus** is enabled by default. With this setting on, focus an EVE client or a configured custom source before using hotkeys. This applies to cycling, direct switching, profile switching, and preview visibility.
+**Require source window focus** is enabled by default. With this setting on, focus an EVE client or a configured custom source before using hotkeys. This applies to cycling, direct switching, profile switching, and preview visibility.
 
 Turn this setting off if you want hotkeys to work while other applications are focused. **Toggle Skip** still needs a focused EVE client or custom source, so that it knows which one to skip.
 
