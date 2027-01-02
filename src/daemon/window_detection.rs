@@ -1,5 +1,7 @@
 //! EVE window detection and thumbnail creation logic
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use tracing::debug;
 use x11rb::connection::Connection;
@@ -8,8 +10,6 @@ use x11rb::protocol::ErrorKind;
 use x11rb::protocol::xproto::*;
 
 use crate::common::constants;
-use std::collections::HashMap;
-
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity, SourceKind};
 use crate::config::profile::CustomWindowRule;
