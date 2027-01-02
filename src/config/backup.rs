@@ -14,7 +14,7 @@ use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use jiff::ZonedDateTime;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use crate::config::profile::Config;
 
@@ -403,7 +403,7 @@ impl BackupManager {
             };
             for backup in to_remove {
                 if spared == Some(&backup.path) {
-                    info!("Keeping {:?}: no newer backup is complete", backup.filename);
+                    debug!("Keeping {:?}: no newer backup is complete", backup.filename);
                     continue;
                 }
                 if let Err(e) = fs::remove_file(&backup.path) {

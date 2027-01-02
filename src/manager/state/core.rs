@@ -110,7 +110,7 @@ fn startup_config(config: &Config, disk: Option<&Config>) -> Result<DaemonConfig
     if !profile.thumbnail_auto_save_position
         && let Some(saved) = disk.and_then(|disk| disk.profile(&profile.profile_name))
     {
-        info!("Auto-save disabled: using explicit disk positions for daemon startup");
+        debug!("Auto-save disabled: using explicit disk positions for daemon startup");
         profile.restore_saved_thumbnail_spatial(saved);
     }
 
@@ -462,7 +462,7 @@ impl SharedState {
         }
 
         let profile_name = profile.profile_name.clone();
-        info!(profile_idx = idx, profile_name = %profile_name, "Profile switch requested");
+        debug!(profile_idx = idx, %profile_name, "Profile switch requested");
 
         let previous_profile_name = self.config.global.selected_profile.clone();
         self.config.global.selected_profile = profile_name;
@@ -488,6 +488,10 @@ impl SharedState {
             });
             false
         } else {
+            info!(
+                "Switched to the profile {}",
+                self.config.global.selected_profile
+            );
             self.profile_editors_reload_pending = true;
             // Reload daemon with new profile
             self.reload_daemon_config();
@@ -555,7 +559,7 @@ impl SharedState {
         if let Some(applied) = &self.applied_config
             && startup_config(&self.config, None).ok().as_ref() != Some(applied)
         {
-            info!("The daemon is running discarded settings - restarting it");
+            info!("Restarting the previews, which still use the discarded settings");
             self.replace_daemon();
         }
         Ok(())

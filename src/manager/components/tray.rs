@@ -63,12 +63,15 @@ impl ksni::Tray for AppTray {
     /// ksni calls this before it registers the icon again, and `watcher_offline` if that fails.
     /// The tray thread sets `ready` once the icon is registered.
     fn watcher_online(&self) {
-        tracing::info!("The system tray is back");
+        tracing::info!("The system tray is available");
         self.online.send_replace(true);
     }
 
     fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
-        tracing::warn!(?reason, "The system tray is gone");
+        tracing::warn!(
+            ?reason,
+            "There is no system tray; the icon is added when one appears"
+        );
         self.ready.store(false, Ordering::Release);
         self.online.send_replace(false);
         // Keep the icon's service running for when the tray returns.

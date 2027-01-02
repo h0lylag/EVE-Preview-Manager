@@ -69,9 +69,6 @@ pub mod eve {
 
     /// Window title for logged-out EVE clients
     pub const LOGGED_OUT_TITLE: &str = "EVE";
-
-    /// Display name for logged-out character (shown in logs)
-    pub const LOGGED_OUT_DISPLAY_NAME: &str = "login_screen";
 }
 
 /// Default window positioning constants

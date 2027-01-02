@@ -1,7 +1,7 @@
 //! Application context and cached X11 state
 
 use anyhow::{Context, Result};
-use tracing::{info, warn};
+use tracing::{debug, warn};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::render::{
@@ -284,7 +284,7 @@ impl CachedFormats {
 
         let argb_window = find_argb_window_visual(conn, screen, &formats_reply);
         match argb_window {
-            Some(found) => info!(
+            Some(found) => debug!(
                 visual = found.visual,
                 "Translucent previews use an ARGB8888 window visual"
             ),

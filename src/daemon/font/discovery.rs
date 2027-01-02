@@ -5,7 +5,7 @@ use fontconfig::{Fontconfig, Pattern};
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::path::PathBuf;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 /// Common font style names for parsing family+style strings
 const KNOWN_STYLES: &[&str] = &[
@@ -186,7 +186,7 @@ pub fn select_best_default_font() -> Result<(String, PathBuf)> {
         if let Ok(path) = find_font_path(candidate)
             && path.exists()
         {
-            info!(font = candidate, path = %path.display(), "Selected default font via fontconfig");
+            debug!(font = candidate, path = %path.display(), "Selected default font via fontconfig");
             return Ok((candidate.to_string(), path));
         }
     }
@@ -219,7 +219,7 @@ pub fn select_best_default_font() -> Result<(String, PathBuf)> {
         if let Ok(file_path) = font_pattern.filename() {
             let path = PathBuf::from(file_path);
             if path.exists() {
-                info!(font = family, path = %path.display(), "Selected first available monospace font");
+                debug!(font = family, path = %path.display(), "Selected first available monospace font");
                 return Ok((family.to_string(), path));
             }
         }

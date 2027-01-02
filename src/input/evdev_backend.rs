@@ -126,7 +126,7 @@ pub fn spawn(
     let all_device_paths: Arc<[PathBuf]> = devices.iter().map(|(_, path)| path.clone()).collect();
     let devices = select_devices(devices, selection, &shortcuts)?;
     let shortcuts: Arc<[Shortcut]> = shortcuts.into();
-    info!(
+    debug!(
         shortcuts = shortcuts.len(),
         devices = devices.len(),
         "Starting hotkey listeners"
@@ -139,7 +139,7 @@ pub fn spawn(
         let status_tx = status_tx.clone();
         thread::spawn(move || {
             let name = device.name().unwrap_or("an input device").to_string();
-            info!(device = %name, path = %device_path.display(), "Hotkey listener started");
+            debug!(device = %name, path = %device_path.display(), "Hotkey listener started");
             if let Err(e) = listen_for_hotkeys(device, sender, &shortcuts, &all_device_paths) {
                 report_input_problem(
                     &status_tx,
@@ -253,7 +253,7 @@ fn listen_for_hotkeys(
                 )
             });
             if let Some(Shortcut { binding, command }) = pressed {
-                info!(binding = %binding.display_name(), ?command, "Hotkey pressed, sending command");
+                debug!(binding = %binding.display_name(), ?command, "Hotkey pressed, sending command");
                 // Raw evdev timestamps are not in the X server's clock domain.
                 // Sample when handling the hotkey; this is not the original time
                 // of an input event that was delayed before reaching this listener.

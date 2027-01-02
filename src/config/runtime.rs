@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use tracing::{error, info};
+use tracing::{debug, error};
 use x11rb::protocol::render::Color;
 
 use crate::common::color::{HexColor, Opacity};
@@ -225,7 +225,7 @@ impl DaemonConfig {
         current_width: u16,
         current_height: u16,
     ) -> Option<CharacterSettings> {
-        info!(old = %old_name, new = %new_name, "Character change");
+        debug!(old = %old_name, new = %new_name, "Character change");
 
         if !old_name.is_empty() {
             self.profile.update_thumbnail_spatial(
@@ -238,7 +238,7 @@ impl DaemonConfig {
         if !new_name.is_empty()
             && let Some(settings) = self.profile.character_thumbnails.get(new_name)
         {
-            info!(
+            debug!(
                 character = %new_name,
                 x = settings.x,
                 y = settings.y,

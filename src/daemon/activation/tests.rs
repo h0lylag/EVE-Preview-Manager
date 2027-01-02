@@ -11,6 +11,7 @@ fn observation(owner: FocusOwner) -> FocusObservation {
 fn request(state: &mut FocusRuntime, target: Window, origin: FocusOwner, now: Instant) {
     state.request(
         target,
+        "Target".to_string(),
         Some(observation(origin)),
         true,
         ActivationOrigin::Hotkey,
@@ -94,7 +95,7 @@ fn already_focused_and_delayed_activation_confirm_before_deadline_only() {
             Some(if delay < 1000 {
                 ActivationOutcome::Confirmed
             } else {
-                ActivationOutcome::Cancelled("timeout")
+                ActivationOutcome::TimedOut
             })
         );
     }
@@ -107,7 +108,7 @@ fn failed_observations_refusal_and_destroyed_targets_never_confirm() {
     request(&mut state, 20, FocusOwner::Source(10), start);
     assert_eq!(
         state.outcome(None, true, start + ACTIVATION_TIMEOUT),
-        Some(ActivationOutcome::Cancelled("timeout"))
+        Some(ActivationOutcome::TimedOut)
     );
     assert_eq!(
         state.outcome(
@@ -115,11 +116,11 @@ fn failed_observations_refusal_and_destroyed_targets_never_confirm() {
             true,
             start + ACTIVATION_TIMEOUT
         ),
-        Some(ActivationOutcome::Cancelled("timeout"))
+        Some(ActivationOutcome::TimedOut)
     );
     assert_eq!(
         state.outcome(Some(observation(FocusOwner::Source(20))), false, start),
-        Some(ActivationOutcome::Cancelled("target removed"))
+        Some(ActivationOutcome::TargetClosed)
     );
 }
 
@@ -134,7 +135,7 @@ fn original_outside_owner_is_allowed_but_departure_cancels() {
     );
     assert_eq!(
         state.outcome(Some(observation(FocusOwner::Outside(50))), true, start),
-        Some(ActivationOutcome::Cancelled("outside focus departure"))
+        Some(ActivationOutcome::WentElsewhere)
     );
     let pointer = FocusObservation {
         pointer_root: true,
@@ -144,7 +145,7 @@ fn original_outside_owner_is_allowed_but_departure_cancels() {
     request(&mut state, 20, FocusOwner::Source(10), start);
     assert_eq!(
         state.outcome(Some(observation(FocusOwner::Outside(40))), true, start),
-        Some(ActivationOutcome::Cancelled("outside focus departure"))
+        Some(ActivationOutcome::WentElsewhere)
     );
 }
 

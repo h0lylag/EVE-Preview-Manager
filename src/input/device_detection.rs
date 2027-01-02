@@ -6,13 +6,13 @@
 use anyhow::{Context, Result};
 use evdev::{Device, KeyCode};
 use std::path::{Path, PathBuf};
-use tracing::info;
+use tracing::debug;
 
 use crate::common::constants::{input, paths, permissions};
 
 /// Scans the system for compatible input devices, returning them with their paths for direct access
 pub fn find_all_input_devices_with_paths() -> Result<Vec<(Device, PathBuf)>> {
-    info!(path = %paths::DEV_INPUT, "Scanning for input devices...");
+    debug!(path = %paths::DEV_INPUT, "Scanning for input devices...");
 
     let mut devices = Vec::new();
 
@@ -31,7 +31,7 @@ pub fn find_all_input_devices_with_paths() -> Result<Vec<(Device, PathBuf)>> {
                 .supported_keys()
                 .map(|k| k.iter().count())
                 .unwrap_or(0);
-            info!(
+            debug!(
                 device_path = %path.display(),
                 name = ?device.name(),
                 device_type = device_type,
@@ -52,7 +52,7 @@ pub fn find_all_input_devices_with_paths() -> Result<Vec<(Device, PathBuf)>> {
         )
     }
 
-    info!(count = devices.len(), "Listening on input device(s)");
+    debug!(count = devices.len(), "Listening on input device(s)");
 
     Ok(devices)
 }

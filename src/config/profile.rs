@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::common::types::{CharacterSettings, Dimensions, Position, SourceIdentity};
 
@@ -414,7 +414,7 @@ pub(crate) fn default_text_font_family() -> String {
     // Try to detect best default TrueType font, but don't fail config creation
     match crate::daemon::select_best_default_font() {
         Ok((name, _path)) => {
-            tracing::info!(font = %name, "Using detected default font for new config");
+            tracing::debug!(font = %name, "Using detected default font for new config");
             name
         }
         Err(_e) => {
@@ -969,7 +969,10 @@ impl Config {
     /// Load configuration from a specific path
     pub fn load_from(config_path: &std::path::Path) -> Result<Self> {
         match fs::symlink_metadata(config_path) {
-            Ok(_) => Self::read_from(config_path),
+            Ok(_) => {
+                info!("Using the settings in {}", config_path.display());
+                Self::read_from(config_path)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 info!(
                     "Config file not found, creating default config at {:?}",
@@ -1003,7 +1006,7 @@ impl Config {
             config.global.selected_profile = first;
         }
 
-        info!(path = ?config_path, profile_count = config.profiles.len(), "Loaded config");
+        debug!(path = ?config_path, profile_count = config.profiles.len(), "Loaded config");
         Ok(config)
     }
 
@@ -1050,7 +1053,7 @@ impl Config {
         crate::config::write_atomically(config_path, &json)
             .with_context(|| format!("Failed to write config to {:?}", config_path))?;
 
-        info!(path = ?config_path, "Saved config");
+        debug!(path = ?config_path, "Saved config");
         Ok(())
     }
 }

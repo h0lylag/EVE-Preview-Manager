@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use anyhow::{Context, Result};
-use tracing::info;
+use tracing::debug;
 use x11rb::NONE;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::xfixes::{ConnectionExt as XFixesExt, SelectionEventMask};
@@ -88,7 +88,7 @@ impl CompositorState {
         let active = owner != NONE;
         let changed = self.active.replace(active) != active;
         if changed {
-            info!(owner, active, "Compositing manager state changed");
+            debug!(owner, active, "Compositing manager state changed");
         }
         changed
     }
