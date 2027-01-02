@@ -294,7 +294,20 @@ fn a_daemon_that_cannot_start_is_reported_as_a_failure_and_reaped() {
     let Some(desktop) = Desktop::new() else {
         return;
     };
-    // Without a window manager the daemon has no list of clients to read.
+    // The daemon cannot read a list of clients that is not made of window ids.
+    let list = desktop.atom("_NET_CLIENT_LIST");
+    desktop
+        .conn
+        .change_property8(
+            PropMode::REPLACE,
+            desktop.root,
+            list,
+            AtomEnum::WINDOW,
+            b"x",
+        )
+        .unwrap()
+        .check()
+        .unwrap();
     let mut manager = desktop.launch("manager.log");
     manager.wait_for("the failure report", || {
         let log = manager.log();
