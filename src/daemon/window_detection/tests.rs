@@ -4478,6 +4478,53 @@ fn published_updates(
 
 #[test]
 #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn a_login_screen_saves_only_a_character_that_still_has_settings() {
+    use crate::common::types::CharacterSettings;
+
+    with_x11(|ctx| {
+        for deleted in [true, false] {
+            with_config(ctx, hiding_config(false, false), |events, rx| {
+                let login = window(ctx, "EVE", "eve");
+                startup_scan(ctx, events, &[login]);
+                events.sources.recall(login, "Alice");
+                let alice = SourceIdentity::eve("Alice");
+                if !deleted {
+                    let settings = CharacterSettings::new(40, 50, 160, 100);
+                    let characters = &mut events.daemon_config.profile.character_thumbnails;
+                    characters.insert("Alice".into(), settings);
+                }
+                let check = |events: &mut EventContext<'_, '_>, case: &str| {
+                    let saved = events.daemon_config.profile.thumbnail_settings(&alice);
+                    assert_eq!(saved.is_none(), deleted, "{case}");
+                    assert_eq!(published_updates(rx).is_empty(), deleted, "{case}");
+                };
+
+                let [_, restored, ..] = detection_events(ctx, login);
+                handle_event(events, restored).unwrap();
+                check(events, "restored");
+
+                let preview = events.eve_clients[&login].window();
+                let held = KeyButMask::BUTTON3;
+                for event in [
+                    pointer_event(preview, 3, true, KeyButMask::default()),
+                    drag_motion(preview, held),
+                    pointer_event(preview, 3, false, held),
+                ] {
+                    handle_event(events, event).unwrap();
+                }
+                check(events, "dragged");
+
+                events.eve_clients.remove(&login);
+                handle_event(events, create_event(ctx, login)).unwrap();
+                assert!(events.eve_clients.contains_key(&login));
+                check(events, "created again");
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
 fn startup_scan_publishes_only_new_named_sources() {
     use crate::common::types::CharacterSettings;
 

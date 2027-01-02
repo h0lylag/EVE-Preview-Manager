@@ -492,14 +492,12 @@ pub(super) fn scan_eve_windows(
     for (window, identity) in detected {
         match check_and_create_window(ctx, window, &identity) {
             Ok(Some(thumbnail)) => {
-                if let Some(source) = thumbnail.effective_source_identity() {
+                let profile = &mut ctx.daemon_config.profile;
+                if let Some(source) = thumbnail.saved_source_identity(profile) {
                     let (position, size) = (thumbnail.current_position, thumbnail.dimensions);
-                    let profile = &mut ctx.daemon_config.profile;
                     if profile.thumbnail_settings(&source).is_some() {
                         profile.update_thumbnail_spatial(&source, position, size);
-                    } else if !identity.name.is_empty() {
-                        // Only a character on the screen is new. One recalled for a login screen
-                        // was deleted in the Manager, or belongs to another profile.
+                    } else {
                         publish_source(ctx, source, position, size);
                     }
                 }

@@ -11,7 +11,7 @@ use x11rb::protocol::xproto::{ConnectionExt, Window};
 use crate::common::color::HexColor;
 use crate::common::constants::positioning;
 use crate::common::types::{Dimensions, Position, SourceIdentity, SourceKind, ThumbnailState};
-use crate::config::DisplayConfig;
+use crate::config::{DisplayConfig, profile::Profile};
 use crate::x11::AppContext;
 
 use super::damage_metrics::DamageMetrics;
@@ -240,6 +240,14 @@ impl<'a> Thumbnail<'a> {
     pub fn effective_source_identity(&self) -> Option<SourceIdentity> {
         let name = self.effective_character_name();
         (!name.is_empty()).then(|| SourceIdentity::new(self.source_kind, name.to_string()))
+    }
+
+    /// The identity to save this preview's place under. A name that is only remembered may have
+    /// been deleted in the Manager or belong to another profile, so it never adds an entry.
+    pub fn saved_source_identity(&self, profile: &Profile) -> Option<SourceIdentity> {
+        self.effective_source_identity().filter(|source| {
+            !self.live_character_name().is_empty() || profile.thumbnail_settings(source).is_some()
+        })
     }
 
     /// Returns the label that should be shown on the thumbnail.
