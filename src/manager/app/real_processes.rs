@@ -261,7 +261,7 @@ fn sources_are_saved_and_a_second_launch_and_an_outside_edit_survive_the_exit() 
         desktop.has_saved_pilot("Before")
     });
     manager.wait_for("the daemon to be ready", || {
-        manager.log().contains("Daemon is ready").then_some(())
+        manager.log().contains("Previews are running").then_some(())
     });
     let after = desktop.eve_client("After");
     desktop.publish_clients(&[before, after]);
