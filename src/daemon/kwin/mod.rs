@@ -25,7 +25,7 @@ use zbus::Connection;
 use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
 use zbus::names::{BusName, OwnedUniqueName};
 
-use crate::common::ipc::{ConfigMessage, DaemonMessage, ThumbnailSpatialUpdate};
+use crate::common::ipc::{ConfigMessage, DaemonMessage, SessionMemory, ThumbnailSpatialUpdate};
 use crate::config::DaemonConfig;
 use crate::input::listener::{FocusGate, HotkeyCommand, TimestampedCommand};
 
@@ -337,11 +337,14 @@ impl KwinSession {
             mut control,
             status_tx,
             initial_config,
-            memory: _,
+            memory,
         } = link;
         let mut heartbeat = tokio::time::interval(manager_link::HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Only the skipped sources: remembered characters belong to X11 window ids.
+        self.model.restore_skipped(memory.skipped);
+        self.publish_scene().await?;
         self.update_focus_flag();
         let mut hotkeys = hotkeys::listen_for_shortcuts(
             &initial_config,
@@ -368,7 +371,14 @@ impl KwinSession {
                         return Ok(());
                     }
                     Some(DaemonControlMessage::Config(ConfigMessage::Shutdown)) => {
-                        info!("Graceful shutdown requested by Manager");
+                        debug!("Graceful shutdown requested by Manager");
+                        let memory = SessionMemory {
+                            skipped: self.model.skipped().clone(),
+                            ..SessionMemory::default()
+                        };
+                        if let Err(error) = status_tx.send(DaemonMessage::SessionMemory(memory)) {
+                            warn!(%error, "Failed to leave the session's state for the next daemon");
+                        }
                         return Ok(());
                     }
                     Some(DaemonControlMessage::Config(ConfigMessage::InitialConfig(..))) => {
@@ -494,7 +504,8 @@ impl KwinSession {
     ) -> Result<()> {
         // The X11 listener already checked the shared flag; evdev has no focus check.
         if config.profile.hotkey_require_eve_focus && !self.model.source_focused() {
-            info!(?command, "Hotkey ignored: no tracked source is active");
+            info!("Shortcut ignored: no EVE client or custom source has the focus");
+            debug!(?command, "Ignored shortcut");
             return Ok(());
         }
         debug!(?command, "Received hotkey command");
@@ -503,7 +514,7 @@ impl KwinSession {
             return Ok(());
         }
         if !self.script_ready() && !matches!(command, HotkeyCommand::TogglePreviews) {
-            info!(?command, "Hotkey ignored: the KWin script is not running");
+            info!(?command, "Shortcut ignored: the KWin script is not running");
             return Ok(());
         }
         if let Some(command) = self.model.hotkey(command) {

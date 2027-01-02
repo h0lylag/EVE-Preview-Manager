@@ -27,6 +27,7 @@ use crate::daemon::preview_visibility::policy_blocks;
 use crate::daemon::snapping::{Rect, find_snap_position};
 use crate::daemon::source_registry::{SourceRegistry, TrackedSource};
 use crate::input::listener::HotkeyCommand;
+use crate::x11::is_epm_window_class;
 
 use super::protocol::{Command, MouseButton, PreviewScene, Scene, WindowInfo, WindowKind};
 
@@ -93,6 +94,8 @@ struct Layout {
 struct PendingActivation {
     request: u32,
     window: KwinId,
+    /// The active window when the switch was requested.
+    origin: Option<KwinId>,
     /// When to stop waiting, in case the command or its answer was lost.
     deadline: Instant,
 }
@@ -105,7 +108,8 @@ pub(super) struct Model {
     /// pixels, so saved layouts mean the same on both backends; only values going to or
     /// coming from the script are logical.
     scale: f64,
-    /// The daemon, the Manager and KWin itself: never sources.
+    /// The daemon, its Manager and KWin itself: never sources. Windows of another EPM are
+    /// recognized by their class.
     ignored_pids: HashSet<i64>,
     windows: HashMap<KwinId, WindowInfo>,
     sources: SourceRegistry<KwinId>,
@@ -156,6 +160,15 @@ impl Model {
             active_source: None,
             pending_updates: Vec::new(),
         })
+    }
+
+    /// Keep skipping what the previous daemon skipped.
+    pub fn restore_skipped(&mut self, skipped: HashSet<SourceIdentity>) {
+        self.cycle.restore_skipped(skipped);
+    }
+
+    pub fn skipped(&self) -> &HashSet<SourceIdentity> {
+        self.cycle.skipped()
     }
 
     pub fn set_ignored_pids(&mut self, pids: HashSet<i64>) {
@@ -239,8 +252,7 @@ impl Model {
         if self.active == Some(id) {
             self.active = None;
         }
-        if let Some(source) = self.sources.remove(id) {
-            info!(window = %id, source = ?source, "KWin source window removed");
+        if self.sources.remove(id).is_some() {
             self.cycle.source_removed(id);
         }
         if self
@@ -307,7 +319,23 @@ impl Model {
             .pending_activation
             .is_some_and(|pending| pending.request == request)
         {
+            self.report_activation();
             self.cancel_activation();
+        }
+    }
+
+    /// Log how the answered activation ended.
+    fn report_activation(&self) {
+        let Some(pending) = self.pending_activation else {
+            return;
+        };
+        let Some(source) = self.sources.get(pending.window) else {
+            return;
+        };
+        if self.active == Some(pending.window) {
+            info!(window = %pending.window, "Switched to {source}");
+        } else {
+            warn!(window = %pending.window, "Could not switch to {source}: it did not get the focus");
         }
     }
 
@@ -327,22 +355,16 @@ impl Model {
             }
             HotkeyCommand::TogglePreviews => {
                 self.config.runtime_hidden = !self.config.runtime_hidden;
-                info!(
-                    hidden = self.config.runtime_hidden,
-                    "Toggled previews visibility"
-                );
+                let hidden = self.config.runtime_hidden;
+                info!("Previews {}", if hidden { "hidden" } else { "shown again" });
                 None
             }
             HotkeyCommand::SwitchProfile(_) => None,
             HotkeyCommand::CycleGroup { .. }
             | HotkeyCommand::CycleUnidentified(_)
             | HotkeyCommand::ActivateSources(_) => {
-                let target = hotkeys::cycle_target(command, &mut self.cycle, &self.sources);
-                let Some((id, identity)) = target else {
-                    warn!("No window to activate via hotkey");
-                    return None;
-                };
-                info!(window = %id, source = ?identity, "Activating window via hotkey");
+                let (id, identity) =
+                    hotkeys::cycle_target(command, &mut self.cycle, &self.sources)?;
                 let Command::Activate {
                     request,
                     id,
@@ -370,18 +392,32 @@ impl Model {
             .map(|(id, _)| id.to_string())
     }
 
-    /// Skip or unskip the active source while cycling.
+    /// Skip the current source while cycling, or include it again.
     fn toggle_skip(&mut self) {
-        let Some(id) = self.active.filter(|id| self.sources.contains(*id)) else {
-            warn!("Cannot toggle skip: No tracked window focused");
+        let Some(id) = self.current_source() else {
+            warn!("Nothing to skip: no EVE client or custom source has the focus");
             return;
         };
         let Some(identity) = self.sources.effective_identity(id) else {
-            warn!("Cannot toggle skip: Focused window has no source identity");
+            warn!("Nothing to skip: this client has not shown a character yet");
             return;
         };
-        let skipped = self.cycle.toggle_skip(&identity);
-        info!(identity = ?identity, skipped, "Toggled skip status");
+        if self.cycle.toggle_skip(&identity) {
+            info!("Skipping {} when cycling", identity.name);
+        } else {
+            info!("Including {} when cycling again", identity.name);
+        }
+    }
+
+    /// The source a shortcut for the current client acts on. While the source that the user is
+    /// leaving is still active, that is the requested one, as on X11
+    /// (`activation::current_client`).
+    fn current_source(&self) -> Option<KwinId> {
+        let active = self.active.filter(|id| self.sources.contains(*id))?;
+        let requested = self
+            .pending_activation
+            .filter(|pending| pending.origin == Some(active));
+        Some(requested.map_or(active, |pending| pending.window))
     }
 
     /// When to call `expire` next: a focus-loss hide or an unanswered activation is due.
@@ -441,6 +477,7 @@ impl Model {
         self.pending_activation = Some(PendingActivation {
             request: self.last_request,
             window: id,
+            origin: self.active,
             deadline: Instant::now() + ACTIVATION_TIMEOUT,
         });
         self.cycle
@@ -495,8 +532,17 @@ impl Model {
 
         let layout = self.layouts.get_mut(&id)?;
         layout.position = position;
-        let update =
-            ThumbnailSpatialUpdate::new(layout.identity.clone()?, position, layout.dimensions);
+        let source = layout.identity.clone()?;
+        let saved = self.config.profile.thumbnail_settings(&source);
+        if saved.is_none_or(|saved| saved.position() != position) {
+            info!(
+                x = position.x,
+                y = position.y,
+                "Moved the preview of {}",
+                source.name
+            );
+        }
+        let update = ThumbnailSpatialUpdate::new(source, position, layout.dimensions);
         self.save_layout(&update);
         Some(update)
     }
@@ -537,7 +583,7 @@ impl Model {
                 let Some(source) = self.identify(window) else {
                     return;
                 };
-                info!(window = %id, caption = %window.caption, source = ?source, "KWin source window admitted");
+                debug!(window = %id, caption = %window.caption, class = %window.class, "Admitting KWin window");
                 self.sources.register(id, source);
             }
         }
@@ -607,7 +653,10 @@ impl Model {
 
     /// The same classification as the X11 path: EVE titles first, then custom rules.
     fn identify(&self, window: &WindowInfo) -> Option<TrackedSource> {
-        if self.ignored_pids.contains(&window.pid) || window.caption == PREVIEW_TITLE {
+        if self.ignored_pids.contains(&window.pid)
+            || window.caption == PREVIEW_TITLE
+            || is_epm_window_class(&window.class)
+        {
             return None;
         }
         if let Some(title) = EveWindowType::from_title(&window.caption) {
@@ -870,6 +919,7 @@ fn argb_hex(argb: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::constants::PREVIEW_WINDOW_CLASS;
     use crate::common::types::CharacterSettings;
     use crate::config::profile::{CycleGroup, CycleSlot, Profile};
     use crate::input::listener::CycleDirection;
@@ -1567,6 +1617,48 @@ mod tests {
         model.set_active(None, Instant::now());
         press(&mut model, HotkeyCommand::ToggleSkip);
         assert_eq!(skipped(&model), [false, true, false]);
+    }
+
+    #[test]
+    fn toggle_skip_acts_on_the_requested_source_until_focus_arrives() {
+        let mut model = cycling_model(profile());
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(B));
+        press(&mut model, HotkeyCommand::ToggleSkip);
+        assert_eq!(
+            model.skipped(),
+            &HashSet::from([SourceIdentity::eve("Bob")])
+        );
+
+        // Focus went to a third source instead, so that one is current.
+        model.set_active(Some(C), Instant::now());
+        press(&mut model, HotkeyCommand::ToggleSkip);
+        assert!(model.skipped().contains(&SourceIdentity::eve("Carol")));
+    }
+
+    #[test]
+    fn what_the_previous_daemon_skipped_stays_skipped() {
+        let mut model = cycling_model(profile());
+        model.restore_skipped(HashSet::from([SourceIdentity::eve("Bob")]));
+        assert!(model.scene(1).previews[1].skipped);
+        assert_eq!(press(&mut model, forward()).as_deref(), Some(C));
+    }
+
+    #[test]
+    fn windows_of_another_epm_are_never_sources() {
+        let mut profile = profile();
+        let rule = r#"{"title_pattern":"Preview","class_pattern":null,"alias":"Any"}"#;
+        profile
+            .custom_windows
+            .push(serde_json::from_str(rule).unwrap());
+        let mut model = model(profile);
+        model.upsert(window(A, "A Preview"));
+        for class in [MANAGER_WINDOW_CLASS, PREVIEW_WINDOW_CLASS] {
+            model.upsert(WindowInfo {
+                class: class.into(),
+                ..window(B, "EVE Preview Manager")
+            });
+        }
+        assert_eq!(only_preview(&model).id, A);
     }
 
     #[test]
