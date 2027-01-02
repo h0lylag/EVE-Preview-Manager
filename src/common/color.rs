@@ -13,6 +13,8 @@ use x11rb::protocol::render::Color;
 pub struct HexColor(u32);
 
 impl HexColor {
+    pub const BLACK: Self = Self(0xFF_00_00_00);
+
     /// Parse exactly six (RRGGBB) or eight (AARRGGBB) ASCII hex digits,
     /// with one optional '#' prefix. RGB implies full opacity; ARGB preserves
     /// explicit alpha, including zero. Whitespace and other syntax are rejected.

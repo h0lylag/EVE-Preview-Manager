@@ -21,8 +21,8 @@ use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
-use crate::common::color::Opacity;
-use crate::common::constants::x11;
+use crate::common::color::{HexColor, Opacity};
+use crate::common::constants::{PREVIEW_WINDOW_CLASS, x11};
 use crate::common::types::{Dimensions, SourceKind};
 use crate::x11::{
     AppContext, ArgbWindowVisual, PendingResources, free_picture, free_pixmap, to_fixed,
@@ -679,7 +679,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 window,
                 ctx.atoms.wm_class,
                 AtomEnum::STRING,
-                b"eve-preview-thumbnail\0eve-preview-thumbnail\0",
+                format!("{PREVIEW_WINDOW_CLASS}\0{PREVIEW_WINDOW_CLASS}\0").as_bytes(),
             )
             .context(format!("Failed to set WM_CLASS for '{}'", character_name))?;
 
@@ -1156,7 +1156,7 @@ impl<'a> ThumbnailRenderer<'a> {
         &self,
         character_name: &str,
         dimensions: Dimensions,
-        color: x11rb::protocol::render::Color,
+        color: HexColor,
     ) -> Result<()> {
         let rect = x11rb::protocol::xproto::Rectangle {
             x: 0,
@@ -1166,7 +1166,12 @@ impl<'a> ThumbnailRenderer<'a> {
         };
 
         self.conn
-            .render_fill_rectangles(PictOp::SRC, self.presentation.target(), color, &[rect])
+            .render_fill_rectangles(
+                PictOp::SRC,
+                self.presentation.target(),
+                color.to_x11_color(),
+                &[rect],
+            )
             .with_context(|| format!("Failed to fill static color for '{}'", character_name))?;
         Ok(())
     }
@@ -1204,23 +1209,18 @@ impl<'a> ThumbnailRenderer<'a> {
         display_config: &DisplayConfig,
         identity: OverlayIdentity<'_>,
         dimensions: Dimensions,
+        background: HexColor,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
         self.overlay_changed.set(true);
         self.overlay
             .draw_minimized(display_config, identity, dimensions, font_renderer)?;
 
-        // Explicitly clear background to black using fill_static.
+        // Explicitly replace the background using fill_static.
         // We cannot use self.update() here because it calls capture(), which correctly skips
         // unmapped windows to prevent KWin crashes. However, for the minimized state,
         // we WANT to clear the old content (frozen image).
-        let black = x11rb::protocol::render::Color {
-            red: 0,
-            green: 0,
-            blue: 0,
-            alpha: 0xffff,
-        };
-        self.fill_static(identity.style, dimensions, black)?;
+        self.fill_static(identity.style, dimensions, background)?;
 
         self.finish_frame(identity.style, dimensions)
             .context(format!(
@@ -1318,7 +1318,7 @@ impl<'a> ThumbnailRenderer<'a> {
         &self,
         character_name: &str,
         dimensions: Dimensions,
-        color: x11rb::protocol::render::Color,
+        color: HexColor,
     ) -> Result<()> {
         self.fill_static(character_name, dimensions, color)?;
         self.finish_frame(character_name, dimensions)

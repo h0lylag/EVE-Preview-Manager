@@ -23,6 +23,7 @@ use x11rb::protocol::xproto::*;
 
 use x11rb::rust_connection::RustConnection;
 
+use crate::common::constants::MANAGER_WINDOW_CLASS;
 use crate::common::ipc::DaemonMessage;
 use crate::config::HotkeyBinding;
 use crate::input::listener::{
@@ -276,7 +277,7 @@ fn listen_for_hotkeys(
         if last_focused_window != Some(focused_window) {
             last_focused_window = Some(focused_window);
             let focused_class = get_window_class_sync(conn, focused_window).unwrap_or_default();
-            let is_epm_focused = focused_class.eq_ignore_ascii_case("eve-preview-manager");
+            let is_epm_focused = focused_class.eq_ignore_ascii_case(MANAGER_WINDOW_CLASS);
 
             // If Manager gained focus, ungrab hotkeys
             if is_epm_focused && hotkeys_grabbed {

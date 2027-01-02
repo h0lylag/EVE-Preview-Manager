@@ -1,8 +1,8 @@
 use super::CharactersState;
 use crate::common::constants::manager_ui::*;
 use crate::config::profile::Profile;
-use crate::manager::components::color_edit;
 use crate::manager::components::hotkey_settings::HotkeySettingsState;
+use crate::manager::components::{color_edit, static_mode};
 use eframe::egui;
 
 pub struct ThemeDefaults {
@@ -380,37 +380,11 @@ pub fn render_overrides_section(
             });
         }
 
-        // Preview Mode (Static Mode)
-        ui.horizontal(|ui| {
-            ui.label("Static Mode:");
-            let mut is_static = matches!(
-                settings.preview_mode,
-                crate::common::types::PreviewMode::Static { .. }
-            );
-
-            if ui.checkbox(&mut is_static, "Enabled").changed() {
-                if is_static {
-                    // Enable Static Mode (Default to Black)
-                    settings.preview_mode = crate::common::types::PreviewMode::Static {
-                        color: "#000000".to_string(),
-                    };
-                } else {
-                    // Disable Static Mode (Revert to Live)
-                    settings.preview_mode = crate::common::types::PreviewMode::Live;
-                }
-                *changed = true;
-            }
-        });
-
-        // Static Mode Settings (Indented)
-        if let crate::common::types::PreviewMode::Static { ref mut color } = settings.preview_mode {
-            ui.indent("static_mode_details", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Color:");
-                    *changed |= color_edit::ui(ui, color);
-                });
-            });
-        }
+        let cached = state
+            .cached_overrides
+            .entry(character_name.to_string())
+            .or_default();
+        *changed |= static_mode::ui(ui, &mut settings.preview_mode, &mut cached.static_color);
 
         ui.add_space(4.0);
 

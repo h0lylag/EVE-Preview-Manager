@@ -7,7 +7,7 @@ use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
 use super::CachedAtoms;
-use crate::common::constants::{eve, x11};
+use crate::common::constants::{MANAGER_WINDOW_CLASS, PREVIEW_WINDOW_CLASS, eve, x11};
 use crate::common::types::EveWindowType;
 
 /// Identifies if a window belongs to EVE Online by inspecting its properties and title
@@ -140,6 +140,13 @@ pub fn get_window_class(
     };
 
     Ok(Some(String::from_utf8_lossy(class_bytes).into_owned()))
+}
+
+/// Whether a window class belongs to EPM itself: a preview, or a window of any Manager.
+pub fn is_epm_window_class(class: &str) -> bool {
+    [PREVIEW_WINDOW_CLASS, MANAGER_WINDOW_CLASS]
+        .iter()
+        .any(|own| class.eq_ignore_ascii_case(own))
 }
 
 /// Check whether the given EVE client window is currently minimized/iconified
@@ -309,7 +316,10 @@ pub fn is_normal_window(
     }
 }
 
-/// Get the client windows advertised on the selected screen's root window
+/// Get the application windows that are open on the selected screen.
+///
+/// The window manager lists them on the root window. Without that list nothing manages the
+/// windows, so they are still direct children of the root window.
 pub fn get_client_list(
     conn: &RustConnection,
     screen: &Screen,
@@ -328,10 +338,17 @@ pub fn get_client_list(
         .reply()
         .context("Failed to get window list from X11 server")?;
 
-    let windows: Vec<Window> = prop
+    if prop.type_ == x11rb::NONE {
+        debug!("The root window has no _NET_CLIENT_LIST; using its child windows");
+        let tree = conn
+            .query_tree(screen.root)
+            .context("Failed to query the child windows of the root window")?
+            .reply()
+            .context("Failed to get the child windows of the root window")?;
+        return Ok(tree.children);
+    }
+    let windows = prop
         .value32()
-        .ok_or_else(|| anyhow::anyhow!("Invalid return from _NET_CLIENT_LIST"))?
-        .collect();
-
-    Ok(windows)
+        .context("Invalid return from _NET_CLIENT_LIST")?;
+    Ok(windows.collect())
 }

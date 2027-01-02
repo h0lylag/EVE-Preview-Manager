@@ -6,5 +6,6 @@ pub mod hotkey_settings;
 pub mod profile_selector;
 mod size_edit;
 pub mod sources;
+mod static_mode;
 pub mod tray;
 pub mod visual_settings;

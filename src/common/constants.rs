@@ -3,6 +3,13 @@
 //! This module contains all magic numbers and string literals used throughout
 //! the application, providing a single source of truth for constant values.
 
+/// The window class of the Manager. eframe sets none on X11, so winit uses the program's file
+/// name.
+pub const MANAGER_WINDOW_CLASS: &str = env!("CARGO_PKG_NAME");
+
+/// The window class of the previews
+pub const PREVIEW_WINDOW_CLASS: &str = "eve-preview-thumbnail";
+
 /// X11 protocol and rendering constants
 pub mod x11 {
     /// Standard 32-bit color depth required for X11 composition

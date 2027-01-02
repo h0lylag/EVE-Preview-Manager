@@ -311,7 +311,8 @@ impl CycleState {
     }
 
     /// Move to the next of the sources that share a shortcut. They take turns in the order of the
-    /// Default group; the ones that are not in it follow by name.
+    /// Default group; the ones that are not in it follow by name. Skipped ones are left out, but a
+    /// shortcut that belongs to a single source always goes to it.
     pub fn activate_next_of(
         &mut self,
         sources: &SourceRegistry,
@@ -348,7 +349,7 @@ impl CycleState {
 
         for step in 1..=candidates.len() {
             let identity = candidates[(start + step) % candidates.len()];
-            if self.skipped_sources.contains(identity) {
+            if candidates.len() > 1 && self.skipped_sources.contains(identity) {
                 continue;
             }
             if let Some(activation) = self.activate_identity(sources, identity) {
@@ -726,6 +727,28 @@ mod tests {
             ),
             eve_activation(222, "B")
         );
+    }
+
+    #[test]
+    fn a_shortcut_of_one_source_works_while_it_is_skipped() {
+        let mut state = cycle_state(vec![test_group("Default", &["A", "B"])]);
+        let mut sources = SourceRegistry::default();
+        add_eve(&mut sources, "A", 100);
+        add_eve(&mut sources, "B", 200);
+        let [a, b] = ["A", "B"].map(|name| SourceIdentity::eve(name.to_string()));
+        state.skipped_sources.insert(a.clone());
+
+        assert_eq!(
+            state.activate_next_of(&sources, std::slice::from_ref(&a)),
+            eve_activation(100, "A")
+        );
+        // A shared shortcut leaves the skipped one out.
+        for _ in 0..2 {
+            assert_eq!(
+                state.activate_next_of(&sources, &[a.clone(), b.clone()]),
+                eve_activation(200, "B")
+            );
+        }
     }
 
     #[test]

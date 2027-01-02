@@ -67,6 +67,42 @@ fn with_x11(test: impl FnOnce(&AppContext<'_>)) {
 
 #[test]
 #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn clients_are_found_before_a_window_manager_lists_any() {
+    with_x11(|ctx| {
+        ctx.conn
+            .delete_property(ctx.screen.root, ctx.atoms.net_client_list)
+            .unwrap()
+            .check()
+            .unwrap();
+        let src = window(ctx, "EVE - Alice", "eve");
+        with_sources(ctx, |events, _| {
+            super::scan_eve_windows(events).unwrap();
+            assert_eq!(events.eve_clients.keys().collect::<Vec<_>>(), [&src]);
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn windows_of_epm_are_not_preview_sources() {
+    use crate::common::constants::{MANAGER_WINDOW_CLASS, PREVIEW_WINDOW_CLASS};
+    with_x11(|ctx| {
+        with_sources(ctx, |events, _| {
+            // The rule in the test profile matches this title.
+            for class in [PREVIEW_WINDOW_CLASS, MANAGER_WINDOW_CLASS] {
+                let own = window(ctx, "YouTube", class);
+                handle_event(events, create_event(ctx, own)).unwrap();
+                assert!(events.eve_clients.is_empty(), "{class}");
+            }
+            let browser = window(ctx, "YouTube", "browser");
+            handle_event(events, create_event(ctx, browser)).unwrap();
+            assert!(events.eve_clients.contains_key(&browser));
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
 fn input_only_timestamp_windows_are_not_preview_sources() {
     with_x11(|ctx| {
         let helper = ctx.conn.generate_id().unwrap();
@@ -1706,7 +1742,7 @@ fn translucent_static_and_minimized_frames_carry_the_preview_alpha() {
             .unwrap()
             .minimized(&display, events.font_renderer)
             .unwrap();
-        assert_argb_near(damage_preview_raw(events, src), 0xBF000000, "minimized");
+        assert_argb_near(damage_preview_raw(events, src), 0xBF0000BF, "minimized");
         assert_uniform_alpha(events, src, 0xBF);
     });
 }
@@ -2385,7 +2421,7 @@ fn border_alpha_composites_global_and_source_colors_correctly() {
 
 #[test]
 #[ignore = "requires isolated Xvfb; see test module for command"]
-fn static_preview_rejects_malformed_colors_and_recovers() {
+fn static_preview_survives_malformed_colors() {
     use crate::common::types::{CharacterSettings, PreviewMode};
     with_x11(|ctx| {
         with_sources(ctx, |events, _| {
@@ -2416,12 +2452,8 @@ fn static_preview_rejects_malformed_colors_and_recovers() {
                         .preview_mode = PreviewMode::Static {
                         color: color.into(),
                     };
-                    let error = thumbnail
-                        .update(&display, events.font_renderer)
-                        .unwrap_err();
-                    assert!(error.to_string().contains("Invalid hex color"));
+                    thumbnail.update(&display, events.font_renderer).unwrap();
                     assert!(thumbnail.is_visible());
-                    // A subsequent valid update must still work on the same renderer.
                     let settings = if custom {
                         &mut display.custom_source_settings
                     } else {

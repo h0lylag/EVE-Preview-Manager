@@ -15,7 +15,9 @@ fn listed_ratio(width: u16, height: u16) -> Option<f32> {
 }
 
 /// Edit a size, whose height follows the width while one of the listed ratios is chosen. The
-/// choice is remembered under `id_salt`, because "Custom" cannot be told from the size.
+/// choice is remembered under `id_salt`, because it cannot always be told from the size: "Custom"
+/// allows any, and the smallest height doesn't fit the smallest width. It holds for the size that
+/// was edited here, not for one that comes from elsewhere, such as another profile.
 pub(super) fn ui(
     ui: &mut egui::Ui,
     id_salt: impl egui::AsIdSalt,
@@ -25,8 +27,11 @@ pub(super) fn ui(
 ) -> bool {
     let id = ui.make_persistent_id(id_salt);
     let mut ratio = ui
-        .data(|data| data.get_temp::<Option<f32>>(id))
-        .unwrap_or_else(|| listed_ratio(*width, *height));
+        .data(|data| data.get_temp::<(Option<f32>, u16, u16)>(id))
+        .filter(|(_, edited_width, edited_height)| {
+            (*edited_width, *edited_height) == (*width, *height)
+        })
+        .map_or_else(|| listed_ratio(*width, *height), |(ratio, ..)| ratio);
     let mut changed = false;
 
     ui.horizontal(|ui| {
@@ -42,7 +47,6 @@ pub(super) fn ui(
                 ui.selectable_value(&mut ratio, None, "Custom");
             });
         if ratio != previous {
-            ui.data_mut(|data| data.insert_temp(id, ratio));
             changed = ratio.is_some();
         }
     });
@@ -61,6 +65,8 @@ pub(super) fn ui(
         let slider = egui::Slider::new(height, range).suffix(" px");
         changed |= ui.add_enabled(ratio.is_none(), slider).changed();
     });
+
+    ui.data_mut(|data| data.insert_temp(id, (ratio, *width, *height)));
 
     ui.weak(format!(
         "Preview: {width}×{height} ({:.2}:1 ratio)",
@@ -121,6 +127,41 @@ mod tests {
             assert_ne!(width, size.0);
             assert_eq!(height, (f32::from(width) * 9.0 / 16.0).round() as u16);
         }
+    }
+
+    /// Focus the number of the width, and type another one digit by digit.
+    #[test]
+    fn the_height_follows_a_typed_width() {
+        let ctx = egui::Context::default();
+        let (mut width, mut height) = (250, 140);
+        let mut press = |key, text: Option<&str>| {
+            let mut events = vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            events.extend(text.map(|text| egui::Event::Text(text.to_string())));
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                super::ui(ui, "size", &mut width, &mut height, 25..=2000);
+            });
+            output.textures_delta.clear();
+            (width, height)
+        };
+        // The box with the ratios, the slider and then its number.
+        for _ in 0..3 {
+            press(egui::Key::Tab, None);
+        }
+        press(egui::Key::Num3, Some("3"));
+        press(egui::Key::Num0, Some("0"));
+        press(egui::Key::Num0, Some("0"));
+        assert_eq!(press(egui::Key::Enter, None), (300, 169));
+        assert_eq!(press(egui::Key::F1, None), (300, 169));
     }
 
     #[test]
