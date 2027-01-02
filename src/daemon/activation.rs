@@ -10,6 +10,7 @@ use super::border_update::{BorderFocus, sync_focused_borders};
 use super::dispatcher::EventContext;
 use super::focus::{self, FocusObservation, FocusOwner};
 use super::handlers;
+use super::preview_parent::{self, PreviewParent};
 use super::session_state::SessionState;
 use crate::common::constants::MANAGER_WINDOW_CLASS;
 use crate::common::types::SourceIdentity;
@@ -153,6 +154,10 @@ pub(super) fn next_deadline(session: &SessionState) -> Option<Instant> {
             .as_ref()
             .map(|pending| pending.deadline),
         hide_deadline(session),
+        session
+            .preview_parent
+            .as_ref()
+            .and_then(PreviewParent::deadline),
     ]
     .into_iter()
     .flatten()
@@ -304,6 +309,7 @@ fn minimize_after_confirmation(ctx: &mut EventContext<'_, '_>, pending: &Pending
 
 /// Query current focus; event mode/detail and optimistic borders are never evidence.
 pub(super) fn reconcile(ctx: &mut EventContext<'_, '_>, now: Instant) {
+    preview_parent::follow_focus(ctx, now);
     let observed = focus::observe(ctx.app_ctx, ctx.eve_clients, ctx.sources);
     // Decide at the time the synchronous focus query completed: a delayed reply must not
     // count as arriving before a deadline. Explicit (future) test clocks stay authoritative.
@@ -463,6 +469,12 @@ pub(super) fn reconcile(ctx: &mut EventContext<'_, '_>, now: Instant) {
             kind,
             "observed focus reconciliation",
         );
+    }
+
+    if let Some(source) = observation.explicit_source()
+        && let Some(parent) = &mut ctx.session_state.preview_parent
+    {
+        parent.focus(source, now);
     }
 }
 

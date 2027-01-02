@@ -391,6 +391,9 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
     if ctx.group_drag_state.is_active()
         && matches!(event.detail, mouse::BUTTON_LEFT | mouse::BUTTON_RIGHT)
     {
+        if moves_on_release(ctx) {
+            move_dragged_previews(ctx, Position::new(event.root_x, event.root_y))?;
+        }
         finish_group_drag(ctx, event.detail);
         return Ok(());
     }
@@ -432,6 +435,10 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         return Ok(());
     };
 
+    if event.detail == mouse::BUTTON_RIGHT && moves_on_release(ctx) {
+        move_dragged_previews(ctx, Position::new(event.root_x, event.root_y))?;
+    }
+
     let mut clicked_src: Option<Window> = None;
     let mut clicked_identity = None;
     let mut finished_single_drag = false;
@@ -472,13 +479,28 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
     Ok(())
 }
 
-/// Move a captured group without snapping, or process a single drag with snapping.
+/// Whether a drag moves its previews only when the button is released.
+///
+/// On xwayland-satellite the pointer's place on the screen is worked out from where the preview
+/// is now and where the pointer would be on a preview that had not moved. Each move would count
+/// twice, and the preview would run away from the pointer.
+fn moves_on_release(ctx: &EventContext<'_, '_>) -> bool {
+    ctx.session_state.preview_parent.is_some()
+}
+
+/// Follow the pointer with the dragged previews.
 #[tracing::instrument(level = "debug", skip(ctx), fields(window = event.event))]
 pub fn handle_motion_notify(ctx: &mut EventContext, event: MotionNotifyEvent) -> Result<()> {
-    use tracing::trace;
+    tracing::trace!(x = event.root_x, y = event.root_y, "MotionNotify received");
 
-    trace!(x = event.root_x, y = event.root_y, "MotionNotify received");
+    if moves_on_release(ctx) {
+        return Ok(());
+    }
+    move_dragged_previews(ctx, Position::new(event.root_x, event.root_y))
+}
 
+/// Move a captured group without snapping, or process a single drag with snapping.
+fn move_dragged_previews(ctx: &mut EventContext<'_, '_>, pointer_now: Position) -> Result<()> {
     let group_state = &*ctx.group_drag_state;
     let eve_clients = &mut *ctx.eve_clients;
     if let GroupDragState::Active {
@@ -488,7 +510,6 @@ pub fn handle_motion_notify(ctx: &mut EventContext, event: MotionNotifyEvent) ->
     } = group_state
     {
         let pointer_start = *pointer_start;
-        let pointer_now = Position::new(event.root_x, event.root_y);
         let delta = shared_delta(members, pointer_start, pointer_now);
 
         for member in members {
@@ -534,7 +555,7 @@ pub fn handle_motion_notify(ctx: &mut EventContext, event: MotionNotifyEvent) ->
 
     handle_drag_motion(
         thumbnail,
-        &event,
+        pointer_now,
         &snap_targets,
         thumbnail.dimensions.width,
         thumbnail.dimensions.height,
@@ -553,7 +574,7 @@ pub fn handle_motion_notify(ctx: &mut EventContext, event: MotionNotifyEvent) ->
 /// Handle drag motion for a single thumbnail with snapping
 fn handle_drag_motion(
     thumbnail: &mut Thumbnail,
-    event: &MotionNotifyEvent,
+    pointer: Position,
     snap_targets: &[Rect],
     _config_width: u16,
     _config_height: u16,
@@ -565,8 +586,8 @@ fn handle_drag_motion(
         return Ok(());
     }
 
-    let dx = event.root_x - thumbnail.input_state.drag_start.x;
-    let dy = event.root_y - thumbnail.input_state.drag_start.y;
+    let dx = pointer.x - thumbnail.input_state.drag_start.x;
+    let dy = pointer.y - thumbnail.input_state.drag_start.y;
     let new_x = thumbnail.input_state.win_start.x + dx;
     let new_y = thumbnail.input_state.win_start.y + dy;
 

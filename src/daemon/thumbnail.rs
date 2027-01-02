@@ -338,6 +338,19 @@ impl<'a> Thumbnail<'a> {
         Ok(())
     }
 
+    /// Unmaps the window for a moment without counting it as hidden.
+    pub(super) fn detach(&self) -> Result<()> {
+        self.renderer.unmap()
+    }
+
+    /// Maps the window again after [`Self::detach`], unless the thumbnail was hidden since.
+    pub(super) fn attach(&self) -> Result<()> {
+        if self.is_visible() {
+            self.renderer.map()?;
+        }
+        Ok(())
+    }
+
     /// Moves the thumbnail to a new position and updates the cached state.
     pub fn reposition(&mut self, x: i16, y: i16) -> Result<()> {
         self.renderer.reposition(x, y)?;

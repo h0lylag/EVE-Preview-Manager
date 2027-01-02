@@ -179,6 +179,7 @@ pub fn identify_window(
     // - PROPERTY_CHANGE: To detect name/state changes
     // - STRUCTURE_NOTIFY: To detect destruction/unmapping, also inside a frame
     // - VISIBILITY_CHANGE: To detect that it and every window around it are mapped
+    // - ENTER_WINDOW: To keep the previews with it on xwayland-satellite
     // One that is already gone would never report that, and must not be tracked.
     match ctx
         .conn
@@ -188,7 +189,8 @@ pub fn identify_window(
                 EventMask::PROPERTY_CHANGE
                     | EventMask::FOCUS_CHANGE
                     | EventMask::STRUCTURE_NOTIFY
-                    | EventMask::VISIBILITY_CHANGE,
+                    | EventMask::VISIBILITY_CHANGE
+                    | EventMask::ENTER_WINDOW,
             ),
         )?
         .check()

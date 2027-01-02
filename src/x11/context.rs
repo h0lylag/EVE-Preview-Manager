@@ -53,6 +53,7 @@ pub struct CachedAtoms {
     pub net_wm_window_type_combo: Atom,
     pub net_wm_window_type_dnd: Atom,
     pub net_wm_name: Atom,
+    pub net_supporting_wm_check: Atom,
     pub net_wm_visible_name: Atom,
 }
 
@@ -208,6 +209,12 @@ impl CachedAtoms {
                 .context("Failed to intern _NET_WM_WINDOW_TYPE_DND atom")?
                 .reply()
                 .context("Failed to get reply for _NET_WM_WINDOW_TYPE_DND atom")?
+                .atom,
+            net_supporting_wm_check: conn
+                .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
+                .context("Failed to intern _NET_SUPPORTING_WM_CHECK atom")?
+                .reply()
+                .context("Failed to get reply for _NET_SUPPORTING_WM_CHECK atom")?
                 .atom,
             net_wm_name: conn
                 .intern_atom(false, b"_NET_WM_NAME")

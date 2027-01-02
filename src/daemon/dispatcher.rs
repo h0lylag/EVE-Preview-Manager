@@ -54,6 +54,15 @@ pub(super) fn handle_event(ctx: &mut EventContext, event: Event) -> Result<()> {
         DestroyNotify(event) => handlers::window::handle_destroy_notify(ctx, event),
         Event::FocusIn(event) => handlers::state::handle_focus_in(ctx, event),
         Event::FocusOut(event) => handlers::state::handle_focus_out(ctx, event),
+        Event::EnterNotify(event) => {
+            if event.mode == NotifyMode::NORMAL
+                && ctx.sources.contains(event.event)
+                && let Some(parent) = &mut ctx.session_state.preview_parent
+            {
+                parent.pointer_entered(event.event, std::time::Instant::now());
+            }
+            Ok(())
+        }
         Event::ButtonPress(event) => handlers::input::handle_button_press(ctx, event),
         Event::ButtonRelease(event) => handlers::input::handle_button_release(ctx, event),
         Event::MotionNotify(event) => handlers::input::handle_motion_notify(ctx, event),

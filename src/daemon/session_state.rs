@@ -25,6 +25,9 @@ pub struct SessionState {
     /// Preview hiding state, including sources awaiting a successful focus observation.
     pub(super) preview_visibility: super::preview_visibility::PreviewVisibility,
 
+    /// Which client the previews belong to, where the window manager needs them to have one.
+    pub(super) preview_parent: Option<super::preview_parent::PreviewParent>,
+
     /// The pending click. A right-button press that starts a drag is not one.
     pub(super) preview_press: Option<PreviewPress>,
 }

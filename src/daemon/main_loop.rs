@@ -26,6 +26,7 @@ use super::cycle_state::{CycleActivation, CycleState};
 use super::dispatcher::{EventContext, handle_event};
 use super::font;
 use super::group_drag::GroupDragState;
+use super::preview_parent::{self, PreviewParent};
 use super::session_state::SessionState;
 use super::source_registry::SourceRegistry;
 use super::thumbnail::Thumbnail;
@@ -556,6 +557,14 @@ async fn run_connected(
     super::window_detection::scan_eve_windows(&mut ctx, &memory.characters)
         .context("Failed to get initial list of tracked source windows")?;
     initialize_thumbnail_borders(&mut ctx);
+    match crate::x11::get_window_manager_name(app_ctx.conn, app_ctx.screen, app_ctx.atoms) {
+        Ok(name) if name == preview_parent::WINDOW_MANAGER => {
+            info!("Running on {name}: the previews follow the focused client");
+            ctx.session_state.preview_parent = Some(PreviewParent::default());
+        }
+        Ok(name) => debug!(name, "Window manager"),
+        Err(error) => debug!(%error, "Could not read the window manager's name"),
+    }
 
     run_event_loop(&mut ctx, hotkeys, sigusr1, config_rx, allowed_windows).await
 }

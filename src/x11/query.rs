@@ -211,6 +211,30 @@ pub fn is_window_minimized(
     Ok(false)
 }
 
+/// Get the name the running window manager gives itself, or an empty one.
+pub fn get_window_manager_name(
+    conn: &RustConnection,
+    screen: &Screen,
+    atoms: &CachedAtoms,
+) -> Result<String> {
+    let check = conn
+        .get_property(
+            false,
+            screen.root,
+            atoms.net_supporting_wm_check,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        )
+        .context("Failed to query _NET_SUPPORTING_WM_CHECK property")?
+        .reply()
+        .context("Failed to get reply for _NET_SUPPORTING_WM_CHECK query")?;
+    match check.value32().and_then(|mut windows| windows.next()) {
+        Some(window) => get_window_title(conn, window, atoms),
+        None => Ok(String::new()),
+    }
+}
+
 /// Get the currently focused window ID, if any
 pub fn get_active_window(
     conn: &RustConnection,
