@@ -3,6 +3,15 @@
 
 use x11rb::protocol::xproto::Window;
 
+/// A button held down on a preview, which acts when it is released over the same preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PreviewPress {
+    pub source: Window,
+    pub button: u8,
+    /// Releasing it toggles Skip instead of switching to the source.
+    pub toggles_skip: bool,
+}
+
 /// Runtime window and focus state, never persisted to disk.
 #[derive(Default)]
 pub struct SessionState {
@@ -16,8 +25,8 @@ pub struct SessionState {
     /// Preview hiding state, including sources awaiting a successful focus observation.
     pub(super) preview_visibility: super::preview_visibility::PreviewVisibility,
 
-    /// Source whose preview received the pending left-button press.
-    pub(super) pressed_preview_source: Option<Window>,
+    /// The pending click. A right-button press that starts a drag is not one.
+    pub(super) preview_press: Option<PreviewPress>,
 }
 
 impl SessionState {
@@ -25,11 +34,14 @@ impl SessionState {
         Self::default()
     }
 
+    /// Forget a pending click on the preview of `source`.
+    pub(super) fn cancel_preview_press(&mut self, source: Window) {
+        self.preview_press.take_if(|press| press.source == source);
+    }
+
     /// Remove a destroyed or stale source from session tracking.
     pub fn remove_window(&mut self, window: Window) {
         self.preview_visibility.source_removed(window);
-        if self.pressed_preview_source == Some(window) {
-            self.pressed_preview_source = None;
-        }
+        self.cancel_preview_press(window);
     }
 }

@@ -83,6 +83,7 @@ pub struct Thumbnail<'a> {
     remembered_character_name: Option<String>,
     pub state: ThumbnailState,
     hidden: bool,            // Cached X11 mapping state.
+    skipped: bool,           // As last drawn, for repaints that do not change it.
     externally_hidden: bool, // Combined manual, focus, population, and active-preview block.
     pub input_state: InputState,
     pub preview_mode: crate::common::types::PreviewMode,
@@ -192,6 +193,7 @@ impl<'a> Thumbnail<'a> {
             remembered_character_name,
             state: ThumbnailState::default(),
             hidden: true,
+            skipped: false,
             externally_hidden,
             input_state: InputState::default(),
             preview_mode,
@@ -389,12 +391,13 @@ impl<'a> Thumbnail<'a> {
 
     /// Rebuilds the overlay and repaints its base so removed marks do not leave pixels behind.
     pub fn border(
-        &self,
+        &mut self,
         display_config: &DisplayConfig,
         focused: bool,
         skipped: bool,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
+        self.skipped = skipped;
         if self.state.is_minimized() {
             return self.repaint(display_config, font_renderer);
         }
@@ -546,6 +549,7 @@ impl<'a> Thumbnail<'a> {
                 self.overlay_identity(display_config),
                 self.dimensions,
                 fill.unwrap_or(HexColor::BLACK),
+                self.skipped,
                 font_renderer,
             );
         }

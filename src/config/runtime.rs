@@ -315,6 +315,7 @@ mod tests {
                 custom_source_thumbnails: HashMap::new(),
                 hotkey_profile_switch: None,
                 hotkey_toggle_skip: None,
+                click_toggle_skip: None,
                 hotkey_toggle_previews: None,
                 client_minimize_show_overlay: false,
             },

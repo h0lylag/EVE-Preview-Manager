@@ -918,7 +918,7 @@ fn damage_unavailable_live_does_not_accumulate_overlay() {
                     .update(&display, events.font_renderer)
                     .unwrap();
             }
-            let thumbnail = &events.eve_clients[&src];
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
             assert!(
                 preview_image(events.app_ctx, thumbnail) == before,
                 "opacity={opacity} unmapped={unmapped}: full updates must not accumulate alpha"
@@ -1189,7 +1189,7 @@ fn identity_changes_preserve_focus_and_current_skip_style() {
                 .toggle_skip(&SourceIdentity::eve("Alice"));
             focus_window(events, src);
             swap_character(ctx, events, src, "Bob");
-            let thumbnail = &events.eve_clients[&src];
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
             assert!(thumbnail.state.is_focused());
             let actual = preview_image(ctx, thumbnail);
             thumbnail
@@ -1206,7 +1206,7 @@ fn identity_changes_preserve_focus_and_current_skip_style() {
                 .unwrap();
             set_title(ctx, src, crate::common::constants::eve::LOGGED_OUT_TITLE);
             handle_event(events, property_event(src, ctx.atoms.wm_name)).unwrap();
-            let thumbnail = &events.eve_clients[&src];
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
             assert!(thumbnail.live_character_name().is_empty());
             assert_eq!(thumbnail.effective_character_name(), "Bob");
             assert!(thumbnail.state.is_focused());
@@ -1305,11 +1305,12 @@ fn check_character_resize(mode: crate::common::types::PreviewMode, minimized: bo
                     PreviewMode::Live => 0x0000FF,
                     PreviewMode::Static { .. } => 0x00FFFF,
                 };
-                let marked = marked && !minimized;
+                // A minimized preview shows the skip mark, but no border.
+                let bordered = marked && !minimized;
                 assert_eq!(pixel(w / 2, h / 4), base, "{case}: interior");
                 assert_eq!(
-                    pixel(1, 1),
-                    if marked { 0x00FF00 } else { base },
+                    pixel(w / 2, 1),
+                    if bordered { 0x00FF00 } else { base },
                     "{case}: border"
                 );
                 assert_eq!(
@@ -1327,7 +1328,12 @@ fn check_character_resize(mode: crate::common::types::PreviewMode, minimized: bo
 
                 // The whole frame matches an explicit repaint at the new size.
                 thumbnail
-                    .border(events.display_config, marked, marked, events.font_renderer)
+                    .border(
+                        events.display_config,
+                        bordered,
+                        marked,
+                        events.font_renderer,
+                    )
                     .unwrap();
                 assert!(preview_image(ctx, thumbnail) == image, "{case}: repaint");
 
@@ -1897,7 +1903,10 @@ fn translucent_border_and_label_share_the_preview_alpha() {
         follow_compositor(events, true);
         draw_damage(drawer, src, gc, &[0x00FF00]);
         let display = events.display_config.clone();
-        events.eve_clients[&src]
+        events
+            .eve_clients
+            .get_mut(&src)
+            .unwrap()
             .border(&display, true, false, events.font_renderer)
             .unwrap();
         // The overlay is drawn before the alpha is applied, so border and label fade with
@@ -3627,11 +3636,11 @@ fn active_hiding_clicks_use_the_pressed_source() {
             // Hiding the pressed preview ends its click.
             handle_event(events, pointer_event(pa, 1, true, KeyButMask::default())).unwrap();
             focus_window(events, a);
-            assert!(events.session_state.pressed_preview_source.is_none());
+            assert!(events.session_state.preview_press.is_none());
             // Queued events for the hidden preview cannot target the one revealed below.
             queued_events(ctx);
             handle_event(events, pointer_event(pa, 1, true, KeyButMask::default())).unwrap();
-            assert!(events.session_state.pressed_preview_source.is_none());
+            assert!(events.session_state.preview_press.is_none());
             for preview in [pa, pb, pb] {
                 handle_event(
                     events,
@@ -3641,6 +3650,110 @@ fn active_hiding_clicks_use_the_pressed_source() {
             }
             assert!(activation_requests(ctx).is_empty());
         })
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn the_configured_click_toggles_skip_instead_of_switching_or_dragging() {
+    use crate::common::types::{Position, SourceIdentity};
+    use crate::config::profile::PreviewClick;
+    let (ctrl, alt) = (KeyButMask::CONTROL, KeyButMask::MOD1);
+    let (shift, locks) = (KeyButMask::SHIFT, KeyButMask::LOCK | KeyButMask::MOD2);
+    let none = KeyButMask::default();
+    with_x11(|ctx| {
+        watch_root_structure(ctx);
+        with_config(ctx, hiding_config(false, false), |events, _| {
+            let source = window(ctx, "EVE - Bob", "eve");
+            handle_event(events, create_event(ctx, source)).unwrap();
+            let start = Position::new(100, 100);
+            events
+                .eve_clients
+                .get_mut(&source)
+                .unwrap()
+                .reposition(start.x, start.y)
+                .unwrap();
+            let preview = events.eve_clients[&source].window();
+            let bob = SourceIdentity::eve("Bob");
+
+            for (click, button, modifiers) in [
+                (PreviewClick::CtrlLeft, 1, ctrl),
+                (PreviewClick::AltLeft, 1, alt),
+                (PreviewClick::CtrlAltLeft, 1, ctrl | alt),
+                (PreviewClick::CtrlRight, 3, ctrl),
+                (PreviewClick::AltRight, 3, alt),
+                (PreviewClick::CtrlAltRight, 3, ctrl | alt),
+            ] {
+                events.daemon_config.profile.click_toggle_skip = Some(click);
+                let held = if button == 1 {
+                    KeyButMask::BUTTON1
+                } else {
+                    KeyButMask::BUTTON3
+                };
+                for other in [1, 3] {
+                    for state in [none, ctrl, alt, ctrl | alt, ctrl | shift, alt | shift] {
+                        let expected = other == button && state == modifiers;
+                        let was_skipped = events.cycle_state.is_skipped(Some(&bob));
+                        queued_events(ctx);
+                        handle_event(events, pointer_event(preview, other, true, state | locks))
+                            .unwrap();
+                        assert_eq!(
+                            events.eve_clients[&source].input_state.dragging,
+                            other == 3 && !expected,
+                            "{click:?}, button {other}, {state:?}"
+                        );
+                        // Letting go of the modifier first doesn't change what was clicked.
+                        handle_event(events, pointer_event(preview, other, false, none)).unwrap();
+                        assert_eq!(
+                            events.cycle_state.is_skipped(Some(&bob)) != was_skipped,
+                            expected,
+                            "{click:?}, button {other}, {state:?}"
+                        );
+                        assert_eq!(
+                            activation_requests(ctx).is_empty(),
+                            other == 3 || expected,
+                            "{click:?}, button {other}, {state:?}"
+                        );
+                    }
+                }
+
+                // Released elsewhere, it does nothing.
+                let was_skipped = events.cycle_state.is_skipped(Some(&bob));
+                events
+                    .eve_clients
+                    .get_mut(&source)
+                    .unwrap()
+                    .reposition(start.x, start.y)
+                    .unwrap();
+                handle_event(events, pointer_event(preview, button, true, modifiers)).unwrap();
+                handle_event(events, drag_motion(preview, modifiers | held)).unwrap();
+                assert_eq!(events.eve_clients[&source].current_position, start);
+                let Event::ButtonRelease(mut release) =
+                    pointer_event(preview, button, false, modifiers | held)
+                else {
+                    unreachable!()
+                };
+                (release.root_x, release.root_y) = (900, 700);
+                handle_event(events, Event::ButtonRelease(release)).unwrap();
+                assert_eq!(events.cycle_state.is_skipped(Some(&bob)), was_skipped);
+
+                // The second button still makes it a group drag.
+                let other = if button == 1 { 3 } else { 1 };
+                handle_event(events, pointer_event(preview, button, true, modifiers)).unwrap();
+                handle_event(
+                    events,
+                    pointer_event(preview, other, true, modifiers | held),
+                )
+                .unwrap();
+                assert!(events.group_drag_state.is_active());
+                for released in [button, other] {
+                    handle_event(events, pointer_event(preview, released, false, modifiers))
+                        .unwrap();
+                }
+                assert_eq!(events.cycle_state.is_skipped(Some(&bob)), was_skipped);
+                assert!(activation_requests(ctx).is_empty());
+            }
+        });
     });
 }
 
@@ -3876,7 +3989,7 @@ fn destroyed_preview_cannot_retarget_queued_press() {
                 pointer_event(old_preview, 1, true, KeyButMask::default()),
             )
             .unwrap();
-            assert!(events.session_state.pressed_preview_source.is_none());
+            assert!(events.session_state.preview_press.is_none());
             handle_event(
                 events,
                 pointer_event(survivor, 1, false, KeyButMask::BUTTON1),
@@ -4115,7 +4228,7 @@ fn preview_input_rejects_other_screen_coordinates() {
             release.same_screen = false;
             handle_event(events, Event::ButtonRelease(release)).unwrap();
             assert!(activation_requests(ctx).is_empty());
-            assert!(events.session_state.pressed_preview_source.is_none());
+            assert!(events.session_state.preview_press.is_none());
 
             // Root fallback is allowed only for coordinates on our actual root.
             for (event_window, root, same_screen, accepted) in [
@@ -4133,7 +4246,7 @@ fn preview_input_rejects_other_screen_coordinates() {
                 press.same_screen = same_screen;
                 handle_event(events, Event::ButtonPress(press)).unwrap();
                 assert_eq!(
-                    events.session_state.pressed_preview_source,
+                    events.session_state.preview_press.map(|press| press.source),
                     accepted.then_some(source)
                 );
             }
@@ -4370,10 +4483,13 @@ fn identity_change_cancels_click_even_when_the_new_preview_stays_visible() {
             )
             .unwrap();
             swap_character(ctx, events, source, "Bob");
-            assert_eq!(events.session_state.pressed_preview_source, Some(source));
+            assert_eq!(
+                events.session_state.preview_press.map(|press| press.source),
+                Some(source)
+            );
             swap_character(ctx, events, source, "Alice");
             assert_visible(ctx, events, source, true);
-            assert!(events.session_state.pressed_preview_source.is_none());
+            assert!(events.session_state.preview_press.is_none());
             handle_event(
                 events,
                 pointer_event(preview, 1, false, KeyButMask::BUTTON1),

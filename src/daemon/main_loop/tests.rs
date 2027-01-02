@@ -937,7 +937,7 @@ fn toggle_skip_survives_border_failure() {
                 events
                     .sources
                     .register(src, TrackedSource::from(identity.clone()));
-                let thumbnail = Thumbnail::new(
+                let mut thumbnail = Thumbnail::new(
                     render_ctx,
                     identity.kind,
                     identity.name.clone(),

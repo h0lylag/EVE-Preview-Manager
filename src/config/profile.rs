@@ -110,6 +110,40 @@ pub enum LoggedOutUnidentifiedCycleMode {
     AppendToGroups,
 }
 
+/// A click on a preview with Ctrl, Alt or both held, for an action other than switching to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewClick {
+    CtrlLeft,
+    AltLeft,
+    CtrlAltLeft,
+    CtrlRight,
+    AltRight,
+    CtrlAltRight,
+}
+
+impl PreviewClick {
+    pub const ALL: [Self; 6] = [
+        Self::CtrlLeft,
+        Self::AltLeft,
+        Self::CtrlAltLeft,
+        Self::CtrlRight,
+        Self::AltRight,
+        Self::CtrlAltRight,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::CtrlLeft => "Ctrl + left-click",
+            Self::AltLeft => "Alt + left-click",
+            Self::CtrlAltLeft => "Ctrl + Alt + left-click",
+            Self::CtrlRight => "Ctrl + right-click",
+            Self::AltRight => "Alt + right-click",
+            Self::CtrlAltRight => "Ctrl + Alt + right-click",
+        }
+    }
+}
+
 /// Top-level configuration with profile support
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -315,6 +349,10 @@ pub struct Profile {
     #[serde(default)]
     pub hotkey_toggle_skip: Option<crate::config::HotkeyBinding>,
 
+    /// Click on a preview that does the same for the source it shows.
+    #[serde(default)]
+    pub click_toggle_skip: Option<PreviewClick>,
+
     /// Hotkey to toggle visibility of all thumbnails (ephemeral)
     #[serde(default)]
     pub hotkey_toggle_previews: Option<crate::config::HotkeyBinding>,
@@ -475,6 +513,7 @@ impl Default for Profile {
             hotkey_cycle_reset_index: false,
             hotkey_profile_switch: None,
             hotkey_toggle_skip: None,     // User must configure
+            click_toggle_skip: None,      // User must configure
             hotkey_toggle_previews: None, // User must configure
             cycle_groups: vec![CycleGroup::default_group()],
             character_hotkeys: HashMap::new(),
