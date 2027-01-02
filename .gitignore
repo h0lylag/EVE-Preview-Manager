@@ -1,10 +1,16 @@
+# Build output
+/target/
+/dist/
+/result
+/result-*
 
-.agent/
-docs/
-CLAUDE.md
-target/
-dist/
-result
-build-dist.sh
-.mcp.json
-.codex/
+# Local files
+/docs/
+/build-dist.sh
+/.direnv/
+/.vscode/
+/.agents/
+/.codex/
+/.claude/
+/.mcp.json
+AGENTS.md
