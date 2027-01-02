@@ -1,5 +1,6 @@
 //! Application manager - primary interface for configuration and daemon control
 
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,12 +14,15 @@ use tracing::{debug, error, info, warn};
 use super::components;
 use crate::common::constants::manager_ui::*;
 use crate::config::backup::BackupManager;
-use crate::config::profile::Config;
+use crate::config::profile::{Config, HideInTray};
 use crate::manager::components::profile_selector::ProfileSelector;
 use crate::manager::components::tray::AppTray;
+use crate::manager::native_window::NativeWindow;
 use crate::manager::state::{ManagerTab, SharedState, StatusMessage};
 use crate::manager::utils::load_window_icon;
-use crate::manager::window_lifecycle::{StartupMode, WindowConditions, WindowLifecycle};
+use crate::manager::window_lifecycle::{
+    StartupMode, WindowAction, WindowConditions, WindowLifecycle,
+};
 
 struct ManagerApp {
     state: Arc<Mutex<SharedState>>,
@@ -36,6 +40,8 @@ struct ManagerApp {
 
     active_tab: ManagerTab,
     window_lifecycle: WindowLifecycle,
+    /// Opened with the first frame. Empty if that failed.
+    native_window: OnceCell<Option<NativeWindow>>,
 }
 
 /// Recovery owns no Manager resources, so closing it cannot save configuration.
@@ -153,8 +159,35 @@ impl eframe::App for Application {
     }
 }
 
+/// winit has to know whether the window is visible, so eframe does the showing and hiding itself.
+fn apply_window_action(
+    ctx: &egui::Context,
+    window: Option<&mut NativeWindow>,
+    action: WindowAction,
+) {
+    let told = window.is_some_and(|window| {
+        let result = match action {
+            WindowAction::HideToTray => window.hide(),
+            WindowAction::Show => window.restore_place(),
+            WindowAction::Activate => window.activate(),
+        };
+        result
+            .inspect_err(|error| warn!(%error, ?action, "Failed to ask the window manager"))
+            .is_ok()
+    });
+    match action {
+        WindowAction::HideToTray => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
+        WindowAction::Show => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true)),
+        WindowAction::Activate if told => {}
+        WindowAction::Activate => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+}
+
 fn window_startup_mode(config: &Config) -> StartupMode {
-    if config.global.minimize_to_tray && config.global.start_minimized_to_tray {
+    if config.global.hide_in_tray != HideInTray::Never && config.global.start_minimized_to_tray {
         StartupMode::HideWhenTrayReady
     } else {
         StartupMode::Show
@@ -222,6 +255,7 @@ impl ManagerApp {
 
             runtime.block_on(async move {
                 let is_flatpak = std::env::var("FLATPAK_ID").is_ok();
+                // True until ksni says otherwise, which it does while it creates the icon.
                 let (tray_online, mut online) = watch::channel(true);
                 let tray = AppTray {
                     state: state_clone,
@@ -232,12 +266,16 @@ impl ManagerApp {
                     online: tray_online,
                 };
 
-                let result = if is_flatpak {
+                if is_flatpak {
                     info!("Running in Flatpak: spawning tray without D-Bus name");
-                    tray.disable_dbus_name(true).spawn().await
-                } else {
-                    tray.spawn().await
-                };
+                }
+                // At login EPM may start before the desktop's tray. ksni then reports the tray as
+                // offline and adds the icon once there is one, instead of giving up.
+                let result = tray
+                    .disable_dbus_name(is_flatpak)
+                    .assume_sni_available(true)
+                    .spawn()
+                    .await;
 
                 match result {
                     Ok(handle) => {
@@ -294,6 +332,7 @@ impl ManagerApp {
             sources_state: components::sources::SourcesTab::default(),
             active_tab: ManagerTab::Behavior,
             window_lifecycle,
+            native_window: OnceCell::new(),
         }
     }
 }
@@ -363,23 +402,39 @@ impl ManagerApp {
         }
 
         // Read the native state used for lifecycle and geometry updates.
-        let (is_minimized, inner_rect) = ctx.input(|input| {
+        let (is_minimized, close_requested, inner_rect) = ctx.input(|input| {
             let viewport = input.viewport();
-            (viewport.minimized.unwrap_or(false), viewport.inner_rect)
+            (
+                viewport.minimized.unwrap_or(false),
+                viewport.close_requested(),
+                viewport.inner_rect,
+            )
         });
 
         let tray_ready = self.tray_ready.load(Ordering::Acquire);
 
-        self.window_lifecycle.update(
-            ctx,
-            WindowConditions {
-                minimize_to_tray_enabled: state.config.global.minimize_to_tray,
-                start_hidden_enabled: state.config.global.start_minimized_to_tray,
-                tray_ready,
-                is_minimized,
-                now: Instant::now(),
-            },
-        );
+        // The tray's Quit closes the window too, and must end EPM.
+        let close_requested = close_requested && !state.should_quit;
+        let native_window = self.native_window.get_mut().and_then(Option::as_mut);
+        let is_mapped = native_window
+            .as_ref()
+            .is_none_or(|window| window.is_mapped().unwrap_or(true));
+
+        let conditions = WindowConditions {
+            hide_in_tray: state.config.global.hide_in_tray,
+            start_hidden_enabled: state.config.global.start_minimized_to_tray,
+            tray_ready,
+            is_minimized,
+            is_mapped,
+            close_requested,
+            now: Instant::now(),
+        };
+        if conditions.closes_to_tray() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if let Some(action) = self.window_lifecycle.update(conditions) {
+            apply_window_action(ctx, native_window, action);
+        }
 
         // Try to get window size from viewport inner_rect first, fall back to content_rect
         let (new_width, new_height) = if let Some(inner_rect) = inner_rect {
@@ -426,7 +481,12 @@ impl eframe::App for ManagerApp {
         }
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.native_window.get_or_init(|| {
+            NativeWindow::new(frame)
+                .inspect_err(|error| error!(%error, "The window cannot use the system tray fully"))
+                .ok()
+        });
         self.update_logic(ctx);
     }
 

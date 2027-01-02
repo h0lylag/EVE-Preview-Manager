@@ -122,6 +122,57 @@ pub struct Config {
     pub profiles: Vec<Profile>,
 }
 
+/// When the Manager window hides in the system tray instead of being minimized or closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HideInTray {
+    #[default]
+    Never,
+    WhenClosed,
+    WhenMinimized,
+    WhenMinimizedOrClosed,
+}
+
+impl HideInTray {
+    pub fn when_minimized(self) -> bool {
+        matches!(self, Self::WhenMinimized | Self::WhenMinimizedOrClosed)
+    }
+
+    pub fn when_closed(self) -> bool {
+        matches!(self, Self::WhenClosed | Self::WhenMinimizedOrClosed)
+    }
+}
+
+/// Reads the setting from files of version 1.10 and older too, which had "minimize_to_tray".
+mod hide_in_tray {
+    use super::HideInTray;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Setting {
+        hide_in_tray: Option<HideInTray>,
+        #[serde(default, skip_serializing)]
+        minimize_to_tray: bool,
+    }
+
+    pub fn serialize<S: Serializer>(value: &HideInTray, to: S) -> Result<S::Ok, S::Error> {
+        let setting = Setting {
+            hide_in_tray: Some(*value),
+            minimize_to_tray: false,
+        };
+        setting.serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<HideInTray, D::Error> {
+        let setting = Setting::deserialize(from)?;
+        Ok(match (setting.hide_in_tray, setting.minimize_to_tray) {
+            (Some(value), _) => value,
+            (None, true) => HideInTray::WhenMinimized,
+            (None, false) => HideInTray::Never,
+        })
+    }
+}
+
 /// Global application settings (applies to all profiles)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalSettings {
@@ -137,8 +188,8 @@ pub struct GlobalSettings {
     pub backup_interval_days: u32,
     #[serde(default = "default_backup_retention_count")]
     pub backup_retention_count: u32,
-    #[serde(default)]
-    pub minimize_to_tray: bool,
+    #[serde(flatten, with = "hide_in_tray")]
+    pub hide_in_tray: HideInTray,
     #[serde(default)]
     pub start_minimized_to_tray: bool,
 }
@@ -447,7 +498,7 @@ impl Default for GlobalSettings {
             backup_enabled: default_backup_enabled(),
             backup_interval_days: default_backup_interval_days(),
             backup_retention_count: default_backup_retention_count(),
-            minimize_to_tray: false,
+            hide_in_tray: HideInTray::default(),
             start_minimized_to_tray: false,
         }
     }

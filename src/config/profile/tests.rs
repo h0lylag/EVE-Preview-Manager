@@ -662,8 +662,42 @@ fn test_global_settings_defaults() {
         settings.backup_retention_count,
         crate::common::constants::config::backup::RETENTION_COUNT
     );
-    assert!(!settings.minimize_to_tray);
+    assert_eq!(settings.hide_in_tray, HideInTray::Never);
     assert!(!settings.start_minimized_to_tray);
+}
+
+#[test]
+fn the_tray_setting_of_older_versions_is_carried_over() {
+    let read = |json| {
+        let settings: GlobalSettings = serde_json::from_value(json).unwrap();
+        settings.hide_in_tray
+    };
+    use serde_json::json;
+    assert_eq!(read(json!({})), HideInTray::Never);
+    assert_eq!(read(json!({"minimize_to_tray": false})), HideInTray::Never);
+    assert_eq!(
+        read(json!({"minimize_to_tray": true, "backup_enabled": false})),
+        HideInTray::WhenMinimized
+    );
+    assert_eq!(
+        read(json!({"minimize_to_tray": true, "hide_in_tray": "when_closed"})),
+        HideInTray::WhenClosed
+    );
+
+    for hide_in_tray in [
+        HideInTray::Never,
+        HideInTray::WhenClosed,
+        HideInTray::WhenMinimized,
+        HideInTray::WhenMinimizedOrClosed,
+    ] {
+        let settings = GlobalSettings {
+            hide_in_tray,
+            ..GlobalSettings::default()
+        };
+        let json = serde_json::to_value(settings).unwrap();
+        assert_eq!(json.get("minimize_to_tray"), None);
+        assert_eq!(read(json), hide_in_tray);
+    }
 }
 
 #[test]

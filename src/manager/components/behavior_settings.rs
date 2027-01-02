@@ -2,7 +2,7 @@
 
 use crate::common::constants::manager_ui::*;
 use crate::config::backup::BackupManager;
-use crate::config::profile::{GlobalSettings, LoggedOutUnidentifiedCycleMode, Profile};
+use crate::config::profile::{GlobalSettings, HideInTray, LoggedOutUnidentifiedCycleMode, Profile};
 
 use eframe::egui;
 use jiff::ZonedDateTime;
@@ -105,13 +105,32 @@ fn behavior_settings(
     ui.label(egui::RichText::new("Behavior Settings").strong());
     ui.add_space(ITEM_SPACING);
 
-    if ui
-        .checkbox(&mut global.minimize_to_tray, "Minimize to system tray")
-        .changed()
-    {
-        *action = BehaviorSettingsAction::SettingsChanged;
-    }
-    if global.minimize_to_tray {
+    ui.horizontal(|ui| {
+        ui.label("Hide in the tray:");
+        let name = |value| match value {
+            HideInTray::Never => "Never",
+            HideInTray::WhenClosed => "When closed",
+            HideInTray::WhenMinimized => "When minimized",
+            HideInTray::WhenMinimizedOrClosed => "When minimized or closed",
+        };
+        let previous = global.hide_in_tray;
+        egui::ComboBox::from_id_salt("hide_in_tray")
+            .selected_text(name(previous))
+            .show_ui(ui, |ui| {
+                for value in [
+                    HideInTray::Never,
+                    HideInTray::WhenClosed,
+                    HideInTray::WhenMinimized,
+                    HideInTray::WhenMinimizedOrClosed,
+                ] {
+                    ui.selectable_value(&mut global.hide_in_tray, value, name(value));
+                }
+            });
+        if global.hide_in_tray != previous {
+            *action = BehaviorSettingsAction::SettingsChanged;
+        }
+    });
+    if global.hide_in_tray != HideInTray::Never {
         ui.indent("start_minimized_to_tray_indent", |ui| {
             if ui
                 .checkbox(
@@ -126,7 +145,7 @@ fn behavior_settings(
     }
     helper_label(
         ui,
-        "When enabled, minimizing the window hides it to the system tray",
+        "Keeps this window in the system tray instead of minimizing or closing it. Click the tray icon to open it again, or right-click it and choose Quit to exit.",
     );
     ui.add_space(ITEM_SPACING);
 

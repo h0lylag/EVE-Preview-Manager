@@ -924,6 +924,7 @@ dependencies = [
  "ksni",
  "libc",
  "png",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tar",
