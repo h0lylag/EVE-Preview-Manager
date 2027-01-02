@@ -44,6 +44,9 @@ impl SessionState {
 
     /// Remove a destroyed or stale source from session tracking.
     pub fn remove_window(&mut self, window: Window) {
+        if let Some(parent) = &mut self.preview_parent {
+            parent.source_removed(window, std::time::Instant::now());
+        }
         self.preview_visibility.source_removed(window);
         self.cancel_preview_press(window);
     }

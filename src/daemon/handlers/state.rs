@@ -81,7 +81,7 @@ pub(in crate::daemon) fn reconcile_previews(ctx: &mut EventContext) {
         session,
         eve_client_count,
     );
-    let decisions: Vec<(Window, bool)> = ctx
+    let mut decisions: Vec<(Window, bool)> = ctx
         .eve_clients
         .iter()
         .map(|(&source, thumbnail)| {
@@ -92,6 +92,10 @@ pub(in crate::daemon) fn reconcile_previews(ctx: &mut EventContext) {
             (source, blocked)
         })
         .collect();
+    // Satellite stacks the popups in mapping order. Keep that order stable on reattachment.
+    if session.preview_parent.is_some() {
+        decisions.sort_unstable_by_key(|(source, _)| ctx.eve_clients[source].window());
+    }
     // Hiding unmaps the grab window, so end any click or drag it owns first. This is
     // idempotent, so a preview already hidden by a failed unmap is still cleaned up.
     for &(source, blocked) in &decisions {

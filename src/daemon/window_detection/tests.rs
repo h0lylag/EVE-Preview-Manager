@@ -6174,3 +6174,127 @@ fn one_pixel_frame_is_not_read() {
         assert!(errors.is_empty(), "{errors:?}");
     });
 }
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn satellite_detach_blocks_reveals_and_creation_until_the_full_gap_elapses() {
+    use crate::daemon::preview_parent;
+    use std::time::{Duration, Instant};
+    with_x11(|ctx| {
+        watch_root_structure(ctx);
+        with_config(ctx, hiding_config(false, true), |events, _| {
+            let [a, b, c] = ["EVE - A", "EVE - B", "EVE - C"].map(|name| window(ctx, name, "eve"));
+            for source in [a, b] {
+                handle_event(events, create_event(ctx, source)).unwrap();
+            }
+            events.session_state.preview_parent = Some(Default::default());
+            focus_window(events, a);
+            assert_visible(ctx, events, b, true);
+            // A stale clock simulates time spent waiting for checked unmaps.
+            let stale = Instant::now() - Duration::from_secs(1);
+            events
+                .session_state
+                .preview_parent
+                .as_mut()
+                .unwrap()
+                .pointer_entered(a, stale);
+            let start = Instant::now();
+            preview_parent::follow_focus(events, stale);
+            let deadline = events
+                .session_state
+                .preview_parent
+                .as_ref()
+                .unwrap()
+                .deadline()
+                .unwrap();
+            assert!(deadline >= start + Duration::from_millis(50));
+            assert_visible(ctx, events, b, false);
+            focus_window(events, b);
+            assert_visible(ctx, events, a, false);
+            handle_event(events, create_event(ctx, c)).unwrap();
+            focus_window(events, a);
+            assert_visible(ctx, events, b, false);
+            assert_visible(ctx, events, c, false);
+            preview_parent::follow_focus(events, deadline);
+            assert_visible(ctx, events, a, false);
+            assert_visible(ctx, events, b, true);
+            assert_visible(ctx, events, c, true);
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn satellite_recovers_constrained_positions_on_remap_and_parent_resize() {
+    use crate::daemon::preview_parent;
+    use std::time::{Duration, Instant};
+    with_x11(|ctx| {
+        watch_root_structure(ctx);
+        with_config(ctx, hiding_config(false, false), |events, rx| {
+            let sources = ["EVE - A", "EVE - B"].map(|name| window(ctx, name, "eve"));
+            for (source, x) in sources.into_iter().zip([100, 500]) {
+                handle_event(events, create_event(ctx, source)).unwrap();
+                events
+                    .eve_clients
+                    .get_mut(&source)
+                    .unwrap()
+                    .reposition(x, 100)
+                    .unwrap();
+            }
+            events.session_state.preview_parent = Some(Default::default());
+            focus_window(events, sources[0]);
+            drain_messages(rx);
+            let windows = sources.map(|source| events.eve_clients[&source].window());
+            let constrain = || {
+                for w in windows {
+                    ctx.conn
+                        .configure_window(w, &ConfigureWindowAux::new().x(230))
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+            };
+            let xs = || windows.map(|w| ctx.conn.get_geometry(w).unwrap().reply().unwrap().x);
+            constrain();
+            let t = Instant::now();
+            events
+                .session_state
+                .preview_parent
+                .as_mut()
+                .unwrap()
+                .pointer_entered(sources[0], t);
+            preview_parent::follow_focus(events, t);
+            let deadline = events
+                .session_state
+                .preview_parent
+                .as_ref()
+                .unwrap()
+                .deadline()
+                .unwrap();
+            preview_parent::follow_focus(events, deadline);
+            assert_eq!(xs(), [100, 500]);
+            constrain();
+            for window in [windows[0], sources[0]] {
+                handle_event(
+                    events,
+                    Event::ConfigureNotify(ConfigureNotifyEvent {
+                        window,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                let due = events
+                    .session_state
+                    .preview_parent
+                    .as_ref()
+                    .unwrap()
+                    .deadline();
+                assert_eq!(due.is_some(), window == sources[0]);
+            }
+            preview_parent::follow_focus(events, deadline + Duration::from_secs(1));
+            assert_eq!(xs(), [100, 500]);
+            assert_eq!(positions(events, sources), [(100, 100), (500, 100)]);
+            assert!(published_updates(rx).is_empty());
+        });
+    });
+}

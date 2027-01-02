@@ -15,6 +15,7 @@ use crate::config::{DaemonConfig, DisplayConfig};
 /// A snapshot shared by every preview in one reconciliation pass.
 pub(super) struct VisibilityContext<'a> {
     display: &'a DisplayConfig,
+    detached: bool,
     runtime_hidden: bool,
     focus_hidden: bool,
     eve_client_count: usize,
@@ -29,6 +30,10 @@ impl<'a> VisibilityContext<'a> {
     ) -> Self {
         Self {
             display,
+            detached: session
+                .preview_parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_detached()),
             runtime_hidden: config.runtime_hidden,
             focus_hidden: session.focus_hidden,
             eve_client_count,
@@ -81,7 +86,8 @@ impl PreviewVisibility {
         kind: SourceKind,
         context: &VisibilityContext<'_>,
     ) -> bool {
-        context.runtime_hidden
+        context.detached
+            || context.runtime_hidden
             || (context.display.hide_when_no_focus && context.focus_hidden)
             || (context.display.hide_when_single_client
                 && kind.is_eve()

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use x11rb::protocol::xproto::Window;
 
-use super::dispatcher::EventContext;
+use super::{dispatcher::EventContext, handlers::state::reconcile_previews};
 
 /// The name xwayland-satellite gives itself as the window manager.
 pub(super) const WINDOW_MANAGER: &str = "xwayland-satellite";
@@ -24,18 +24,29 @@ const POINTER_GRACE: Duration = Duration::from_millis(600);
 const UNMAPPED: Duration = Duration::from_millis(50);
 /// How long to wait before looking again whether a drag has ended.
 const DRAG_RECHECK: Duration = Duration::from_millis(100);
+const RESIZE_SETTLE: Duration = Duration::from_millis(120);
+
+#[derive(Debug, Default, Clone, Copy)]
+enum Phase {
+    #[default]
+    Idle,
+    WaitingToDetach(Instant),
+    // Block visibility before the first X request. Start the timer after the last reply.
+    Unmapping,
+    Detached {
+        map_at: Instant,
+        focus_changed: bool,
+    },
+}
 
 #[derive(Debug, Default)]
 pub(super) struct PreviewParent {
     focused: Option<Window>,
-    /// The source the pointer entered last.
     hovered: Option<Window>,
-    /// The source the previews are believed to belong to. None while they are unmapped.
     attached: Option<Window>,
-    /// When to unmap the previews.
-    due: Option<Instant>,
-    /// When to map them again. Nothing else is due until then.
-    map_at: Option<Instant>,
+    phase: Phase,
+    // Resize notifications are independent of focus changes.
+    restore_at: Option<Instant>,
 }
 
 impl PreviewParent {
@@ -44,49 +55,90 @@ impl PreviewParent {
             return;
         }
         self.focused = Some(source);
-        self.due = (self.attached != Some(source)).then(|| {
-            if self.hovered == Some(source) {
-                now
-            } else {
-                now + POINTER_GRACE
-            }
-        });
+        if let Phase::Detached { focus_changed, .. } = &mut self.phase {
+            *focus_changed = true;
+            return;
+        }
+        self.phase = if self.attached == Some(source) {
+            Phase::Idle
+        } else if self.hovered == Some(source) {
+            Phase::WaitingToDetach(now)
+        } else {
+            Phase::WaitingToDetach(now + POINTER_GRACE)
+        };
     }
 
     pub(super) fn pointer_entered(&mut self, source: Window, now: Instant) {
         self.hovered = Some(source);
-        // Passing over an unfocused client next to the focused one leaves the previews alone.
-        if self.focused == Some(source) && self.attached != Some(source) {
-            self.due = Some(now);
+        if !self.is_detached() && self.focused == Some(source) && self.attached != Some(source) {
+            self.phase = Phase::WaitingToDetach(now);
+        }
+    }
+
+    pub(super) fn source_removed(&mut self, source: Window, now: Instant) {
+        self.hovered.take_if(|id| *id == source);
+        let lost_parent = self.attached.take_if(|id| *id == source).is_some();
+        if self.focused.take_if(|id| *id == source).is_some() {
+            self.restore_at = None;
+            if !self.is_detached() {
+                self.phase = Phase::Idle;
+            }
+        } else if lost_parent && self.focused.is_some() {
+            self.phase = Phase::WaitingToDetach(now);
+        }
+    }
+
+    pub(super) fn is_detached(&self) -> bool {
+        matches!(self.phase, Phase::Unmapping | Phase::Detached { .. })
+    }
+
+    pub(super) fn configured(&mut self, window: Window, now: Instant) {
+        if self.focused == Some(window) {
+            self.restore_at = Some(now + RESIZE_SETTLE);
         }
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.map_at.or(self.due)
+        match self.phase {
+            Phase::Idle => self.restore_at,
+            Phase::WaitingToDetach(at) => Some(self.restore_at.map_or(at, |t| t.min(at))),
+            Phase::Unmapping => None,
+            Phase::Detached { map_at, .. } => Some(map_at),
+        }
     }
 
     fn is_due(&self, now: Instant) -> bool {
-        self.map_at.is_none() && self.due.is_some_and(|due| now >= due)
+        matches!(self.phase, Phase::WaitingToDetach(at) if now >= at)
     }
 
     fn postpone(&mut self, now: Instant) {
-        self.due = Some(now + DRAG_RECHECK);
+        if self.is_due(now) {
+            self.phase = Phase::WaitingToDetach(now + DRAG_RECHECK);
+        }
+        if self.restore_at.is_some_and(|at| now >= at) {
+            self.restore_at = Some(now + DRAG_RECHECK);
+        }
     }
 
     fn detached(&mut self, now: Instant) {
-        self.due = None;
         self.attached = None;
-        self.map_at = Some(now + UNMAPPED);
+        self.phase = Phase::Detached {
+            map_at: now + UNMAPPED,
+            focus_changed: false,
+        };
     }
 
     fn reattached(&mut self, now: Instant) {
-        self.map_at = None;
+        let Phase::Detached { focus_changed, .. } = self.phase else {
+            return;
+        };
+        self.restore_at = None;
         self.attached = self.hovered.or(self.focused);
-        // The focus may have moved on meanwhile, to a client the pointer has yet to reach.
-        self.due = self
-            .due
-            .filter(|_| self.attached != self.focused)
-            .map(|_| now + POINTER_GRACE);
+        self.phase = if focus_changed && self.focused.is_some() && self.attached != self.focused {
+            Phase::WaitingToDetach(now + POINTER_GRACE)
+        } else {
+            Phase::Idle
+        };
     }
 }
 
@@ -95,22 +147,18 @@ pub(super) fn follow_focus(ctx: &mut EventContext<'_, '_>, now: Instant) {
     let Some(parent) = &mut ctx.session_state.preview_parent else {
         return;
     };
-    if parent.map_at.is_some_and(|map_at| now >= map_at) {
-        parent.reattached(now);
-        debug!(?parent, "Mapping the previews again to follow the focus");
-        // Popups stack in the order they are mapped; keep to the one the previews were made in.
-        let mut previews: Vec<_> = ctx.eve_clients.values().collect();
-        previews.sort_unstable_by_key(|thumbnail| thumbnail.window());
-        for thumbnail in previews {
-            if let Err(error) = thumbnail.attach() {
-                warn!(character = %thumbnail.character_name, %error, "Failed to map a preview again");
-            }
-        }
-    }
-    if !parent.is_due(now) {
+    if parent.deadline().is_none_or(|at| now < at) {
         return;
     }
-    // Unmapping the preview under the pointer would end the drag.
+    if parent.is_detached() {
+        parent.reattached(now);
+        debug!(?parent, "Mapping the previews again to follow the focus");
+        restore_positions(ctx);
+        reconcile_previews(ctx);
+        return;
+    }
+    // Unmapping loses the grab. Repositioning during a satellite drag also
+    // changes the root coordinates that will be reported on release.
     if ctx.group_drag_state.is_active()
         || ctx
             .eve_clients
@@ -120,13 +168,29 @@ pub(super) fn follow_focus(ctx: &mut EventContext<'_, '_>, now: Instant) {
         parent.postpone(now);
         return;
     }
+    if !parent.is_due(now) {
+        parent.restore_at = None;
+        restore_positions(ctx);
+        return;
+    }
+    // Block every path that can show a preview, including newly discovered clients.
+    parent.phase = Phase::Unmapping;
+    reconcile_previews(ctx);
+    // Every unmap waits for X. Give the last window the entire interval too.
+    if let Some(parent) = &mut ctx.session_state.preview_parent {
+        parent.detached(now.max(Instant::now()));
+    }
+}
+
+/// Satellite can slide several popups to the same edge of a narrow tile.
+/// The requested layout stays authoritative even when X reports a constrained position.
+fn restore_positions(ctx: &EventContext<'_, '_>) {
     for thumbnail in ctx.eve_clients.values() {
-        if let Err(error) = thumbnail.detach() {
-            warn!(character = %thumbnail.character_name, %error, "Failed to unmap a preview");
+        let position = thumbnail.current_position;
+        if let Err(error) = thumbnail.queue_reposition(position.x, position.y) {
+            warn!(character = %thumbnail.character_name, %error, "Failed to restore preview position");
         }
     }
-    // Each unmap waits for the X server, and the last preview needs the whole gap as well.
-    parent.detached(now.max(Instant::now()));
 }
 
 #[cfg(test)]
@@ -175,6 +239,7 @@ mod tests {
         parent.detached(now);
         parent.reattached(now);
         assert_eq!(parent.attached, Some(A), "the pointer decides");
+        assert_eq!(parent.deadline(), None, "wait for the pointer to enter B");
 
         parent.pointer_entered(B, now);
         assert!(parent.is_due(now));
@@ -233,5 +298,32 @@ mod tests {
         assert_eq!(parent.deadline(), Some(mapped + POINTER_GRACE));
         parent.pointer_entered(A, mapped);
         assert!(parent.is_due(mapped));
+    }
+
+    #[test]
+    fn closing_the_old_parent_reattaches_to_the_surviving_client() {
+        let now = Instant::now();
+        let mut parent = attached_to_a(now);
+        parent.focus(B, now);
+        parent.source_removed(A, now);
+        assert!(parent.is_due(now));
+        parent.detached(now);
+        parent.reattached(now + UNMAPPED);
+        assert_eq!(parent.attached, Some(B));
+    }
+
+    #[test]
+    fn closing_a_client_during_unmap_preserves_the_deadline() {
+        let now = Instant::now();
+        let mut parent = attached_to_a(now);
+        parent.detached(now);
+        parent.source_removed(A, now);
+        assert_eq!(parent.focused, None);
+        assert_eq!(parent.hovered, None);
+        parent.focus(B, now);
+        assert_eq!(parent.deadline(), Some(now + UNMAPPED));
+        parent.reattached(now + UNMAPPED);
+        assert_eq!(parent.attached, Some(B));
+        assert_eq!(parent.deadline(), None);
     }
 }
