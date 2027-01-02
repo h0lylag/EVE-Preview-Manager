@@ -13,6 +13,7 @@ use crate::common::types::{Dimensions, Position, SourceIdentity, SourceKind, Thu
 use crate::config::DisplayConfig;
 use crate::x11::AppContext;
 
+use super::damage_metrics::DamageMetrics;
 use super::font::FontRenderer;
 use super::overlay::OverlayIdentity;
 use super::renderer::ThumbnailRenderer;
@@ -47,6 +48,16 @@ fn preview_visible(enabled: bool, render_override: Option<bool>, blocked: bool) 
     render_override.unwrap_or(enabled) && !blocked
 }
 
+/// Result of handling source damage, not a promise of server/GPU completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DamageUpdate {
+    Hidden,
+    Static,
+    Minimized,
+    LiveCaptured,
+    LiveUnavailable,
+}
+
 #[derive(Debug, Default)]
 pub struct InputState {
     pub dragging: bool,
@@ -71,7 +82,7 @@ pub struct Thumbnail<'a> {
     remembered_character_name: Option<String>,
     pub state: ThumbnailState,
     hidden: bool,            // Cached X11 mapping state.
-    externally_hidden: bool, // Combined preview-toggle and focus block.
+    externally_hidden: bool, // Combined manual, focus, population, and active-preview block.
     pub input_state: InputState,
     pub preview_mode: crate::common::types::PreviewMode,
 
@@ -82,6 +93,7 @@ pub struct Thumbnail<'a> {
 
     // === Backend ===
     renderer: ThumbnailRenderer<'a>,
+    pub(super) damage_metrics: Option<DamageMetrics>,
 }
 
 impl<'a> Thumbnail<'a> {
@@ -97,7 +109,7 @@ impl<'a> Thumbnail<'a> {
     /// * `font_renderer` - Renderer for shared font resources.
     /// * `position` - Optional initial position (if loaded from config).
     /// * `dimensions` - Initial size.
-    /// * `externally_hidden` - Combined preview-toggle and focus block at creation.
+    /// * `externally_hidden` - Combined manual, focus, single-client, and active-source block at creation.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &AppContext<'a>,
@@ -184,10 +196,18 @@ impl<'a> Thumbnail<'a> {
             preview_mode,
             dimensions,
             current_position: Position::new(x, y),
+            damage_metrics: DamageMetrics::new_if_enabled(),
             renderer,
         };
         thumbnail.reconcile_visibility(display_config)?;
         Ok(thumbnail)
+    }
+
+    pub(super) fn report_damage_metrics(&mut self) {
+        let source_window = self.src();
+        if let Some(metrics) = &mut self.damage_metrics {
+            metrics.report_if_due(self.source_kind, source_window);
+        }
     }
 
     // Accessors
@@ -201,12 +221,12 @@ impl<'a> Thumbnail<'a> {
         self.source_kind
     }
 
-    /// Returns the remembered session identity synchronized from SessionState.
+    /// Returns the remembered session identity synchronized from the source registry.
     pub fn remembered_character_name(&self) -> Option<&str> {
         self.remembered_character_name.as_deref()
     }
 
-    /// Update the cached remembered identity from authoritative SessionState.
+    /// Update the cached remembered identity from the source registry.
     pub fn sync_remembered_character_name(&mut self, remembered_character_name: Option<String>) {
         self.remembered_character_name = remembered_character_name.filter(|name| !name.is_empty());
     }
@@ -258,9 +278,24 @@ impl<'a> Thumbnail<'a> {
         self.renderer.parent
     }
 
+    /// Returns the window the preview reads the source through.
+    #[cfg(test)]
+    pub fn capture_window(&self) -> Window {
+        self.renderer.capture_window
+    }
+
     /// Updates the parent window ID (e.g. after a ReparentNotify event).
     pub fn set_parent(&mut self, parent: Option<Window>) {
         self.renderer.set_parent(parent);
+    }
+
+    /// Rebuilds how the source is read after it was reparented (a ReparentNotify event).
+    pub fn rebind_source(&mut self, ctx: &AppContext<'_>) -> Result<()> {
+        let name = effective_character_name_from(
+            &self.character_name,
+            self.remembered_character_name.as_deref(),
+        );
+        self.renderer.rebind_source(ctx, name)
     }
 
     /// Checks if the thumbnail is currently visible (mapped and not hidden).
@@ -340,14 +375,22 @@ impl<'a> Thumbnail<'a> {
             ));
         }
 
-        self.dimensions = crate::common::types::Dimensions::new(width, height);
         let effective_character_name = self.effective_character_name().to_string();
         self.renderer
             .resize(&effective_character_name, width, height)?;
+        // Committed only once the renderer holds resources of the new size.
+        self.dimensions = crate::common::types::Dimensions::new(width, height);
         Ok(())
     }
 
-    /// Updates the thumbnail border based on focus state.
+    /// Shows the last finished frame with or without its alpha after a compositor change.
+    pub fn set_compositing(&mut self, active: bool) -> Result<()> {
+        let visible = self.is_visible();
+        self.renderer
+            .set_compositing(active, self.dimensions, visible)
+    }
+
+    /// Rebuilds the overlay and repaints its base so removed marks do not leave pixels behind.
     pub fn border(
         &self,
         display_config: &DisplayConfig,
@@ -355,6 +398,9 @@ impl<'a> Thumbnail<'a> {
         skipped: bool,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
+        if self.state.is_minimized() {
+            return self.repaint(display_config, font_renderer);
+        }
         self.renderer.border(
             display_config,
             self.overlay_identity(display_config),
@@ -362,7 +408,8 @@ impl<'a> Thumbnail<'a> {
             focused,
             skipped,
             font_renderer,
-        )
+        )?;
+        self.repaint(display_config, font_renderer)
     }
 
     /// Sets the thumbnail to "Minimized" state and renders the localized overlay.
@@ -385,7 +432,7 @@ impl<'a> Thumbnail<'a> {
         Ok(())
     }
 
-    /// Update global/focus blocking independently of the current source's render override.
+    /// Update external visibility blocking independently of the current source's render override.
     pub fn set_visibility_blocked(
         &mut self,
         blocked: bool,
@@ -420,14 +467,91 @@ impl<'a> Thumbnail<'a> {
         font_renderer: &FontRenderer,
     ) -> Result<()> {
         self.reconcile_visibility(display_config)?;
+        self.repaint(display_config, font_renderer)
+    }
+
+    fn effective_preview_mode<'b>(
+        &'b self,
+        display_config: &'b DisplayConfig,
+    ) -> &'b crate::common::types::PreviewMode {
+        display_config
+            .settings_for(self.source_kind, self.effective_character_name())
+            .map(|settings| &settings.preview_mode)
+            .unwrap_or(&self.preview_mode)
+    }
+
+    /// Source damage can only change a visible Live base. Other invalidations use update/border.
+    pub(super) fn update_for_damage(
+        &mut self,
+        display_config: &DisplayConfig,
+    ) -> Result<DamageUpdate> {
+        self.reconcile_visibility(display_config)?;
+        if !self.is_visible() {
+            return Ok(DamageUpdate::Hidden);
+        }
+        if self.state.is_minimized() {
+            return Ok(DamageUpdate::Minimized);
+        }
+        if matches!(
+            self.effective_preview_mode(display_config),
+            crate::common::types::PreviewMode::Static { .. }
+        ) {
+            return Ok(DamageUpdate::Static);
+        }
+        Ok(if self.capture_live()? {
+            DamageUpdate::LiveCaptured
+        } else {
+            DamageUpdate::LiveUnavailable
+        })
+    }
+
+    /// Restore exposed contents without layering an unchanged overlay over a frozen Live base.
+    ///
+    /// When the Live capture is unavailable, a translucent preview presents its last finished
+    /// frame again, so a cleared area does not stay transparent. The capture attempt still runs
+    /// first: its source query is what removes a preview whose source is gone.
+    pub(super) fn update_for_expose(
+        &mut self,
+        display_config: &DisplayConfig,
+        font_renderer: &FontRenderer,
+    ) -> Result<()> {
+        self.reconcile_visibility(display_config)?;
+        if !self.is_visible() {
+            return Ok(());
+        }
+        if self.state.is_minimized()
+            || matches!(
+                self.effective_preview_mode(display_config),
+                crate::common::types::PreviewMode::Static { .. }
+            )
+        {
+            return self.repaint(display_config, font_renderer);
+        }
+        if !self.capture_live()? {
+            self.renderer.show_last_frame(self.dimensions)?;
+        }
+        Ok(())
+    }
+
+    /// Damage and Expose leave unavailable Live content untouched; style changes use repaint.
+    fn capture_live(&self) -> Result<bool> {
+        if !self
+            .renderer
+            .capture(self.effective_character_name(), self.dimensions)?
+        {
+            return Ok(false);
+        }
+        self.renderer
+            .finish_frame(self.effective_character_name(), self.dimensions)?;
+        Ok(true)
+    }
+
+    fn repaint(&self, display_config: &DisplayConfig, font_renderer: &FontRenderer) -> Result<()> {
         if !self.is_visible() {
             return Ok(());
         }
 
-        let preview_mode = display_config
-            .settings_for(self.source_kind, self.effective_character_name())
-            .map(|settings| &settings.preview_mode)
-            .unwrap_or(&self.preview_mode);
+        let preview_mode = self.effective_preview_mode(display_config);
 
         match self.state {
             ThumbnailState::Minimized => {
@@ -465,20 +589,21 @@ impl<'a> Thumbnail<'a> {
         Ok(())
     }
 
-    /// Called when character name changes (e.g. login detection update).
+    /// Called when character name changes (e.g. login detection update). The remembered
+    /// name comes from the source registry; the preview never infers it.
     pub fn set_character_name(
         &mut self,
         new_name: String,
+        remembered_character_name: Option<String>,
         new_settings: Option<crate::common::types::CharacterSettings>,
+        skipped: bool,
         display_config: &DisplayConfig,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
         self.character_name = new_name;
-        if !self.character_name.is_empty() {
-            self.remembered_character_name = Some(self.character_name.clone());
-        }
+        self.sync_remembered_character_name(remembered_character_name);
 
-        // NOTE: Resize must precede update_name because it regenerates the overlay pixmap.
+        // Resizing regenerates the overlay pixmap, so rebuild the overlay afterwards.
 
         if let Some(settings) = new_settings {
             self.reposition(settings.x, settings.y).context(format!(
@@ -495,21 +620,16 @@ impl<'a> Thumbnail<'a> {
             self.preview_mode = settings.preview_mode;
         }
 
-        // Force update of name (and implicit repaint if visible)
         self.renderer
-            .update_name(
-                display_config,
-                self.overlay_identity(display_config),
-                self.dimensions,
-                font_renderer,
-            )
-            .context(format!(
-                "Failed to update name overlay to '{}'",
-                self.character_name
-            ))?;
-
-        self.update(display_config, font_renderer)
-            .context("Failed to repaint after character change")?;
+            .set_display_name(self.display_character_name(display_config))?;
+        self.reconcile_visibility(display_config)?;
+        self.border(
+            display_config,
+            self.state.is_focused(),
+            skipped,
+            font_renderer,
+        )
+        .context("Failed to repaint after character change")?;
 
         Ok(())
     }
@@ -519,10 +639,13 @@ impl<'a> Thumbnail<'a> {
     /// Uses cached `current_position` to avoid synchronous X11 roundtrip.
     pub fn is_hovered(&self, x: i16, y: i16) -> bool {
         // Use cached position to avoid synchronous X11 roundtrip
-        x >= self.current_position.x
-            && x <= self.current_position.x + self.dimensions.width as i16
-            && y >= self.current_position.y
-            && y <= self.current_position.y + self.dimensions.height as i16
+        Rect {
+            x: self.current_position.x,
+            y: self.current_position.y,
+            width: self.dimensions.width,
+            height: self.dimensions.height,
+        }
+        .contains(x, y)
     }
 }
 

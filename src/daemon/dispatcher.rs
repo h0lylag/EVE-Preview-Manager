@@ -12,6 +12,7 @@ use x11rb::protocol::xproto::*;
 use super::cycle_state::CycleState;
 use super::group_drag::GroupDragState;
 use super::session_state::SessionState;
+use super::source_registry::SourceRegistry;
 use super::thumbnail::Thumbnail;
 use crate::config::DaemonConfig;
 
@@ -28,6 +29,7 @@ pub(super) struct EventContext<'a, 'b> {
     pub eve_clients: &'b mut HashMap<Window, Thumbnail<'a>>,
     pub session_state: &'b mut SessionState,
     pub cycle_state: &'b mut CycleState,
+    pub sources: &'b mut SourceRegistry,
     pub group_drag_state: &'b mut GroupDragState,
     pub status_tx: &'b IpcSender<DaemonMessage>,
     pub font_renderer: &'b crate::daemon::font::FontRenderer,
@@ -37,8 +39,15 @@ pub(super) struct EventContext<'a, 'b> {
 pub(super) fn handle_event(ctx: &mut EventContext, event: Event) -> Result<()> {
     match event {
         DamageNotify(event) => handlers::window::handle_damage_notify(ctx, event),
+        Event::Expose(event) => handlers::window::handle_expose(ctx, event),
         CreateNotify(event) => handlers::window::handle_create_notify(ctx, event),
         Event::MapNotify(event) => handlers::window::handle_map_notify(ctx, event),
+        Event::UnmapNotify(event) => {
+            if super::activation::structure_change_affects_focus(ctx, event.window) {
+                super::activation::reconcile(ctx, std::time::Instant::now());
+            }
+            Ok(())
+        }
         DestroyNotify(event) => handlers::window::handle_destroy_notify(ctx, event),
         ConfigureNotify(event) => handlers::window::handle_configure_notify(ctx, event),
         Event::FocusIn(event) => handlers::state::handle_focus_in(ctx, event),
@@ -55,10 +64,26 @@ pub(super) fn handle_event(ctx: &mut EventContext, event: Event) -> Result<()> {
                 Ok(())
             }
         }
+        Event::XfixesSelectionNotify(event)
+            if event.selection == ctx.app_ctx.compositor.selection() =>
+        {
+            handlers::window::handle_compositor_selection(ctx, event)
+        }
         Event::ReparentNotify(event) => {
             if let Some(thumbnail) = ctx.eve_clients.get_mut(&event.window) {
-                thumbnail.set_parent(Some(event.parent));
+                thumbnail.set_parent(
+                    super::focus::real_window(ctx.app_ctx, event.parent).then_some(event.parent),
+                );
+                // Framing, unframing and frame swaps change the window the preview reads through.
+                if let Err(error) = thumbnail.rebind_source(ctx.app_ctx) {
+                    tracing::warn!(
+                        window = event.window,
+                        error = ?error,
+                        "Failed to rebind preview after reparent"
+                    );
+                }
             }
+            super::activation::reconcile(ctx, std::time::Instant::now());
             Ok(())
         }
         _ => Ok(()),

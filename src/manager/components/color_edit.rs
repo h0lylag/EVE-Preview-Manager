@@ -1,11 +1,27 @@
 use crate::common::color::HexColor;
 
-/// Edit an RGB/ARGB string without replacing unfinished input until a color is picked.
+/// Keep unfinished input editable until a color is picked or middle-click pasted.
 pub(super) fn ui(ui: &mut egui::Ui, value: &mut String) -> bool {
-    let mut changed = ui
+    let field = ui
         .add(egui::TextEdit::singleline(value).desired_width(100.0))
-        .on_hover_text("#RRGGBB or #AARRGGBB (alpha first)")
-        .changed();
+        .on_hover_text("#RRGGBB or #AARRGGBB (alpha first)");
+    let mut changed = field.changed();
+
+    // egui inserts the PRIMARY selection at the click even if the field was selected.
+    // Treat a complete color as a replacement before syncing the picker. Selections often
+    // carry surrounding whitespace, such as the newline a triple-click picks up.
+    if changed && field.contains_pointer() {
+        ui.input(|input| {
+            for event in &input.events {
+                if let egui::Event::MiddleClickPaste { text, .. } = event
+                    && HexColor::parse(text.trim()).is_some()
+                {
+                    text.trim().clone_into(value);
+                    break;
+                }
+            }
+        });
+    }
 
     let id = ui.next_auto_id().with("color_state");
     // Keep hue for gray colors between frames; resync when the backing text changes.
@@ -23,8 +39,6 @@ pub(super) fn ui(ui: &mut egui::Ui, value: &mut String) -> bool {
             hsva.a = f32::from(alpha) / 255.0;
             hsva
         });
-    // egui 0.36.1 still loses hidden RGB when its U8 alpha field is set to zero;
-    // the alpha slider and this control's exact ARGB field preserve it.
     if egui::color_picker::color_edit_button_hsva(
         ui,
         &mut hsva,
@@ -96,6 +110,118 @@ mod tests {
         changed
     }
 
+    fn picker_gradients(output: &egui::FullOutput) -> impl Iterator<Item = egui::Rect> {
+        output.shapes.iter().filter_map(|shape| {
+            let egui::epaint::Shape::Rect(painted) = &shape.shape else {
+                return None;
+            };
+            // Exclude the repeating checkerboard behind the gradients.
+            let brush = painted.brush.as_ref()?;
+            (painted.rect.width() > 200.0 && brush.uv.width() <= 1.0).then_some(painted.rect)
+        })
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn middle_click_replaces_the_whole_color_with_valid_rgb_or_argb() {
+        let ctx = egui::Context::default();
+        let mut value = String::from("#0072FF");
+        let (_, rect, _) = frame(&ctx, &mut value, vec![]);
+        let pos = rect.left_center() + egui::vec2(20.0, 0.0);
+
+        for (pasted, expected) in [
+            ("#0072FF", "#0072FF"),
+            ("#00aBcDeF", "#00aBcDeF"),
+            ("ff8000", "ff8000"),
+            ("801234AB", "801234AB"),
+            (" #123456\n", "#123456"),
+        ] {
+            let events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MiddleClickPaste {
+                    pos,
+                    text: pasted.into(),
+                },
+            ];
+            let (_, _, changed) = frame(&ctx, &mut value, events);
+            assert_eq!(value, expected);
+            assert!(changed);
+            assert!(!frame(&ctx, &mut value, vec![]).2);
+        }
+    }
+
+    #[test]
+    fn partial_middle_click_and_keyboard_pastes_still_insert_at_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut value = String::from("#0072FF");
+        let (_, rect, _) = frame(&ctx, &mut value, vec![]);
+        let pos = rect.left_center() + egui::vec2(85.0, 0.0);
+        frame(
+            &ctx,
+            &mut value,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MiddleClickPaste {
+                    pos,
+                    text: "ab".into(),
+                },
+            ],
+        );
+        assert_eq!(value, "#0072FFab");
+        frame(&ctx, &mut value, vec![egui::Event::Paste("#123456".into())]);
+        assert_eq!(value, "#0072FFab#123456");
+    }
+
+    #[test]
+    fn setting_numeric_alpha_to_zero_preserves_rgb() {
+        let ctx = egui::Context::default();
+        let mut value = String::from("#1234AB");
+        frame(&ctx, &mut value, vec![]);
+        let (_, rect, _) = frame(&ctx, &mut value, vec![]);
+        click(
+            &ctx,
+            &mut value,
+            rect.right_center() - egui::vec2(10.0, 0.0),
+        );
+        let (output, _, _) = frame(&ctx, &mut value, vec![]);
+        // Only the numeric alpha field shows 255 for this color.
+        let alpha = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "255" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("picker must show the numeric alpha field");
+        click(&ctx, &mut value, alpha);
+        frame(&ctx, &mut value, vec![]);
+        frame(
+            &ctx,
+            &mut value,
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Paste("0".into()),
+            ],
+        );
+        frame(
+            &ctx,
+            &mut value,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(value, "#001234AB");
+    }
+
     #[test]
     fn color_picker_opens_without_rewriting_input_and_recovers_invalid_text() {
         for input in [
@@ -129,18 +255,10 @@ mod tests {
             if input == "#FFFFFF" {
                 // Changing hue while white must survive until saturation changes.
                 let (output, _, _) = frame(&ctx, &mut value, vec![]);
-                let hue = output
-                    .shapes
-                    .iter()
-                    .filter_map(|shape| match &shape.shape {
-                        egui::epaint::Shape::Mesh(mesh) => {
-                            let rect = mesh.calc_bounds();
-                            (rect.width() > 200.0 && rect.height() < 40.0).then_some(rect)
-                        }
-                        _ => None,
-                    })
+                let hue = picker_gradients(&output)
+                    .filter(|rect| rect.height() < 40.0)
                     .min_by(|a, b| a.top().total_cmp(&b.top()))
-                    .unwrap();
+                    .expect("open picker must paint its hue slider");
                 assert!(click(
                     &ctx,
                     &mut value,
@@ -149,18 +267,9 @@ mod tests {
                 assert_eq!(value, "#FFFFFF");
             }
             if HexColor::parse(input).is_none() || input == "#FFFFFF" {
-                // Locate egui's saturation/value square from its painted mesh.
                 let (output, _, _) = frame(&ctx, &mut value, vec![]);
-                let square = output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| match &shape.shape {
-                        egui::epaint::Shape::Mesh(mesh) => {
-                            let rect = mesh.calc_bounds();
-                            (rect.width() > 200.0 && rect.width() == rect.height()).then_some(rect)
-                        }
-                        _ => None,
-                    })
+                let square = picker_gradients(&output)
+                    .find(|rect| rect.width() == rect.height())
                     .expect("open picker must paint its color square");
                 assert!(click(
                     &ctx,
@@ -181,18 +290,10 @@ mod tests {
             // Alpha edits must preserve straight RGB, including at zero alpha.
             let original = HexColor::parse(&value).unwrap().argb32().to_be_bytes();
             let (output, _, _) = frame(&ctx, &mut value, vec![]);
-            let alpha = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::epaint::Shape::Mesh(mesh) => {
-                        let rect = mesh.calc_bounds();
-                        (rect.width() > 200.0 && rect.height() < 40.0).then_some(rect)
-                    }
-                    _ => None,
-                })
+            let alpha = picker_gradients(&output)
+                .filter(|rect| rect.height() < 40.0)
                 .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
-                .unwrap();
+                .expect("open picker must paint its alpha slider");
             assert!(click(
                 &ctx,
                 &mut value,
@@ -212,13 +313,7 @@ mod tests {
                     &ctx,
                     &mut value,
                     vec![
-                        egui::Event::Key {
-                            key: egui::Key::A,
-                            physical_key: None,
-                            pressed: true,
-                            repeat: false,
-                            modifiers: egui::Modifiers::COMMAND,
-                        },
+                        key(egui::Key::A, egui::Modifiers::COMMAND),
                         egui::Event::Paste("#001234AB".into()),
                     ]
                 )

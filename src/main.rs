@@ -11,6 +11,11 @@ use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::FmtSubscriber;
 
+// Test builds use a temporary config directory instead of dirs::config_dir() (see
+// Profile::path), so mark the crate as used to keep Cargo's unused_dependencies quiet.
+#[cfg(test)]
+use dirs as _;
+
 #[derive(Parser, Debug)]
 #[command(name = "eve-preview-manager")]
 #[command(version)]

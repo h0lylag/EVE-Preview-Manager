@@ -5,10 +5,10 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
-use super::super::border_update::sync_focused_borders;
 use super::super::dispatcher::EventContext;
 use super::super::group_drag::{
-    GroupDragMember, GroupDragState, is_group_chord_press, shared_delta, translated_position,
+    ChordButtons, GroupDragMember, GroupDragState, is_group_chord_press, shared_delta,
+    translated_position,
 };
 use super::super::snapping::{self, Rect};
 use super::super::thumbnail::Thumbnail;
@@ -20,18 +20,30 @@ use crate::common::types::{Dimensions, Position, SourceIdentity};
 fn source_window_for_pointer(
     ctx: &EventContext<'_, '_>,
     event_window: Window,
+    event_root: Window,
     root_x: i16,
     root_y: i16,
+    same_screen: bool,
 ) -> Option<Window> {
+    if let Some((&source, thumbnail)) = ctx
+        .eve_clients
+        .iter()
+        .find(|(_, thumbnail)| thumbnail.window() == event_window)
+    {
+        // A queued event for a preview that just hid must not target its replacement.
+        return thumbnail.is_visible().then_some(source);
+    }
+    // Only root events can use coordinates; an unknown XID may be a destroyed preview.
+    if event_window != ctx.app_ctx.screen.root
+        || event_root != ctx.app_ctx.screen.root
+        || !same_screen
+    {
+        return None;
+    }
     ctx.eve_clients
         .iter()
-        .find(|(_, thumbnail)| thumbnail.window() == event_window && thumbnail.is_visible())
-        .or_else(|| {
-            ctx.eve_clients.iter().find(|(_, thumbnail)| {
-                thumbnail.is_hovered(root_x, root_y) && thumbnail.is_visible()
-            })
-        })
-        .map(|(source_window, _)| *source_window)
+        .find(|(_, thumbnail)| thumbnail.is_hovered(root_x, root_y) && thumbnail.is_visible())
+        .map(|(&source, _)| source)
 }
 
 fn dragging_window(ctx: &EventContext<'_, '_>) -> Option<Window> {
@@ -200,6 +212,36 @@ pub(in crate::daemon) fn cancel_group_drag(
     Ok(queued_positions.len())
 }
 
+/// End input before hiding a preview or changing the identity and geometry it represents.
+pub(super) fn cancel_preview_input(ctx: &mut EventContext<'_, '_>, source: Window) {
+    if ctx.session_state.pressed_preview_source == Some(source) {
+        ctx.session_state.pressed_preview_source = None;
+    }
+    let member = matches!(&*ctx.group_drag_state,
+        GroupDragState::Active { members, .. } if members.iter().any(|m| m.source_window == source));
+    if member
+        && let Err(error) = cancel_group_drag(
+            ctx.app_ctx.conn,
+            ctx.eve_clients,
+            ctx.group_drag_state,
+            None,
+        )
+    {
+        warn!(error = %error, "Failed to restore hidden preview group drag");
+    }
+    if let Some(thumbnail) = ctx.eve_clients.get_mut(&source)
+        && thumbnail.input_state.dragging
+    {
+        let start = thumbnail.input_state.win_start;
+        thumbnail.input_state.dragging = false;
+        thumbnail.input_state.snap_targets.clear();
+        *ctx.group_drag_state = GroupDragState::SuppressingRelease(ChordButtons::Right);
+        if let Err(error) = thumbnail.reposition(start.x, start.y) {
+            warn!(source, error = %error, "Failed to restore hidden preview drag");
+        }
+    }
+}
+
 fn finish_group_drag(ctx: &mut EventContext<'_, '_>, released_button: u8) {
     let Some(members) = ctx.group_drag_state.finish_active(released_button) else {
         return;
@@ -223,36 +265,13 @@ fn finish_group_drag(ctx: &mut EventContext<'_, '_>, released_button: u8) {
     );
 }
 
-fn set_clicked_cycle_target(
-    ctx: &mut EventContext<'_, '_>,
-    window: Window,
-    source_identity: Option<&SourceIdentity>,
-) {
-    let cycle_identity = source_identity.cloned().or_else(|| {
-        ctx.session_state
-            .window_last_character
-            .get(&window)
-            .map(|name| SourceIdentity::eve(name.clone()))
-    });
-
-    ctx.cycle_state
-        .set_current_by_window_with_identity(window, cycle_identity.as_ref());
-
-    debug!(
-        window = window,
-        source = %cycle_identity.as_ref().map(|id| id.name.as_str()).unwrap_or(""),
-        "Set current window via thumbnail click"
-    );
-}
-
 fn remembered_eve_identity(ctx: &EventContext<'_, '_>, window: Window) -> Option<SourceIdentity> {
-    ctx.session_state
-        .window_last_character
-        .get(&window)
-        .map(|name| SourceIdentity::eve(name.clone()))
+    ctx.sources
+        .remembered_character(window)
+        .map(SourceIdentity::eve)
 }
 
-/// Handle ButtonPress events - start a single or group drag.
+/// Capture a preview click or start a single/group drag.
 #[tracing::instrument(skip(ctx), fields(window = event.event))]
 pub fn handle_button_press(ctx: &mut EventContext, event: ButtonPressEvent) -> Result<()> {
     debug!(
@@ -262,6 +281,9 @@ pub fn handle_button_press(ctx: &mut EventContext, event: ButtonPressEvent) -> R
         "ButtonPress received"
     );
 
+    if event.detail == mouse::BUTTON_LEFT {
+        ctx.session_state.pressed_preview_source = None;
+    }
     if ctx
         .group_drag_state
         .should_suppress_press(event.detail, event.state)
@@ -269,9 +291,17 @@ pub fn handle_button_press(ctx: &mut EventContext, event: ButtonPressEvent) -> R
         return Ok(());
     }
 
-    let pointer_window = source_window_for_pointer(ctx, event.event, event.root_x, event.root_y);
+    let pointer_window = source_window_for_pointer(
+        ctx,
+        event.event,
+        event.root,
+        event.root_x,
+        event.root_y,
+        event.same_screen,
+    );
 
     if is_group_chord_press(event.detail, event.state) {
+        ctx.session_state.pressed_preview_source = None;
         // If RMB started a normal drag, promote that exact preview even when X11 reports
         // the second button over a different window under the active pointer grab.
         let visible_drag_owner = dragging_window(ctx).filter(|source_window| {
@@ -290,6 +320,12 @@ pub fn handle_button_press(ctx: &mut EventContext, event: ButtonPressEvent) -> R
         return Ok(()); // No thumbnail was clicked
     };
 
+    if event.detail == mouse::BUTTON_LEFT {
+        ctx.session_state.pressed_preview_source = event
+            .same_screen
+            .then_some(clicked_window)
+            .filter(|source| ctx.eve_clients[source].is_hovered(event.root_x, event.root_y));
+    }
     if event.detail != mouse::BUTTON_RIGHT {
         return Ok(());
     }
@@ -344,8 +380,6 @@ pub fn handle_button_press(ctx: &mut EventContext, event: ButtonPressEvent) -> R
 
 /// Handle button releases, completing group drags before normal click/drag behavior.
 pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) -> Result<()> {
-    use crate::x11::{activate_window, minimize_window, unminimize_window};
-
     debug!(
         x = event.root_x,
         y = event.root_y,
@@ -353,6 +387,11 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         "ButtonRelease received"
     );
 
+    let pressed_source = if event.detail == mouse::BUTTON_LEFT {
+        ctx.session_state.pressed_preview_source.take()
+    } else {
+        None
+    };
     if ctx
         .group_drag_state
         .consume_suppressed_release(event.detail)
@@ -368,11 +407,25 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         return Ok(());
     }
 
-    let pointer_window = source_window_for_pointer(ctx, event.event, event.root_x, event.root_y);
+    let pointer_window = source_window_for_pointer(
+        ctx,
+        event.event,
+        event.root,
+        event.root_x,
+        event.root_y,
+        event.same_screen,
+    );
     let clicked_key = if event.detail == mouse::BUTTON_RIGHT {
         // Complete the preview that owns the active RMB drag, even if the pointer was
         // released outside it or over another preview.
         dragging_window(ctx).or(pointer_window)
+    } else if event.detail == mouse::BUTTON_LEFT {
+        pressed_source.filter(|source| {
+            event.same_screen
+                && ctx.eve_clients.get(source).is_some_and(|thumbnail| {
+                    thumbnail.is_visible() && thumbnail.is_hovered(event.root_x, event.root_y)
+                })
+        })
     } else {
         pointer_window
     };
@@ -393,33 +446,7 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         clicked_src = Some(src);
 
         // Collect data we need for border updates before the mutable borrow
-        let character_name = thumbnail.character_name.clone();
         clicked_identity = thumbnail.effective_source_identity();
-
-        // Left-click requests focus (dragging is right-click only).
-        if is_left_click {
-            if ctx.daemon_config.profile.client_minimize_on_switch
-                && let Err(e) = unminimize_window(ctx.app_ctx.conn, src)
-            {
-                debug!(
-                    window = src,
-                    error = ?e,
-                    "Failed to unminimize window before click activation"
-                );
-            }
-
-            activate_window(
-                ctx.app_ctx.conn,
-                ctx.app_ctx.screen,
-                ctx.app_ctx.atoms,
-                src,
-                event.time,
-            )
-            .context(format!(
-                "Failed to activate window for '{}'",
-                character_name
-            ))?;
-        }
 
         if event.detail == mouse::BUTTON_RIGHT {
             finished_single_drag = thumbnail.input_state.dragging;
@@ -432,66 +459,17 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         commit_thumbnail_positions(ctx, &[clicked_key]);
     }
 
-    // After dropping the thumbnail borrow, update cycle state and borders for left-clicks.
-    if is_left_click {
+    if is_left_click && let Some(target) = clicked_src {
         if clicked_identity.is_none() {
             clicked_identity = remembered_eve_identity(ctx, clicked_key);
         }
-        set_clicked_cycle_target(ctx, clicked_key, clicked_identity.as_ref());
-
-        sync_focused_borders(
-            ctx.eve_clients,
-            ctx.cycle_state,
-            ctx.display_config,
-            ctx.font_renderer,
-            clicked_key,
-            "thumbnail click",
+        super::super::activation::begin(
+            ctx,
+            target,
+            clicked_identity.as_ref(),
+            event.time,
+            super::super::activation::ActivationOrigin::Click,
         );
-
-        // Submit border updates; flush does not confirm rendering or focus.
-        let _ = ctx.app_ctx.conn.flush();
-    }
-
-    if is_left_click
-        && ctx.daemon_config.profile.client_minimize_on_switch
-        && let Some(clicked_src) = clicked_src
-    {
-        // Retain the same settling delay as hotkeys; it is not focus confirmation.
-        std::thread::sleep(std::time::Duration::from_millis(25));
-
-        // Select from every tracked source, including sources without a rendered preview.
-        let windows_to_minimize = super::source_windows_to_minimize(
-            ctx.cycle_state,
-            ctx.session_state,
-            ctx.display_config,
-            clicked_src,
-        );
-
-        for window in windows_to_minimize {
-            // Clear the border when a thumbnail exists; minimization does not require one.
-            if let Some(thumb) = ctx.eve_clients.get_mut(&window) {
-                // Don't change state here - let the minimize handler set it to Minimized
-                // Just clear the border for now
-                if let Err(e) = thumb.border(
-                    ctx.display_config,
-                    false,
-                    ctx.cycle_state
-                        .is_skipped(thumb.effective_source_identity().as_ref()),
-                    ctx.font_renderer,
-                ) {
-                    warn!(window = window, error = %e, "Failed to clear border before minimize");
-                }
-            }
-
-            if let Err(e) = minimize_window(
-                ctx.app_ctx.conn,
-                ctx.app_ctx.screen,
-                ctx.app_ctx.atoms,
-                window,
-            ) {
-                debug!(error = ?e, window = window, "Failed to minimize window");
-            }
-        }
     }
 
     Ok(())

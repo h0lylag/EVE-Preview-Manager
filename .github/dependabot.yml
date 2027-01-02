@@ -1,0 +1,16 @@
+# Dependabot reads this file from the default branch (main), so version updates start
+# once it reaches main. Pull requests target dev, where development happens.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - "/"
+      - "/.github/actions/*"
+    target-branch: dev
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

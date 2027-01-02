@@ -1,17 +1,22 @@
 //! Daemon main loop and runtime initialization
 
+mod activation;
 mod border_update;
 mod cycle_state;
+mod damage_metrics;
 mod dispatcher;
+mod focus;
 pub mod font;
 mod group_drag;
 mod main_loop;
 
 pub mod handlers;
 mod overlay;
+mod preview_visibility;
 mod renderer;
 mod session_state;
 mod snapping;
+mod source_registry;
 mod thumbnail;
 pub mod window_detection;
 

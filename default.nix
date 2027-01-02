@@ -59,7 +59,14 @@ rustPlatform.buildRustPackage rec {
     homepage = "https://github.com/h0lylag/EVE-Preview-Manager";
     changelog = "https://github.com/h0lylag/EVE-Preview-Manager/releases/tag/v${manifest.version}";
     license = licenses.mit;
-    maintainers = with maintainers; [ h0lylag ];
+    # Not in nixpkgs' maintainer list, so the entry is defined here.
+    maintainers = [
+      {
+        name = "h0lylag";
+        github = "h0lylag";
+        githubId = 20918907;
+      }
+    ];
     platforms = platforms.linux;
     mainProgram = "eve-preview-manager";
   };

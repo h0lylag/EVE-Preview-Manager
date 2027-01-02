@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -11,23 +11,21 @@ use x11rb::protocol::damage::ConnectionExt as DamageExt;
 use x11rb::protocol::xproto::*;
 
 use crate::common::constants::eve;
-use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage};
+use crate::common::ipc::{BootstrapMessage, ConfigMessage, DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::SourceIdentity;
 use crate::config::DaemonConfig;
 use crate::config::profile::LoggedOutUnidentifiedCycleMode;
 use crate::input::listener::{self, CycleCommand, TimestampedCommand};
-use crate::x11::{
-    AppContext, CachedAtoms, activate_window, minimize_window, refresh_pointer_state,
-    unminimize_window,
-};
+use crate::x11::{AppContext, CachedAtoms};
 use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
 
-use super::border_update::sync_focused_borders;
-use super::cycle_state::{CycleActivation, CycleState};
+use super::activation::{self, ActivationOrigin};
+use super::cycle_state::{CycleActivation, CycleState, LoggedOutCycling};
 use super::dispatcher::{EventContext, handle_event};
 use super::font;
 use super::group_drag::GroupDragState;
 use super::session_state::SessionState;
+use super::source_registry::SourceRegistry;
 use super::thumbnail::Thumbnail;
 
 use std::collections::HashSet;
@@ -48,6 +46,7 @@ struct DaemonResources<'a> {
     config: DaemonConfig,
     session: SessionState,
     cycle: CycleState,
+    sources: SourceRegistry,
     eve_clients: HashMap<Window, Thumbnail<'a>>,
     group_drag: GroupDragState,
 }
@@ -73,77 +72,27 @@ fn restore_interrupted_group_drag(
     }
 }
 
-fn direct_tracked_source_window(
-    thumbnails: &HashMap<Window, Thumbnail<'_>>,
-    active_windows: Option<&HashMap<Window, Option<SourceIdentity>>>,
-    window: Window,
-) -> Option<Window> {
-    if active_windows.is_some_and(|windows| windows.contains_key(&window)) {
-        return Some(window);
-    }
-
-    if thumbnails.contains_key(&window) {
-        return Some(window);
-    }
-
-    thumbnails.iter().find_map(|(&source_window, thumbnail)| {
-        (thumbnail.window() == window
-            || thumbnail.src() == window
-            || thumbnail.parent() == Some(window))
-        .then_some(source_window)
-    })
-}
-
 fn tracked_source_window_for_window(
     ctx: &AppContext<'_>,
     thumbnails: &HashMap<Window, Thumbnail<'_>>,
-    active_windows: Option<&HashMap<Window, Option<SourceIdentity>>>,
+    sources: Option<&SourceRegistry>,
     window: Window,
 ) -> Option<Window> {
-    if let Some(source_window) = direct_tracked_source_window(thumbnails, active_windows, window) {
-        return Some(source_window);
-    }
-
-    let mut current = window;
-    for _ in 0..10 {
-        let parent = ctx
-            .conn
-            .query_tree(current)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map(|reply| reply.parent)?;
-
-        if let Some(source_window) =
-            direct_tracked_source_window(thumbnails, active_windows, parent)
-        {
-            debug!(
-                child = window,
-                parent = parent,
-                source_window = source_window,
-                "Matched focused window to tracked source ancestor"
-            );
-            return Some(source_window);
-        }
-
-        if parent == ctx.screen.root || parent == 0 {
-            break;
-        }
-        current = parent;
-    }
-
-    None
+    super::focus::resolve_window(ctx, thumbnails, sources, window)
+        .ok()
+        .and_then(super::focus::FocusOwner::source)
 }
 
 fn active_tracked_source_window(
     ctx: &AppContext<'_>,
     thumbnails: &HashMap<Window, Thumbnail<'_>>,
-    active_windows: Option<&HashMap<Window, Option<SourceIdentity>>>,
+    sources: Option<&SourceRegistry>,
 ) -> Option<Window> {
     let active_window = crate::x11::get_active_window(ctx.conn, ctx.screen, ctx.atoms)
         .ok()
         .flatten()?;
 
-    tracked_source_window_for_window(ctx, thumbnails, active_windows, active_window)
+    tracked_source_window_for_window(ctx, thumbnails, sources, active_window)
 }
 
 enum DaemonControlMessage {
@@ -151,11 +100,108 @@ enum DaemonControlMessage {
     ManagerDisconnected,
 }
 
+fn apply_thumbnail_moves(
+    resources: &mut DaemonResources<'_>,
+    display_config: &crate::config::DisplayConfig,
+    font_renderer: &font::FontRenderer,
+    updates: Vec<ThumbnailSpatialUpdate>,
+) {
+    for update in updates {
+        let thumbnail_opt = resources.eve_clients.values_mut().find(|thumbnail| {
+            thumbnail.effective_source_identity().as_ref() == Some(&update.source)
+        });
+
+        if let Some(thumbnail) = thumbnail_opt {
+            if thumbnail.current_position == update.position
+                && thumbnail.dimensions == update.dimensions
+            {
+                debug!(name = %update.source.name, "Thumbnail move ignored: position/size unchanged");
+                continue;
+            }
+
+            if let Err(error) = thumbnail.reposition(update.position.x, update.position.y) {
+                error!(name = %update.source.name, %error, "Failed to reposition thumbnail");
+            }
+            let resized = thumbnail.dimensions != update.dimensions;
+            if let Err(error) = thumbnail.resize(update.dimensions.width, update.dimensions.height)
+            {
+                error!(name = %update.source.name, %error, "Failed to resize thumbnail");
+            } else if resized {
+                // Resizing replaces the overlay pixmap and discards the window contents.
+                // Rebuild both now: idle sources may never send another damage notification.
+                let result = if thumbnail.state.is_minimized() {
+                    thumbnail.update(display_config, font_renderer)
+                } else {
+                    thumbnail.border(
+                        display_config,
+                        thumbnail.state.is_focused(),
+                        resources
+                            .cycle
+                            .is_skipped(thumbnail.effective_source_identity().as_ref()),
+                        font_renderer,
+                    )
+                };
+                if let Err(error) = result {
+                    error!(name = %update.source.name, %error, "Failed to redraw thumbnail after resize");
+                    // Preserve the content attempt even if rebuilding the overlay failed.
+                    if let Err(error) = thumbnail.update(display_config, font_renderer) {
+                        error!(name = %update.source.name, %error, "Failed to repaint thumbnail after resize");
+                    }
+                }
+            }
+            info!(
+                name = %update.source.name,
+                x = update.position.x,
+                y = update.position.y,
+                width = update.dimensions.width,
+                height = update.dimensions.height,
+                "Position updated by Manager"
+            );
+        } else {
+            debug!(name = %update.source.name, kind = ?update.source.kind, "Thumbnail move ignored: source not tracked");
+        }
+    }
+}
+
+fn initialize_thumbnail_borders(
+    eve_clients: &mut HashMap<Window, Thumbnail<'_>>,
+    cycle_state: &CycleState,
+    config: &crate::config::DisplayConfig,
+    font_renderer: &font::FontRenderer,
+) {
+    for (window, thumbnail) in eve_clients.iter_mut() {
+        // Check if this window currently has focus
+        let is_focused = false; // Observed focus is reconciled on entry to the event loop.
+
+        // Update state and draw appropriate border
+        if !thumbnail.state.is_minimized() {
+            thumbnail.state = crate::common::types::ThumbnailState::Normal {
+                focused: is_focused,
+            };
+        }
+        if let Err(e) = thumbnail.border(
+            config,
+            is_focused,
+            cycle_state.is_skipped(thumbnail.effective_source_identity().as_ref()),
+            font_renderer,
+        ) {
+            // Log warning but continue
+            tracing::warn!(
+                window = window,
+                character = %thumbnail.character_name,
+                error = %e,
+                "Failed to draw initial border"
+            );
+        }
+    }
+}
+
 fn initialize_x11() -> Result<(
     RustConnection,
     usize,
     CachedAtoms,
     crate::x11::CachedFormats,
+    crate::x11::CompositorState,
 )> {
     // Initial screen metrics are required for auto-scaling thumbnails.
     let (conn, screen_num) = x11rb::connect(None)
@@ -185,16 +231,26 @@ fn initialize_x11() -> Result<(
         ),
     )
     .context("Failed to set event mask on root window")?;
+    // Root focus events replace idle polling at root/None, so this subscription is required.
+    super::focus::select_root_focus_changes(&conn)?;
 
     // Pre-cache picture formats
     let formats = crate::x11::CachedFormats::new(&conn, screen)
         .context("Failed to cache picture formats at startup")?;
     debug!("Picture formats cached");
 
+    // Translucent previews show their alpha only while a compositor runs; follow it so starting
+    // or stopping one (picom, a KWin X11 suspend) takes effect without a restart.
+    let compositor = crate::x11::CompositorState::new(&conn, screen_num)
+        .context("Failed to read the compositing manager selection")?;
+    if let Err(error) = compositor.watch(&conn, screen.root) {
+        warn!(error = ?error, "Cannot follow the compositing manager; using the state at startup");
+    }
+
     // Note: Font renderer initialization is deferred until after config load
     // as it depends on user-configured font settings.
 
-    Ok((conn, screen_num, atoms, formats))
+    Ok((conn, screen_num, atoms, formats, compositor))
 }
 
 fn initialize_state(
@@ -420,6 +476,7 @@ async fn run_event_loop(
     display_config: crate::config::DisplayConfig,
     atoms: &CachedAtoms,
     formats: &crate::x11::CachedFormats,
+    compositor: &crate::x11::CompositorState,
     font_renderer: crate::daemon::font::FontRenderer,
     mut resources: DaemonResources<'_>,
     mut hotkey_rx: mpsc::Receiver<TimestampedCommand>,
@@ -458,18 +515,25 @@ async fn run_event_loop(
 
     // Wrap X11 connection in AsyncFd for async polling
     // This allows us to wake up exactly when X11 has data, without busy polling
-    let x11_fd = AsyncFd::new(conn.stream().as_raw_fd())
+    #[allow(unsafe_code)] // Required by AsyncFd::register.
+    // SAFETY: x11rb keeps the socket open for the connection's lifetime, and the BorrowedFd ties
+    // x11_fd to that borrow, so the fd stays open and unchanged for as long as x11_fd exists.
+    let x11_fd = unsafe { AsyncFd::register(conn.stream().as_fd()) }
+        .map_err(std::io::Error::from)
         .context("Failed to create AsyncFd for X11 connection")?;
 
     // Heartbeat timer (3s interval) - skip missed ticks to prevent backlog
     let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(3));
     heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Timer for delayed thumbnail hiding (hysteresis)
-    let hide_timer = tokio::time::sleep(tokio::time::Duration::from_secs(86400));
-    tokio::pin!(hide_timer);
+    // One timer services activation probes, timeout, and visibility hysteresis.
+    let focus_timer = tokio::time::sleep(tokio::time::Duration::from_secs(86400));
+    tokio::pin!(focus_timer);
+    let mut armed_deadline = None;
+    let mut reconcile_startup = true;
 
     loop {
+        let mut batch_full = true;
         // Scope ctx to allow mutable borrow of font_renderer later
         {
             // Construct AppContext for this iteration
@@ -478,15 +542,43 @@ async fn run_event_loop(
                 screen,
                 atoms,
                 formats,
+                compositor,
             };
 
-            // Process all pending X11 events without blocking to ensure the queue is drained
-            // This prevents the event channel from filling up during heavy activity
-            while let Some(event) = ctx
-                .conn
-                .poll_for_event()
-                .context("Failed to poll for X11 event")?
+            // Service due focus work before draining: its synchronous focus queries can move
+            // newly arrived events into x11rb's queue, where socket readiness cannot see them.
+            if reconcile_startup
+                || activation::next_deadline(&resources.session)
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
+                activation::reconcile(
+                    &mut EventContext {
+                        app_ctx: &ctx,
+                        daemon_config: &mut resources.config,
+                        eve_clients: &mut resources.eve_clients,
+                        session_state: &mut resources.session,
+                        cycle_state: &mut resources.cycle,
+                        sources: &mut resources.sources,
+                        group_drag_state: &mut resources.group_drag,
+                        status_tx: &status_tx,
+                        font_renderer: &font_renderer,
+                        display_config: &display_config,
+                    },
+                    std::time::Instant::now(),
+                );
+                reconcile_startup = false;
+            }
+
+            // Bound each batch so continuous damage/input cannot starve focus deadlines.
+            for _ in 0..256 {
+                let Some(event) = ctx
+                    .conn
+                    .poll_for_event()
+                    .context("Failed to poll for X11 event")?
+                else {
+                    batch_full = false;
+                    break;
+                };
                 // Scope the mutable borrows for event handling
                 {
                     let mut context = EventContext {
@@ -495,6 +587,7 @@ async fn run_event_loop(
                         eve_clients: &mut resources.eve_clients,
                         session_state: &mut resources.session,
                         cycle_state: &mut resources.cycle,
+                        sources: &mut resources.sources,
                         group_drag_state: &mut resources.group_drag,
 
                         status_tx: &status_tx,
@@ -520,9 +613,7 @@ async fn run_event_loop(
 
             // allow hotkeys for all tracked source windows known to the cycle state
             // (including those without thumbnails/previews)
-            for src_window in resources.cycle.get_active_windows().keys() {
-                current_windows.insert(*src_window);
-            }
+            current_windows.extend(resources.sources.windows());
 
             // allow hotkeys for thumbnail overlay, source, and known parent/frame windows
             for thumbnail in resources.eve_clients.values() {
@@ -532,6 +623,15 @@ async fn run_event_loop(
                     current_windows.insert(parent);
                 }
             }
+
+            current_windows.retain(|window| {
+                *window > 1
+                    && !conn
+                        .setup()
+                        .roots
+                        .iter()
+                        .any(|screen| screen.root == *window)
+            });
 
             let need_update = {
                 if let Ok(guard) = allowed_windows.read() {
@@ -550,29 +650,79 @@ async fn run_event_loop(
             }
         }
 
-        // Update hide timer if deadline was set or changed
-        if let Some(deadline) = resources.session.focus_loss_deadline {
-            // Calculate duration until deadline
-            // If deadline is in past, use 0 duration to fire immediately
-            let duration = deadline
-                .checked_duration_since(std::time::Instant::now())
-                .unwrap_or(std::time::Duration::ZERO);
-
-            hide_timer
-                .as_mut()
-                .reset(tokio::time::Instant::now() + duration);
-
-            debug!(
-                delay_ms = duration.as_millis(),
-                "Updated hide timer deadline"
-            );
+        let deadline = activation::next_deadline(&resources.session);
+        if deadline != armed_deadline {
+            if let Some(deadline) = deadline {
+                focus_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::from_std(deadline));
+            }
+            armed_deadline = deadline;
         }
 
         tokio::select! {
-            biased;  // Process branches in order - prioritize hotkeys over heartbeat/IPC
+            biased;
 
-            // 1. Handle Hotkey Commands (HIGHEST PRIORITY)
-            // Checked first to minimize latency and prevent XWayland grab conflicts
+            // 1. Service due focus work (HIGHEST PRIORITY)
+            // Precedes another hotkey, even under sustained input.
+            () = &mut focus_timer, if armed_deadline.is_some() => { continue; }
+
+            // 2. Handle Manager IPC commands
+            // Control is rare and cheap; it precedes input so sustained hotkeys or X traffic cannot
+            // starve shutdown.
+            msg = ipc_config_rx_tokio.recv() => {
+                let Some(msg) = msg else {
+                    info!("IPC bridge closed - shutting down daemon");
+                    return Ok(());
+                };
+
+                match msg {
+                    DaemonControlMessage::ManagerDisconnected => {
+                        info!("Manager IPC disconnected - shutting down daemon");
+                        return Ok(());
+                    }
+                    DaemonControlMessage::Config(ConfigMessage::Shutdown) => {
+                        info!("Graceful shutdown requested by Manager");
+                        return Ok(());
+                    }
+                    DaemonControlMessage::Config(ConfigMessage::InitialConfig(_)) => {
+                        return Err(anyhow::anyhow!(
+                            "Received InitialConfig after daemon initialization"
+                        ));
+                    }
+
+                    DaemonControlMessage::Config(ConfigMessage::ThumbnailMoves {
+                        updates,
+                    }) => {
+                        debug!(update_count = updates.len(), "Received thumbnail move batch");
+
+                        apply_thumbnail_moves(&mut resources, &display_config, &font_renderer, updates);
+                    }
+                }
+            }
+
+            // 3. Send Heartbeat (due once per interval; must not be starved by input)
+            _ = heartbeat_interval.tick() => {
+                for thumbnail in resources.eve_clients.values_mut() {
+                    thumbnail.report_damage_metrics();
+                }
+                if let Err(e) = status_tx.send(DaemonMessage::Heartbeat) {
+                    error!(error = %e, "Failed to send heartbeat to Manager");
+                    // If we can't send heartbeat, manager might be dead.
+                    // We'll let the IPC config channel failure handle termination.
+                }
+            }
+
+            // 4. Handle legacy SIGUSR1 notifications
+            _ = sigusr1.recv() => {
+                info!("SIGUSR1 received; configuration changes require a Manager-driven daemon restart");
+                let _ = status_tx.send(DaemonMessage::Status(
+                    "SIGUSR1 ignored: use Save & Apply to reload configuration".to_string(),
+                ));
+            }
+
+            // 5. Handle Hotkey Commands
+            // Checked before X11 events to minimize latency and prevent XWayland grab conflicts
             Some(msg) = hotkey_rx.recv() => {
                  let TimestampedCommand { command, timestamp } = msg;
 
@@ -583,6 +733,7 @@ async fn run_event_loop(
 
                     atoms,
                     formats,
+                    compositor,
                 };
 
                 // NOTE: Logic gates hotkeys to only function when a tracked window has focus.
@@ -593,7 +744,7 @@ async fn run_event_loop(
                             if tracked_source_window_for_window(
                                 &ctx,
                                 &resources.eve_clients,
-                                Some(resources.cycle.get_active_windows()),
+                                Some(&resources.sources),
                                 active_window,
                             )
                             .is_some()
@@ -645,107 +796,18 @@ async fn run_event_loop(
                             "Activating window via hotkey"
                         );
 
-                        // NOTE: When minimize mode is enabled, unminimize the target window FIRST
-                        // before calling activate_window. The WM still decides when to
-                        // restore and focus it; sending these requests is not confirmation.
-                        if resources.config.profile.client_minimize_on_switch
-                            && let Err(e) = unminimize_window(ctx.conn, window)
-                        {
-                            error!(window = window, error = %e, "Failed to unminimize window before activation");
-                        }
-
-                        if let Err(e) = activate_window(ctx.conn, ctx.screen, ctx.atoms, window, timestamp) {
-                            error!(window = window, error = %e, "Failed to activate window");
-                        } else {
-                            debug!(window = window, timestamp, "Window activation request sent");
-
-                            // Optimistically select the requested target and redraw its border.
-                            // FocusIn may reconcile this later; request submission is not focus
-                            // confirmation. Confirmation before minimization remains deferred.
-                            resources
-                                .cycle
-                                .set_current_by_window_with_identity(window, source_identity.as_ref());
-
-                            let display_config = resources.config.build_display_config();
-                            sync_focused_borders(
-                                &mut resources.eve_clients,
-                                &resources.cycle,
-                                &display_config,
-                                &font_renderer,
-                                window,
-                                "hotkey activation",
-                            );
-
-                            // Refresh pointer state after the immediate border redraw work. This
-                            // keeps the final synthetic mouse event near the real cursor instead
-                            // of the legacy activation-time (0,0) coordinate.
-                            if let Err(e) = refresh_pointer_state(ctx.conn, window, timestamp) {
-                                debug!(window = window, error = %e, "Failed to refresh pointer state after border redraw");
-                            }
-
-                            // Submit border and pointer requests before the delay. Flushing does
-                            // not wait for the server or compositor to finish rendering them.
-                            let _ = ctx.conn.flush();
-
-                            if resources.config.profile.client_minimize_on_switch {
-                                // Retain the existing delay for previously reported KWin focus
-                                // thrashing. It does not establish that focus has transferred.
-                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-
-                                // Select from every tracked source, including sources without a
-                                // rendered preview, while preserving typed and remembered exemptions.
-                                let other_windows = super::handlers::source_windows_to_minimize(
-                                    &resources.cycle,
-                                    &resources.session,
-                                    &display_config,
-                                    window,
-                                );
-
-                                for other_window in other_windows {
-                                    // Clear border on the window BEFORE minimizing it
-                                    // This prevents leaving stale active borders on minimized windows
-                                    // The thumbnail is optional and only needed for border cleanup.
-                                    if let Some(thumb) = resources.eve_clients.get_mut(&other_window) {
-                                        // Don't change state here - let the minimize handler set it to Minimized
-                                        // Just clear the border for now
-                                        if let Err(e) = thumb.border(
-                                            &display_config,
-                                            false,
-                                            resources.cycle.is_skipped(thumb.effective_source_identity().as_ref()),
-                                            &font_renderer,
-                                        ) {
-                                            warn!(window = other_window, error = %e, "Failed to clear border before minimize");
-                                        }
-                                    }
-                                    if let Err(e) = minimize_window(ctx.conn, ctx.screen, ctx.atoms, other_window) {
-                                        debug!(window = other_window, error = %e, "Failed to minimize window via hotkey");
-                                    }
-                                }
-
-                                // Minimize Manager GUI as well (to prevent focus stealing/clutter)
-                                // We search for "eve-preview-manager" class.
-                                // NOTE: Thumbnails are now "eve-preview-thumbnail", so this is safe/unique.
-                                let manager_window = crate::x11::get_client_list(ctx.conn, ctx.screen, ctx.atoms)
-                                    .ok()
-                                    .and_then(|windows| {
-                                        windows.into_iter().find(|&w| {
-                                            crate::x11::get_window_class(ctx.conn, w, ctx.atoms)
-                                                .ok()
-                                                .flatten()
-                                                .map(|class| class == "eve-preview-manager")
-                                                .unwrap_or(false)
-                                        })
-                                    });
-
-                                if let Some(mgr_win) = manager_window {
-                                    if let Err(e) = minimize_window(ctx.conn, ctx.screen, ctx.atoms, mgr_win) {
-                                        debug!(window = mgr_win, error = %e, "Failed to minimize Manager GUI");
-                                    } else {
-                                        debug!("Minimized Manager GUI");
-                                    }
-                                }
-                            }
-                        }
+                        activation::begin(&mut EventContext {
+                            app_ctx: &ctx,
+                            daemon_config: &mut resources.config,
+                            eve_clients: &mut resources.eve_clients,
+                            session_state: &mut resources.session,
+                            cycle_state: &mut resources.cycle,
+                            sources: &mut resources.sources,
+                            group_drag_state: &mut resources.group_drag,
+                            status_tx: &status_tx,
+                            font_renderer: &font_renderer,
+                            display_config: &display_config,
+                        }, window, source_identity.as_ref(), timestamp, ActivationOrigin::Hotkey);
                     } else {
                         warn!("No window to activate via hotkey");
                     }
@@ -756,7 +818,7 @@ async fn run_event_loop(
 
             }
 
-            // 2. Handle X11 Events (SECOND PRIORITY)
+            // 6. Handle X11 Events
             // Wait for X11 connection to be readable (meaning an event is available)
             // This is level-triggered
             ready = x11_fd.readable() => {
@@ -774,113 +836,16 @@ async fn run_event_loop(
                 continue;
             }
 
-            // 3. Handle Delayed Hide (Hysteresis)
-            // Only process this branch if there's an active deadline
-            () = &mut hide_timer, if resources.session.focus_loss_deadline.is_some() => {
-                debug!("Executing delayed thumbnail hide");
-                restore_interrupted_group_drag(conn, &mut resources, "focus-loss hide");
-                let ctx = AppContext { conn, screen, atoms, formats };
-                crate::daemon::handlers::state::hide_after_focus_loss(&mut EventContext {
-                    app_ctx: &ctx,
-                    daemon_config: &mut resources.config,
-                    eve_clients: &mut resources.eve_clients,
-                    session_state: &mut resources.session,
-                    cycle_state: &mut resources.cycle,
-                    group_drag_state: &mut resources.group_drag,
-                    status_tx: &status_tx,
-                    font_renderer: &font_renderer,
-                    display_config: &display_config,
-                });
-            }
+            // x11rb may already hold events after the socket becomes empty.
+            () = tokio::task::yield_now(), if batch_full => {}
 
-            // 4. Send Heartbeat (Lower priority - can wait)
-            _ = heartbeat_interval.tick() => {
-                if let Err(e) = status_tx.send(DaemonMessage::Heartbeat) {
-                    error!(error = %e, "Failed to send heartbeat to Manager");
-                    // If we can't send heartbeat, manager might be dead.
-                    // We'll let the IPC config channel failure handle termination.
-                }
-            }
-
-            // 4. Handle legacy SIGUSR1 notifications (lower priority)
-            _ = sigusr1.recv() => {
-                info!("SIGUSR1 received; configuration changes require a Manager-driven daemon restart");
-                let _ = status_tx.send(DaemonMessage::Status(
-                    "SIGUSR1 ignored: use Save & Apply to reload configuration".to_string(),
-                ));
-            }
-
-            // 5. Handle Manager IPC commands (lower priority)
-            msg = ipc_config_rx_tokio.recv() => {
-                let Some(msg) = msg else {
-                    info!("IPC bridge closed - shutting down daemon");
-                    return Ok(());
-                };
-
-                match msg {
-                    DaemonControlMessage::ManagerDisconnected => {
-                        info!("Manager IPC disconnected - shutting down daemon");
-                        return Ok(());
-                    }
-                    DaemonControlMessage::Config(ConfigMessage::Shutdown) => {
-                        info!("Graceful shutdown requested by Manager");
-                        return Ok(());
-                    }
-                    DaemonControlMessage::Config(ConfigMessage::InitialConfig(_)) => {
-                        return Err(anyhow::anyhow!(
-                            "Received InitialConfig after daemon initialization"
-                        ));
-                    }
-
-                    DaemonControlMessage::Config(ConfigMessage::ThumbnailMoves {
-                        updates,
-                    }) => {
-                        debug!(update_count = updates.len(), "Received thumbnail move batch");
-
-                        for update in updates {
-                            let thumbnail_opt = resources.eve_clients.values_mut().find(|t| {
-                                t.effective_source_identity().as_ref() == Some(&update.source)
-                            });
-
-                            if let Some(thumb) = thumbnail_opt {
-                                if thumb.current_position == update.position
-                                    && thumb.dimensions == update.dimensions
-                                {
-                                    debug!(
-                                        name = %update.source.name,
-                                        "Thumbnail move ignored: position/size unchanged"
-                                    );
-                                    continue;
-                                }
-
-                                if let Err(e) = thumb.reposition(update.position.x, update.position.y) {
-                                    error!(name = %update.source.name, error = %e, "Failed to reposition thumbnail");
-                                }
-                                if let Err(e) = thumb.resize(update.dimensions.width, update.dimensions.height) {
-                                    error!(name = %update.source.name, error = %e, "Failed to resize thumbnail");
-                                }
-                                info!(
-                                    name = %update.source.name,
-                                    x = update.position.x,
-                                    y = update.position.y,
-                                    width = update.dimensions.width,
-                                    height = update.dimensions.height,
-                                    "Position updated by Manager"
-                                );
-                            } else {
-                                debug!(name = %update.source.name, kind = ?update.source.kind, "Thumbnail move ignored: source not tracked");
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
 
 pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     // 1. Initialize X11 connection and resources
-    let (conn, _screen_num, atoms, formats) =
+    let (conn, _screen_num, atoms, formats, compositor) =
         initialize_x11().context("Failed to initialize X11")?;
 
     // Re-acquire screen reference from connection (x11rb::connect returns screen index)
@@ -919,7 +884,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
     debug!("Received initial configuration");
 
     // 3. Initialize State from Config
-    let (mut daemon_config, config, mut session_state, mut cycle_state) =
+    let (mut daemon_config, config, mut session_state, cycle_state) =
         initialize_state(screen, initial_config).context("Failed to initialize state")?;
 
     // 3. Setup Signal Handlers
@@ -950,6 +915,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
 
     // 6. Build AppContext & 7. Initial Window Scan
     // We scope this so ctx (borrowing font_renderer) is dropped before we move font_renderer
+    let mut sources = SourceRegistry::default();
     let mut eve_clients;
     {
         let ctx = AppContext {
@@ -957,6 +923,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
             screen,
             atoms: &atoms,
             formats: &formats,
+            compositor: &compositor,
         };
 
         // Initial scan for existing tracked source windows
@@ -967,51 +934,20 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
             &font_renderer,
             &mut daemon_config,
             &mut session_state,
-            &mut cycle_state,
+            &mut sources,
             &status_tx,
         )
         .context("Failed to get initial list of tracked source windows")?;
     }
 
-    // Initialize border state for all windows (defaults to inactive/cleared)
-    // This ensures inactive borders are drawn immediately on startup if enabled
-    let init_ctx = AppContext {
-        conn: &conn,
-        screen,
-        atoms: &atoms,
-        formats: &formats,
-    };
-    let active_source_window = active_tracked_source_window(&init_ctx, &eve_clients, None);
-
-    for (window, thumbnail) in eve_clients.iter_mut() {
-        // Check if this window currently has focus
-        let is_focused = active_source_window.map(|w| w == *window).unwrap_or(false);
-
-        // Update state and draw appropriate border
-        thumbnail.state = crate::common::types::ThumbnailState::Normal {
-            focused: is_focused,
-        };
-        if let Err(e) = thumbnail.border(
-            &config,
-            is_focused,
-            cycle_state.is_skipped(thumbnail.effective_source_identity().as_ref()),
-            &font_renderer,
-        ) {
-            // Log warning but continue
-            tracing::warn!(
-                window = window,
-                character = %thumbnail.character_name,
-                error = %e,
-                "Failed to draw initial border"
-            );
-        }
-    }
+    initialize_thumbnail_borders(&mut eve_clients, &cycle_state, &config, &font_renderer);
 
     // 8. Run Main Event Loop
     let resources = DaemonResources {
         config: daemon_config,
         session: session_state,
         cycle: cycle_state,
+        sources,
         eve_clients,
         group_drag: GroupDragState::default(),
     };
@@ -1022,6 +958,7 @@ pub async fn run_daemon(ipc_server_name: String) -> Result<()> {
         config.clone(),
         &atoms,
         &formats,
+        &compositor,
         font_renderer,
         resources,
         hotkeys.rx,
@@ -1042,11 +979,10 @@ fn handle_cycle_command<'a>(
     status_tx: &IpcSender<DaemonMessage>,
     hotkey_groups: &HashMap<crate::config::HotkeyBinding, Vec<SourceIdentity>>,
 ) -> Option<CycleActivation> {
-    // Build logged-out map if feature is enabled in profile
-    let logged_out_map = if resources.config.profile.hotkey_logged_out_cycle {
-        Some(&resources.session.window_last_character)
+    let logged_out = if resources.config.profile.hotkey_logged_out_cycle {
+        LoggedOutCycling::IncludeRemembered
     } else {
-        None
+        LoggedOutCycling::LiveOnly
     };
     let append_unidentified = resources
         .config
@@ -1058,15 +994,16 @@ fn handle_cycle_command<'a>(
         CycleCommand::Forward(group) => {
             if append_unidentified {
                 resources.cycle.cycle_forward_with_unidentified(
+                    &resources.sources,
                     group,
-                    logged_out_map,
-                    &resources.session.window_last_character,
+                    logged_out,
                     resources.config.profile.hotkey_cycle_reset_index,
                 )
             } else {
                 resources.cycle.cycle_forward(
+                    &resources.sources,
                     group,
-                    logged_out_map,
+                    logged_out,
                     resources.config.profile.hotkey_cycle_reset_index,
                 )
             }
@@ -1074,25 +1011,26 @@ fn handle_cycle_command<'a>(
         CycleCommand::Backward(group) => {
             if append_unidentified {
                 resources.cycle.cycle_backward_with_unidentified(
+                    &resources.sources,
                     group,
-                    logged_out_map,
-                    &resources.session.window_last_character,
+                    logged_out,
                     resources.config.profile.hotkey_cycle_reset_index,
                 )
             } else {
                 resources.cycle.cycle_backward(
+                    &resources.sources,
                     group,
-                    logged_out_map,
+                    logged_out,
                     resources.config.profile.hotkey_cycle_reset_index,
                 )
             }
         }
         CycleCommand::LoggedOutUnidentifiedForward => resources
             .cycle
-            .cycle_unidentified_logged_out_forward(&resources.session.window_last_character),
+            .cycle_unidentified_logged_out_forward(&resources.sources),
         CycleCommand::LoggedOutUnidentifiedBackward => resources
             .cycle
-            .cycle_unidentified_logged_out_backward(&resources.session.window_last_character),
+            .cycle_unidentified_logged_out_backward(&resources.sources),
         CycleCommand::CharacterHotkey(binding) => {
             debug!(binding = %binding.display_name(), "Received direct-source hotkey command");
 
@@ -1107,7 +1045,7 @@ fn handle_cycle_command<'a>(
                 // Delegate logic to CycleState
                 resources
                     .cycle
-                    .activate_next_in_group(source_group, logged_out_map)
+                    .activate_next_in_group(&resources.sources, source_group, logged_out)
             } else {
                 warn!(
                     binding = %binding.display_name(),
@@ -1131,18 +1069,16 @@ fn handle_cycle_command<'a>(
             None
         }
         CycleCommand::ToggleSkip => {
-            let Some(window) = active_tracked_source_window(
-                ctx,
-                &resources.eve_clients,
-                Some(resources.cycle.get_active_windows()),
-            ) else {
+            let Some(window) =
+                active_tracked_source_window(ctx, &resources.eve_clients, Some(&resources.sources))
+            else {
                 warn!("Cannot toggle skip: No tracked window focused");
                 return None;
             };
             // Remembered identity remains usable even when logged-out cycling is disabled.
             let Some(identity) = resources
-                .cycle
-                .identity_for_window(window, Some(&resources.session.window_last_character))
+                .sources
+                .effective_identity(window)
                 .filter(|identity| !identity.name.is_empty())
             else {
                 warn!("Cannot toggle skip: Focused window has no source identity");
@@ -1171,6 +1107,7 @@ fn handle_cycle_command<'a>(
                 eve_clients: &mut resources.eve_clients,
                 session_state: &mut resources.session,
                 cycle_state: &mut resources.cycle,
+                sources: &mut resources.sources,
                 group_drag_state: &mut resources.group_drag,
                 status_tx,
                 font_renderer,
@@ -1188,6 +1125,7 @@ mod tests {
     use crate::common::types::{Dimensions, PreviewMode};
     use crate::config::profile::{CycleSlot, Profile};
     use crate::daemon::font::FontRenderer;
+    use crate::daemon::source_registry::TrackedSource;
     use crate::x11::CachedFormats;
     use x11rb::wrapper::ConnectionExt as _;
 
@@ -1260,28 +1198,28 @@ mod tests {
                         .profile
                         .hotkey_logged_out_unidentified_cycle_mode = mode;
                     let alice = SourceIdentity::eve("Alice");
-                    resources.cycle.add_window(Some(alice.clone()), 10);
-                    resources.cycle.add_window(None, 20);
-                    resources.cycle.add_window(None, 30);
-                    resources.cycle.add_window(None, 40);
                     resources
-                        .session
-                        .window_last_character
-                        .insert(40, "Bob".into());
+                        .sources
+                        .register(10, TrackedSource::from(alice.clone()));
+                    resources.sources.register(20, TrackedSource::eve(""));
+                    resources.sources.register(30, TrackedSource::eve(""));
+                    resources
+                        .sources
+                        .register(40, TrackedSource::logged_out_after("Bob"));
                     let keys = HashMap::new();
-                    let mut run =
-                        |command| {
-                            let target =
-                                handle_cycle_command(&command, resources, ctx, font, tx, &keys);
-                            if let Some((window, identity)) = &target {
-                                // The main loop records the current window after activation.
-                                assert!(resources.cycle.set_current_by_window_with_identity(
-                                    *window,
-                                    identity.as_ref()
-                                ));
-                            }
-                            target
-                        };
+                    let mut run = |command| {
+                        let target =
+                            handle_cycle_command(&command, resources, ctx, font, tx, &keys);
+                        if let Some((window, identity)) = &target {
+                            // The main loop records the current window after activation.
+                            assert!(resources.cycle.set_current_by_window_with_identity(
+                                &resources.sources,
+                                *window,
+                                identity.as_ref()
+                            ));
+                        }
+                        target
+                    };
                     assert_eq!(
                         run(CycleCommand::LoggedOutUnidentifiedForward),
                         Some((20, None))
@@ -1303,11 +1241,11 @@ mod tests {
                         (CycleCommand::Forward(group.clone()), 20),
                         (CycleCommand::Backward(group), 30),
                     ] {
-                        assert!(
-                            resources
-                                .cycle
-                                .set_current_by_window_with_identity(10, Some(&alice))
-                        );
+                        assert!(resources.cycle.set_current_by_window_with_identity(
+                            &resources.sources,
+                            10,
+                            Some(&alice)
+                        ));
                         let expected = if mode == LoggedOutUnidentifiedCycleMode::AppendToGroups {
                             Some((unidentified_window, None))
                         } else {
@@ -1346,14 +1284,15 @@ mod tests {
             runtime_hidden: false,
         };
         let (_, _, _, mut cycle) = initialize_state(&Screen::default(), config.clone()).unwrap();
-        cycle.add_window(Some(SourceIdentity::eve("Alice")), 1);
-        cycle.add_window(Some(SourceIdentity::eve("Bob")), 2);
+        let mut sources = SourceRegistry::default();
+        sources.register(1, TrackedSource::eve("Alice"));
+        sources.register(2, TrackedSource::eve("Bob"));
         assert_eq!(
-            cycle.cycle_forward("Fleet", None, false),
+            cycle.cycle_forward(&sources, "Fleet", LoggedOutCycling::LiveOnly, false),
             Some((1, Some(SourceIdentity::eve("Alice"))))
         );
         assert_eq!(
-            cycle.cycle_forward("Other", None, false),
+            cycle.cycle_forward(&sources, "Other", LoggedOutCycling::LiveOnly, false),
             Some((2, Some(SourceIdentity::eve("Bob"))))
         );
         for invalid in ["Fleet", "fleet", "", " Fleet "] {
@@ -1372,12 +1311,14 @@ mod tests {
         let screen = &conn.setup().roots[screen_number];
         let atoms = CachedAtoms::new(&conn).unwrap();
         let formats = CachedFormats::new(&conn, screen).unwrap();
+        let compositor = crate::x11::CompositorState::new(&conn, screen_number).unwrap();
         // Fixture windows belong to this connection and disappear when it closes.
         test(&AppContext {
             conn: &conn,
             screen,
             atoms: &atoms,
             formats: &formats,
+            compositor: &compositor,
         });
     }
 
@@ -1404,6 +1345,7 @@ mod tests {
         let mut resources = DaemonResources {
             config,
             cycle,
+            sources: SourceRegistry::default(),
             session: SessionState::new(),
             eve_clients: HashMap::new(),
             group_drag: GroupDragState::default(),
@@ -1450,6 +1392,342 @@ mod tests {
             .unwrap();
     }
 
+    fn preview_pixels(ctx: &AppContext<'_>, thumbnail: &Thumbnail<'_>) -> Vec<u32> {
+        let reply = ctx
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                thumbnail.window(),
+                0,
+                0,
+                thumbnail.dimensions.width,
+                thumbnail.dimensions.height,
+                u32::MAX,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(
+            reply.data.len(),
+            usize::from(thumbnail.dimensions.width) * usize::from(thumbnail.dimensions.height) * 4
+        );
+        reply
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| {
+                let pixel = if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
+                    u32::from_le_bytes(bytes)
+                } else {
+                    u32::from_be_bytes(bytes)
+                };
+                pixel & 0xFFFFFF
+            })
+            .collect()
+    }
+
+    fn check_manager_resize(mode: PreviewMode, minimized: bool, hidden: bool) {
+        use crate::common::types::{Position, ThumbnailState};
+
+        with_x11(|ctx| {
+            // Real damage is subscribed, but no events are dispatched in this test.
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_daemon(ctx, |resources, font, _| {
+                resources.config.profile.thumbnail_enabled = true;
+                resources.config.profile.thumbnail_opacity = 100;
+                resources.config.profile.thumbnail_active_border = true;
+                resources.config.profile.thumbnail_active_border_size = 3;
+                resources.config.profile.thumbnail_active_border_color = "#00FF00".into();
+                resources.config.profile.thumbnail_inactive_border = false;
+                resources.config.profile.thumbnail_text_color = "#FFFFFF".into();
+                resources.config.profile.thumbnail_text_x = 10;
+                resources.config.profile.thumbnail_text_y = 10;
+                let display = resources.config.build_display_config();
+                let identity = SourceIdentity::eve("Alice");
+                let src = window(ctx, ctx.screen.root);
+                let gc = ctx.conn.generate_id().unwrap();
+                ctx.conn
+                    .create_gc(gc, src, &CreateGCAux::new().foreground(0x0000FF))
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn
+                    .poly_fill_rectangle(
+                        src,
+                        gc,
+                        &[Rectangle {
+                            x: 0,
+                            y: 0,
+                            width: 400,
+                            height: 300,
+                        }],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                let position = Position::new(600, 0);
+                let mut thumbnail = Thumbnail::new(
+                    ctx,
+                    identity.kind,
+                    identity.name.clone(),
+                    None,
+                    src,
+                    &display,
+                    font,
+                    Some(position),
+                    Dimensions::new(160, 100),
+                    mode.clone(),
+                    false,
+                )
+                .unwrap();
+                thumbnail.state = if minimized {
+                    ThumbnailState::Minimized
+                } else {
+                    ThumbnailState::Normal { focused: true }
+                };
+                if !minimized {
+                    thumbnail.border(&display, true, true, font).unwrap();
+                }
+                thumbnail.update(&display, font).unwrap();
+                resources
+                    .sources
+                    .register(src, TrackedSource::from(identity.clone()));
+                resources.cycle.toggle_skip(&identity);
+                resources.eve_clients.insert(src, thumbnail);
+
+                for (dimensions, focused) in [
+                    (Dimensions::new(240, 160), true),
+                    (Dimensions::new(120, 80), false),
+                ] {
+                    let thumbnail = resources.eve_clients.get_mut(&src).unwrap();
+                    if !minimized {
+                        thumbnail.state = ThumbnailState::Normal { focused };
+                    }
+                    if !focused {
+                        resources.cycle.toggle_skip(&identity);
+                    }
+                    if hidden {
+                        thumbnail
+                            .set_visibility_blocked(true, &display, font)
+                            .unwrap();
+                    }
+                    apply_thumbnail_moves(
+                        resources,
+                        &display,
+                        font,
+                        vec![ThumbnailSpatialUpdate::new(
+                            identity.clone(),
+                            position,
+                            dimensions,
+                        )],
+                    );
+                    let thumbnail = resources.eve_clients.get_mut(&src).unwrap();
+                    assert_eq!(thumbnail.dimensions, dimensions);
+                    assert_eq!(resources.cycle.is_skipped(Some(&identity)), focused);
+                    if hidden {
+                        assert!(!thumbnail.is_visible());
+                        thumbnail
+                            .set_visibility_blocked(false, &display, font)
+                            .unwrap();
+                    }
+                    let actual = preview_pixels(ctx, thumbnail);
+                    let w = usize::from(dimensions.width);
+                    let h = usize::from(dimensions.height);
+                    let base = if minimized {
+                        0
+                    } else if matches!(mode, PreviewMode::Live) {
+                        0x0000FF
+                    } else {
+                        0x00FFFF
+                    };
+                    assert_eq!(
+                        actual[(h / 4) * w + w / 2],
+                        base,
+                        "resize must repaint interior: {mode:?}, minimized={minimized}, hidden={hidden}, {dimensions:?}"
+                    );
+                    assert_eq!(
+                        actual[w + 1],
+                        if focused && !minimized {
+                            0x00FF00
+                        } else {
+                            base
+                        },
+                        "resize must restore current border"
+                    );
+                    assert_eq!(
+                        actual[(3 * h / 4) * w + 3 * w / 4],
+                        if focused && !minimized {
+                            0xFF0000
+                        } else {
+                            base
+                        },
+                        "resize must restore current skip indicator"
+                    );
+                    assert!(
+                        (10..30.min(h)).any(|y| {
+                            actual[y * w + 10..y * w + 80.min(w)].iter().any(|pixel| {
+                                pixel & 0xFF0000 != 0
+                                    && pixel & 0x00FF00 != 0
+                                    && pixel & 0x0000FF != 0
+                            })
+                        }),
+                        "resize must restore name text"
+                    );
+
+                    // Compare the complete output against an explicit repaint at the new size.
+                    if !minimized {
+                        thumbnail.border(&display, focused, focused, font).unwrap();
+                    }
+                    thumbnail.update(&display, font).unwrap();
+                    assert_eq!(actual, preview_pixels(ctx, thumbnail));
+                }
+
+                let before = preview_pixels(ctx, &resources.eve_clients[&src]);
+                let dimensions = resources.eve_clients[&src].dimensions;
+                apply_thumbnail_moves(
+                    resources,
+                    &display,
+                    font,
+                    vec![ThumbnailSpatialUpdate::new(
+                        identity.clone(),
+                        position,
+                        Dimensions::new(0, 80),
+                    )],
+                );
+                assert_eq!(resources.eve_clients[&src].dimensions, dimensions);
+                assert_eq!(preview_pixels(ctx, &resources.eve_clients[&src]), before);
+
+                // A move without resizing must not capture a newer source frame.
+                ctx.conn
+                    .change_gc(gc, &ChangeGCAux::new().foreground(0xFF0000))
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn
+                    .poly_fill_rectangle(
+                        src,
+                        gc,
+                        &[Rectangle {
+                            x: 0,
+                            y: 0,
+                            width: 400,
+                            height: 300,
+                        }],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                apply_thumbnail_moves(
+                    resources,
+                    &display,
+                    font,
+                    vec![ThumbnailSpatialUpdate::new(
+                        identity,
+                        Position::new(650, 0),
+                        dimensions,
+                    )],
+                );
+                assert_eq!(preview_pixels(ctx, &resources.eve_clients[&src]), before);
+                ctx.conn.free_gc(gc).unwrap().check().unwrap();
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn startup_preserves_detected_minimized_preview() {
+        with_x11(|ctx| {
+            use x11rb::protocol::damage::ConnectionExt as _;
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_daemon(ctx, |resources, font, _| {
+                resources.config.profile.thumbnail_enabled = true;
+                let display = resources.config.build_display_config();
+                let src = window(ctx, ctx.screen.root);
+                let identity =
+                    super::super::window_detection::WindowIdentity::new_eve("Alice".into());
+                resources.sources.register(src, identity.tracked_source());
+                ctx.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        src,
+                        ctx.atoms.net_wm_state,
+                        AtomEnum::ATOM,
+                        &[ctx.atoms.net_wm_state_hidden],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                let thumbnail = super::super::window_detection::check_and_create_window(
+                    ctx,
+                    &resources.config,
+                    &display,
+                    src,
+                    font,
+                    &mut resources.session,
+                    &resources.sources,
+                    &resources.eve_clients,
+                    identity,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(thumbnail.state.is_minimized());
+                let before = preview_pixels(ctx, &thumbnail);
+                assert!(before.contains(&0));
+                assert!(
+                    before.iter().any(|&pixel| pixel != 0),
+                    "minimized overlay must be visible"
+                );
+                resources.eve_clients.insert(src, thumbnail);
+                initialize_thumbnail_borders(
+                    &mut resources.eve_clients,
+                    &resources.cycle,
+                    &display,
+                    font,
+                );
+                let thumbnail = &resources.eve_clients[&src];
+                assert!(thumbnail.state.is_minimized());
+                assert!(preview_pixels(ctx, thumbnail) == before);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn manager_resize_repaints_idle_preview() {
+        check_manager_resize(PreviewMode::Live, false, false);
+        check_manager_resize(
+            PreviewMode::Static {
+                color: "#00FFFF".into(),
+            },
+            false,
+            false,
+        );
+        check_manager_resize(PreviewMode::Live, true, false);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn manager_resize_hidden_preview_is_ready_on_reveal() {
+        check_manager_resize(PreviewMode::Live, false, true);
+        check_manager_resize(
+            PreviewMode::Static {
+                color: "#00FFFF".into(),
+            },
+            false,
+            true,
+        );
+        check_manager_resize(PreviewMode::Live, true, true);
+    }
+
     fn toggle<'a>(
         ctx: &AppContext<'a>,
         resources: &mut DaemonResources<'a>,
@@ -1479,10 +1757,12 @@ mod tests {
                 let eve = window(ctx, ctx.screen.root);
                 let custom = window(ctx, ctx.screen.root);
                 let child = window(ctx, eve);
-                resources.cycle.add_window(Some(alice.clone()), eve);
                 resources
-                    .cycle
-                    .add_window(Some(custom_alice.clone()), custom);
+                    .sources
+                    .register(eve, TrackedSource::from(alice.clone()));
+                resources
+                    .sources
+                    .register(custom, TrackedSource::from(custom_alice.clone()));
                 assert!(!resources.config.profile.thumbnail_enabled);
                 assert!(resources.eve_clients.is_empty());
                 focus(ctx, Some(eve));
@@ -1492,7 +1772,12 @@ mod tests {
                 let group = resources.config.profile.cycle_groups[0].name.clone();
                 for _ in 0..3 {
                     assert_eq!(
-                        resources.cycle.cycle_forward(&group, None, false),
+                        resources.cycle.cycle_forward(
+                            &resources.sources,
+                            &group,
+                            LoggedOutCycling::LiveOnly,
+                            false
+                        ),
                         Some((custom, Some(custom_alice.clone())))
                     );
                 }
@@ -1503,7 +1788,12 @@ mod tests {
                 toggle(ctx, resources, font, tx);
                 assert!(resources.cycle.is_skipped(Some(&custom_alice)));
                 assert_eq!(
-                    resources.cycle.cycle_forward(&group, None, false),
+                    resources.cycle.cycle_forward(
+                        &resources.sources,
+                        &group,
+                        LoggedOutCycling::LiveOnly,
+                        false
+                    ),
                     Some((eve, Some(alice.clone())))
                 );
                 toggle(ctx, resources, font, tx);
@@ -1511,30 +1801,25 @@ mod tests {
 
                 // Remembered identity works independently of the logged-out cycling option.
                 resources.config.profile.hotkey_logged_out_cycle = false;
-                resources.cycle.add_window(None, eve);
-                resources
-                    .session
-                    .window_last_character
-                    .insert(eve, "Alice".into());
+                // Logging out keeps Alice as the window's history.
+                resources.sources.register(eve, TrackedSource::eve(""));
                 focus(ctx, Some(eve));
                 toggle(ctx, resources, font, tx);
                 assert!(resources.cycle.is_skipped(Some(&alice)));
                 toggle(ctx, resources, font, tx);
                 let bob = SourceIdentity::eve("Bob");
-                resources.cycle.add_window(Some(bob.clone()), eve);
+                resources
+                    .sources
+                    .register(eve, TrackedSource::from(bob.clone()));
                 toggle(ctx, resources, font, tx);
                 assert!(resources.cycle.is_skipped(Some(&bob)));
                 assert!(!resources.cycle.is_skipped(Some(&alice)));
                 toggle(ctx, resources, font, tx);
 
                 let unknown = window(ctx, ctx.screen.root);
-                resources.cycle.add_window(None, unknown);
+                resources.sources.register(unknown, TrackedSource::eve(""));
+                // Untracked windows have no history to identify them.
                 let untracked = window(ctx, ctx.screen.root);
-                // Stale session data must not identify an untracked window.
-                resources
-                    .session
-                    .window_last_character
-                    .insert(untracked, "Alice".into());
                 for active in [Some(unknown), Some(untracked), None, Some(0)] {
                     focus(ctx, active);
                     toggle(ctx, resources, font, tx);
@@ -1542,10 +1827,7 @@ mod tests {
                     assert!(!resources.cycle.is_skipped(Some(&bob)));
                     assert!(!resources.cycle.is_skipped(Some(&custom_alice)));
                 }
-                resources
-                    .session
-                    .window_last_character
-                    .insert(unknown, String::new());
+                // A never-identified client has no identity to skip.
                 focus(ctx, Some(unknown));
                 toggle(ctx, resources, font, tx);
                 assert!(
@@ -1569,7 +1851,9 @@ mod tests {
                 ] {
                     let frame = window(ctx, ctx.screen.root);
                     let src = window(ctx, frame);
-                    resources.cycle.add_window(Some(identity.clone()), src);
+                    resources
+                        .sources
+                        .register(src, TrackedSource::from(identity.clone()));
                     let display = resources.config.build_display_config();
                     let thumbnail = Thumbnail::new(
                         ctx,
@@ -1641,7 +1925,9 @@ mod tests {
                 with_daemon(render_ctx, |resources, font, tx| {
                     let identity = SourceIdentity::eve("Alice");
                     let src = window(ctx, ctx.screen.root);
-                    resources.cycle.add_window(Some(identity.clone()), src);
+                    resources
+                        .sources
+                        .register(src, TrackedSource::from(identity.clone()));
                     let display = resources.config.build_display_config();
                     let thumbnail = Thumbnail::new(
                         render_ctx,
@@ -1675,6 +1961,570 @@ mod tests {
                     toggle(ctx, resources, font, tx);
                     assert!(!resources.cycle.is_skipped(Some(&identity)));
                 })
+            })
+        });
+    }
+    // Observe the actual daemon with a real passive grab and a controlled WM.
+    // The fixture delivers the command after KeyPress; it does not run the listener.
+    // release_at_transfer: -1 just before focus, 1 just after, 0 uses release_delay_ms.
+    fn confirmed_activation_case(
+        minimize: bool,
+        restore_delay_ms: u64,
+        release_delay_ms: u64,
+        pointer_inside: bool,
+        release_at_transfer: i8,
+        pointer_root: bool,
+        flood_events: bool,
+    ) {
+        use std::time::{Duration, Instant};
+        use x11rb::protocol::{Event, xtest::ConnectionExt as _};
+        with_x11(|ctx| {
+            let mut profile = Profile {
+                thumbnail_enabled: true,
+                thumbnail_hide_not_focused: true,
+                client_minimize_on_switch: minimize,
+                hotkey_require_eve_focus: true,
+                ..Profile::default()
+            };
+            profile.cycle_groups[0].cycle_list =
+                vec![CycleSlot::Eve("Alice".into()), CycleSlot::Eve("Bob".into())];
+            let group = profile.cycle_groups[0].name.clone();
+            let config = DaemonConfig {
+                profile,
+                character_thumbnails: HashMap::new(),
+                custom_source_thumbnails: HashMap::new(),
+                profile_hotkeys: HashMap::new(),
+                runtime_hidden: false,
+            };
+            let display = config.build_display_config();
+            let font = FontRenderer::resolve_from_config(ctx.conn, "sans-serif", 12.0).unwrap();
+            let a = window(ctx, ctx.screen.root);
+            let b = window(ctx, ctx.screen.root);
+            let mut cycle = CycleState::new(config.profile.cycle_groups.clone());
+            let mut sources = SourceRegistry::default();
+            let mut thumbnails = HashMap::new();
+            for (src, name) in [(a, "Alice"), (b, "Bob")] {
+                sources.register(src, TrackedSource::eve(name));
+                ctx.conn
+                    .change_window_attributes(
+                        src,
+                        &ChangeWindowAttributesAux::new().event_mask(
+                            EventMask::FOCUS_CHANGE
+                                | EventMask::STRUCTURE_NOTIFY
+                                | EventMask::PROPERTY_CHANGE,
+                        ),
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                let thumbnail = Thumbnail::new(
+                    ctx,
+                    crate::common::types::SourceKind::Eve,
+                    name.into(),
+                    None,
+                    src,
+                    &display,
+                    &font,
+                    None,
+                    Dimensions::new(160, 100),
+                    PreviewMode::default(),
+                    false,
+                )
+                .unwrap();
+                thumbnails.insert(src, thumbnail);
+            }
+            let preview_b = thumbnails[&b].window();
+            cycle.set_current_by_window_with_identity(
+                &sources,
+                a,
+                Some(&SourceIdentity::eve("Alice")),
+            );
+            super::super::border_update::sync_focused_borders(
+                &mut thumbnails,
+                &cycle,
+                &display,
+                &font,
+                a,
+                super::super::border_update::BorderFocus::Observed,
+                "audit initial focus",
+            );
+            ctx.conn
+                .configure_window(a, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+                .unwrap()
+                .check()
+                .unwrap();
+            ctx.conn
+                .warp_pointer(
+                    x11rb::NONE,
+                    ctx.screen.root,
+                    0,
+                    0,
+                    0,
+                    0,
+                    if pointer_inside { 300 } else { 900 },
+                    if pointer_inside { 200 } else { 700 },
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            ctx.conn
+                .set_input_focus(
+                    if pointer_root {
+                        InputFocus::POINTER_ROOT
+                    } else {
+                        InputFocus::PARENT
+                    },
+                    a,
+                    0u32,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            ctx.conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    ctx.screen.root,
+                    ctx.atoms.net_active_window,
+                    AtomEnum::WINDOW,
+                    &[a],
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            if minimize {
+                ctx.conn.unmap_window(b).unwrap().check().unwrap();
+            }
+            let resources = DaemonResources {
+                config,
+                session: SessionState::new(),
+                cycle,
+                sources,
+                eve_clients: thumbnails,
+                group_drag: GroupDragState::default(),
+            };
+            let (wm, _) = x11rb::connect(None).unwrap();
+            let root = ctx.screen.root;
+            let active_atom = ctx.atoms.net_active_window;
+            let change_atom = ctx.atoms.wm_change_state;
+            wm.change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            let (hotkey_tx, hotkey_rx) = mpsc::channel(32);
+            let (config_tx, config_rx) = ipc::channel().unwrap();
+            let (status_tx, _status_rx) = ipc::channel().unwrap();
+            let wm_task = std::thread::spawn(move || {
+                for src in [a, b] {
+                    wm.change_window_attributes(
+                        src,
+                        &ChangeWindowAttributesAux::new().event_mask(EventMask::FOCUS_CHANGE),
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                }
+                wm.grab_key(
+                    false,
+                    root,
+                    ModMask::from(0u16),
+                    112,
+                    GrabMode::ASYNC,
+                    GrabMode::SYNC,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+                wm.xtest_fake_input(KEY_PRESS_EVENT, 112, 0, root, 0, 0, 0)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                let start = Instant::now();
+                let mut activation_time = None;
+                let mut restored_time = None;
+                let mut minimized_early = false;
+                let mut saw_minimize = false;
+                let mut saw_restore_request = false;
+                let mut released_time = None;
+                let mut command_sent = false;
+                while start.elapsed() < Duration::from_secs(3) {
+                    while let Some(event) = wm.poll_for_event().unwrap() {
+                        match event {
+                            Event::KeyPress(e) if !command_sent => {
+                                command_sent = true;
+                                wm.allow_events(Allow::ASYNC_KEYBOARD, e.time)
+                                    .unwrap()
+                                    .check()
+                                    .unwrap();
+                                hotkey_tx
+                                    .blocking_send(TimestampedCommand {
+                                        command: CycleCommand::Forward(group.clone()),
+                                        timestamp: e.time,
+                                    })
+                                    .unwrap();
+                            }
+                            Event::FocusIn(e) => {
+                                eprintln!(
+                                    "focus IN source={} mode={:?} detail={:?}",
+                                    if e.event == a { "A" } else { "B" },
+                                    e.mode,
+                                    e.detail
+                                );
+                            }
+                            Event::FocusOut(e) => {
+                                eprintln!(
+                                    "focus OUT source={} mode={:?} detail={:?}",
+                                    if e.event == a { "A" } else { "B" },
+                                    e.mode,
+                                    e.detail
+                                );
+                            }
+                            Event::MapRequest(e) if e.window == b => {
+                                saw_restore_request = true;
+                            }
+                            Event::ConfigureRequest(e) => {
+                                // Accept stacking requests without restoring a hidden client.
+                                wm.configure_window(
+                                    e.window,
+                                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                                )
+                                .unwrap()
+                                .check()
+                                .unwrap();
+                            }
+                            Event::ClientMessage(e) if e.type_ == active_atom && e.window == b => {
+                                if activation_time.is_none() {
+                                    activation_time = Some(Instant::now());
+                                }
+                            }
+                            Event::ClientMessage(e)
+                                if e.type_ == change_atom
+                                    && e.window == a
+                                    && e.data.as_data32()[0] == 3 =>
+                            {
+                                saw_minimize = true;
+                                let focus = wm.get_input_focus().unwrap().reply().unwrap().focus;
+                                let target_map = wm
+                                    .get_window_attributes(b)
+                                    .unwrap()
+                                    .reply()
+                                    .unwrap()
+                                    .map_state;
+                                minimized_early |= focus != b || target_map != MapState::VIEWABLE;
+                                eprintln!(
+                                    "minimize={minimize}, restore_delay={restore_delay_ms}ms: old-client minimize at {:?}; target map={target_map:?}, focus_is_target={}",
+                                    activation_time.map(|t: Instant| t.elapsed()),
+                                    focus == b
+                                );
+                                wm.unmap_window(a).unwrap().check().unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if restored_time.is_none()
+                        && activation_time
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(restore_delay_ms))
+                    {
+                        wm.map_window(b).unwrap().check().unwrap();
+                        if release_at_transfer == -1 {
+                            wm.xtest_fake_input(KEY_RELEASE_EVENT, 112, 0, root, 0, 0, 0)
+                                .unwrap()
+                                .check()
+                                .unwrap();
+                            released_time = Some(Instant::now());
+                            eprintln!("key release immediately BEFORE focus transfer");
+                        }
+                        wm.set_input_focus(
+                            if pointer_root {
+                                InputFocus::POINTER_ROOT
+                            } else {
+                                InputFocus::PARENT
+                            },
+                            b,
+                            0u32,
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                        if release_at_transfer == 1 {
+                            wm.xtest_fake_input(KEY_RELEASE_EVENT, 112, 0, root, 0, 0, 0)
+                                .unwrap()
+                                .check()
+                                .unwrap();
+                            released_time = Some(Instant::now());
+                            eprintln!("key release immediately AFTER focus transfer");
+                        }
+                        wm.change_property32(
+                            PropMode::REPLACE,
+                            root,
+                            active_atom,
+                            AtomEnum::WINDOW,
+                            &[b],
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                        restored_time = Some(Instant::now());
+                    }
+                    if release_at_transfer == 0
+                        && released_time.is_none()
+                        && activation_time
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(release_delay_ms))
+                    {
+                        eprintln!(
+                            "key release: target_focus={} pointer_target={}",
+                            wm.get_input_focus().unwrap().reply().unwrap().focus == b,
+                            wm.query_pointer(root).unwrap().reply().unwrap().child == b
+                        );
+                        wm.xtest_fake_input(KEY_RELEASE_EVENT, 112, 0, root, 0, 0, 0)
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                        released_time = Some(Instant::now());
+                    }
+                    if restored_time.is_some_and(|t| t.elapsed() >= Duration::from_millis(200))
+                        && released_time.is_some_and(|t| t.elapsed() >= Duration::from_millis(200))
+                    {
+                        break;
+                    }
+                    if flood_events {
+                        // More events than one daemon batch, throughout the pending interval.
+                        for value in 0..512u32 {
+                            wm.change_property32(
+                                PropMode::REPLACE,
+                                a,
+                                AtomEnum::WM_COMMAND,
+                                AtomEnum::CARDINAL,
+                                &[value],
+                            )
+                            .unwrap();
+                        }
+                        wm.flush().unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let final_focus = wm.get_input_focus().unwrap().reply().unwrap().focus;
+                let visible = wm
+                    .get_window_attributes(preview_b)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .map_state
+                    == MapState::VIEWABLE;
+                eprintln!(
+                    "RESULT transfer_release={release_at_transfer} minimize={minimize} restore_ms={restore_delay_ms} release_ms={release_delay_ms} pointer_inside={pointer_inside} early_minimize={minimized_early} restore_request={saw_restore_request} focused={} visible={visible}",
+                    final_focus == b
+                );
+                assert!(released_time.is_some());
+                config_tx.send(ConfigMessage::Shutdown).unwrap();
+                (
+                    minimized_early,
+                    saw_minimize,
+                    restored_time.is_some(),
+                    final_focus == b,
+                    visible,
+                )
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let signal =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+                        .unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    run_event_loop(
+                        ctx.conn,
+                        ctx.screen,
+                        display,
+                        ctx.atoms,
+                        ctx.formats,
+                        ctx.compositor,
+                        font,
+                        resources,
+                        hotkey_rx,
+                        HashMap::new(),
+                        signal,
+                        config_rx,
+                        status_tx,
+                        Arc::new(RwLock::new(HashSet::new())),
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            });
+            let (early, saw_minimize, restored, focused, visible) = wm_task.join().unwrap();
+            assert!(restored && focused, "fixture must restore and focus target");
+            assert!(!early, "must not minimize before target focus and mapping");
+            assert!(visible, "successful switch must retain previews");
+            assert_eq!(saw_minimize, minimize && restore_delay_ms < 1000);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn confirmed_activation_grab_restore_matrix() {
+        for pointer_root in [false, true] {
+            for minimize in [false, true] {
+                for inside in [false, true] {
+                    for delay in [0, 150] {
+                        for release_at_transfer in [-1, 1] {
+                            confirmed_activation_case(
+                                minimize,
+                                delay,
+                                0,
+                                inside,
+                                release_at_transfer,
+                                pointer_root,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // A released grab while the WM is still restoring the target.
+        confirmed_activation_case(true, 150, 50, false, 0, false, false);
+        confirmed_activation_case(true, 150, 50, false, 0, true, false);
+    }
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn activation_timeout_is_serviced_under_continuous_x_events() {
+        confirmed_activation_case(true, 1200, 50, false, 0, false, true);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn heartbeat_and_shutdown_are_not_starved_by_sustained_hotkeys() {
+        use std::time::Duration;
+        with_x11(|ctx| {
+            let config = DaemonConfig {
+                profile: Profile {
+                    thumbnail_enabled: false,
+                    hotkey_require_eve_focus: true,
+                    ..Profile::default()
+                },
+                character_thumbnails: HashMap::new(),
+                custom_source_thumbnails: HashMap::new(),
+                profile_hotkeys: HashMap::new(),
+                runtime_hidden: false,
+            };
+            let display = config.build_display_config();
+            let font = FontRenderer::resolve_from_config(ctx.conn, "sans-serif", 12.0).unwrap();
+            let mut resources = DaemonResources {
+                cycle: CycleState::new(config.profile.cycle_groups.clone()),
+                sources: SourceRegistry::default(),
+                config,
+                session: SessionState::default(),
+                eve_clients: HashMap::new(),
+                group_drag: GroupDragState::default(),
+            };
+            let source = window(ctx, ctx.screen.root);
+            resources
+                .sources
+                .register(source, TrackedSource::eve("Alice"));
+            // The real WM focus gate accepts every command, so each one is fully processed.
+            focus(ctx, Some(source));
+            ctx.conn
+                .set_input_focus(InputFocus::PARENT, source, 0u32)
+                .unwrap()
+                .check()
+                .unwrap();
+            let command = || TimestampedCommand {
+                command: CycleCommand::Forward("missing".into()),
+                timestamp: 0,
+            };
+            let (hotkey_tx, hotkey_rx) = mpsc::channel(128);
+            for _ in 0..128 {
+                hotkey_tx.try_send(command()).unwrap();
+            }
+            // Input stays continuously ready until the loop exits and drops the receiver.
+            let producer =
+                std::thread::spawn(move || while hotkey_tx.blocking_send(command()).is_ok() {});
+            let (config_tx, config_rx) = ipc::channel().unwrap();
+            let (status_tx, status_rx) = ipc::channel().unwrap();
+            // Two heartbeats span a full interval under sustained input; only then shut down.
+            let control = std::thread::spawn(move || {
+                let mut heartbeats = 0;
+                while heartbeats < 2 {
+                    match status_rx.try_recv_timeout(Duration::from_secs(5)) {
+                        Ok(DaemonMessage::Heartbeat) => heartbeats += 1,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                config_tx.send(ConfigMessage::Shutdown).unwrap();
+                heartbeats
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(async {
+                let signal =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+                        .unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    run_event_loop(
+                        ctx.conn,
+                        ctx.screen,
+                        display,
+                        ctx.atoms,
+                        ctx.formats,
+                        ctx.compositor,
+                        font,
+                        resources,
+                        hotkey_rx,
+                        HashMap::new(),
+                        signal,
+                        config_rx,
+                        status_tx,
+                        Arc::new(RwLock::new(HashSet::new())),
+                    ),
+                )
+                .await
+            });
+            producer.join().unwrap();
+            let heartbeats = control.join().unwrap();
+            assert_eq!(
+                heartbeats, 2,
+                "heartbeats must continue under sustained input"
+            );
+            assert!(
+                result.is_ok(),
+                "a queued shutdown must beat sustained hotkey input"
+            );
+            result.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_toggle_preserves_cancelled_drag_release() {
+        with_x11(|ctx| {
+            with_daemon(ctx, |resources, font, tx| {
+                resources.group_drag = GroupDragState::SuppressingRelease(
+                    crate::daemon::group_drag::ChordButtons::Right,
+                );
+                handle_cycle_command(
+                    &CycleCommand::TogglePreviews,
+                    resources,
+                    ctx,
+                    font,
+                    tx,
+                    &HashMap::new(),
+                );
+                assert!(
+                    resources
+                        .group_drag
+                        .consume_suppressed_release(crate::common::constants::mouse::BUTTON_RIGHT)
+                );
             })
         });
     }

@@ -1,4 +1,4 @@
-name: "Publish stable releases to FlakeHub"
+name: "Publish to FlakeHub"
 on:
   release:
     types: [published]
@@ -23,16 +23,33 @@ jobs:
         )
       }}
     runs-on: "ubuntu-latest"
+    timeout-minutes: 30
     permissions:
       id-token: "write"
       contents: "read"
     steps:
-      - uses: "actions/checkout@v5"
+      - name: "Check that the tag is a published stable release"
+        if: "github.event_name == 'workflow_dispatch'"
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          GH_REPO: "${{ github.repository }}"
+          TAG: "${{ inputs.tag }}"
+        run: |
+          if ! state="$(gh release view "$TAG" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"; then
+            echo "::error::No GitHub release found for $TAG"
+            exit 1
+          fi
+          if [ "$state" != "false false" ]; then
+            echo "::error::$TAG is not a published stable release (isDraft isPrerelease: $state)"
+            exit 1
+          fi
+      - uses: "actions/checkout@v7"
         with:
           persist-credentials: false
           ref: "${{ format('refs/tags/{0}', github.event.release.tag_name || inputs.tag) }}"
-      - uses: "DeterminateSystems/determinate-nix-action@v3"
-      - uses: "DeterminateSystems/flakehub-push@main"
+      # Third-party actions in this job get id-token: write, so they are pinned by commit.
+      - uses: "DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f" # v3.25.0
+      - uses: "DeterminateSystems/flakehub-push@e001ee821cdb763ef120c01f1048bfb2f938bb9c" # v7
         with:
           visibility: "public"
           name: "h0lylag/EVE-Preview-Manager"

@@ -1,8 +1,8 @@
 [package]
 name = "eve-preview-manager"
-version = "1.9.0"
+version = "1.10.0"
 edition = "2024"
-rust-version = "1.97.1"
+rust-version = "1.100.1"
 
 [profile.release]
 lto = true
@@ -23,13 +23,13 @@ fontconfig = "0.11.0"
 clap = { version = "4.6.6", features = ["derive"] }
 libc = "0.2.189"
 
-eframe = { version = "0.36.1", default-features = false, features = ["glow", "x11"] }
-egui = "0.36.1"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "default_fonts", "clipboard"] }
+egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 ipc-channel = "0.23.0"
 ksni = "0.3.6"
-tokio = { version = "1.53.1", features = ["rt", "macros", "sync", "signal", "time"] }
+tokio = { version = "1.54.2", features = ["rt", "macros", "net", "sync", "signal", "time"] }
 png = "0.18.1"
-chrono = "0.4.45"
+jiff = { version = "1.1.1", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
 flate2 = "1.1.10"
 tar = "0.4.46"
 tempfile = "3.27.0"

@@ -17,7 +17,9 @@ use crate::config::profile::CustomWindowRule;
 use crate::x11::{AppContext, get_window_class, is_window_eve, is_window_minimized};
 use std::collections::HashMap;
 
+use super::preview_visibility::VisibilityContext;
 use super::session_state::SessionState;
+use super::source_registry::{SourceRegistry, TrackedSource};
 use super::thumbnail::Thumbnail;
 
 fn source_window_position(ctx: &AppContext, window: Window) -> Option<Position> {
@@ -55,6 +57,14 @@ impl WindowIdentity {
 
     pub fn source_identity(&self) -> SourceIdentity {
         SourceIdentity::new(self.kind, self.name.clone())
+    }
+
+    /// What the source registry admits this window as.
+    pub fn tracked_source(&self) -> TrackedSource {
+        match self.kind {
+            SourceKind::Eve => TrackedSource::eve(self.name.clone()),
+            SourceKind::Custom => TrackedSource::custom(self.name.clone()),
+        }
     }
 
     pub fn is_eve(&self) -> bool {
@@ -105,11 +115,11 @@ fn should_ignore_source_window(ctx: &AppContext, window: Window) -> Result<bool>
         .is_some_and(|class| class.eq_ignore_ascii_case("eve-preview-thumbnail")))
 }
 
-/// Identify a window as either an EVE client or a Custom Source
+/// Identify a window as either an EVE client or a Custom Source.
+/// Classification only: registration records the identity once the window is admitted.
 pub fn identify_window(
     ctx: &AppContext,
     window: Window,
-    state: &mut SessionState,
     custom_rules: &[CustomWindowRule],
 ) -> Result<Option<WindowIdentity>> {
     if should_ignore_source_window(ctx, window)? {
@@ -149,14 +159,13 @@ pub fn identify_window(
 
     if let Some(eve_window) = is_window_eve(ctx.conn, window, ctx.atoms)? {
         // A different client can finish setting ownership metadata while we read
-        // the title. Recheck before updating session state or returning an identity.
+        // the title. Recheck before returning an identity.
         if should_ignore_source_window(ctx, window)? {
             return Ok(None);
         }
 
         let character_name = eve_window.character_name().to_string();
         debug!(window, character = %character_name, "Confirmed EVE Client");
-        state.update_last_character(window, &character_name);
 
         ctx.conn.change_window_attributes(
             window,
@@ -168,6 +177,16 @@ pub fn identify_window(
         return Ok(Some(WindowIdentity::new_eve(character_name)));
     }
 
+    match_custom_rule(ctx, window, custom_rules)
+}
+
+/// Match configured custom-source rules against the window's current title and class.
+/// Admitted custom sources use this directly, so an EVE-like title cannot reclassify them.
+pub(super) fn match_custom_rule(
+    ctx: &AppContext,
+    window: Window,
+    custom_rules: &[CustomWindowRule],
+) -> Result<Option<WindowIdentity>> {
     // Read title and class for custom-rule matching.
     let wm_name_cookie =
         ctx.conn
@@ -303,19 +322,11 @@ pub fn check_and_create_window<'a>(
     window: Window,
     font_renderer: &crate::daemon::font::FontRenderer,
     state: &mut SessionState,
+    // Callers register the candidate first; it counts even if no thumbnail is created.
+    sources: &SourceRegistry,
     existing_thumbnails: &HashMap<Window, Thumbnail>,
-    known_identity: Option<WindowIdentity>,
+    identity: WindowIdentity,
 ) -> Result<Option<Thumbnail<'a>>> {
-    // Check if window matches EVE or Custom Rule
-    let identity = if let Some(id) = known_identity {
-        id
-    } else {
-        match identify_window(ctx, window, state, &daemon_config.profile.custom_windows)? {
-            Some(id) => id,
-            None => return Ok(None),
-        }
-    };
-
     // Apply Limit Logic for Custom Sources
     if identity.is_custom() {
         // FILTER 1: Must be mapped and viewable OR minimized
@@ -429,11 +440,7 @@ pub fn check_and_create_window<'a>(
     // process_detected_window for Create, Map, and identity-change events.
     // This function is strictly for determining if we should create a renderable thumbnail.
 
-    let remembered_character_name = if identity.is_eve() {
-        state.window_last_character.get(&window).cloned()
-    } else {
-        None
-    };
+    let remembered_character_name = sources.remembered_character(window).map(str::to_string);
     let character_name = identity.name.clone();
     let effective_character_name = if character_name.is_empty() {
         remembered_character_name.as_deref().unwrap_or("")
@@ -531,45 +538,61 @@ pub fn check_and_create_window<'a>(
         }
     };
 
-    let mut thumbnail = Thumbnail::new(
-        ctx,
-        identity.kind,
-        character_name.clone(),
-        remembered_character_name,
-        window,
-        display_config,
-        font_renderer,
-        position,
-        dimensions,
-        preview_mode,
-        daemon_config.runtime_hidden || (display_config.hide_when_no_focus && state.focus_hidden),
-    )
-    .context(format!(
-        "Failed to create thumbnail for '{}' (window {})",
-        character_name, window
-    ))?;
-
-    // Check minimized state
-    let is_minimized = is_window_minimized(ctx.conn, window, ctx.atoms).unwrap_or(false);
-
-    if is_minimized {
-        thumbnail.minimized(display_config, font_renderer)?;
-    } else {
-        // NOTE: We rely on standard X11 Damage events to trigger the first update naturally.
-        // Forcing an update here caused issues with fleeting windows.
+    if display_config.hide_active {
+        state.preview_visibility.mark_unconfirmed(window);
     }
-
-    debug!(
-        window = window,
-        character = %character_name,
-        is_custom = identity.is_custom(),
-        "Created thumbnail"
+    let visibility = VisibilityContext::new(
+        display_config,
+        daemon_config,
+        state,
+        sources.eve_client_count(),
     );
-    Ok(Some(thumbnail))
+    let blocked = state
+        .preview_visibility
+        .blocked(window, identity.kind, &visibility);
+    let creation = (|| -> Result<Thumbnail<'a>> {
+        let mut thumbnail = Thumbnail::new(
+            ctx,
+            identity.kind,
+            character_name.clone(),
+            remembered_character_name,
+            window,
+            display_config,
+            font_renderer,
+            position,
+            dimensions,
+            preview_mode,
+            blocked,
+        )
+        .context(format!(
+            "Failed to create thumbnail for '{}' (window {})",
+            character_name, window
+        ))?;
+
+        // Check minimized state
+        let is_minimized = is_window_minimized(ctx.conn, window, ctx.atoms).unwrap_or(false);
+
+        if is_minimized {
+            thumbnail.minimized(display_config, font_renderer)?;
+        }
+        // The creation/startup border repaint and preview Expose supply the initial image.
+        // Capture keeps fresh map-state/geometry guards for fleeting or unavailable sources.
+
+        debug!(
+            window = window,
+            character = %character_name,
+            is_custom = identity.is_custom(),
+            "Created thumbnail"
+        );
+        Ok(thumbnail)
+    })();
+    if creation.is_err() {
+        state.preview_visibility.creation_failed(window);
+    }
+    creation.map(Some)
 }
 
 // Initial scan for existing EVE clients and custom sources to populate thumbnails.
-use super::cycle_state::CycleState;
 
 pub fn scan_eve_windows<'a>(
     ctx: &AppContext<'a>,
@@ -577,7 +600,7 @@ pub fn scan_eve_windows<'a>(
     font_renderer: &crate::daemon::font::FontRenderer,
     daemon_config: &mut DaemonConfig,
     state: &mut SessionState,
-    cycle_state: &mut CycleState,
+    sources: &mut SourceRegistry,
     status_tx: &IpcSender<DaemonMessage>,
 ) -> Result<HashMap<Window, Thumbnail<'a>>> {
     let mut eve_clients = HashMap::new();
@@ -589,10 +612,11 @@ pub fn scan_eve_windows<'a>(
     let windows = crate::x11::get_client_list(ctx.conn, ctx.screen, ctx.atoms)
         .context("Failed to get window list via _NET_CLIENT_LIST")?;
 
+    let mut detected_windows = Vec::new();
     for w in windows {
         // 1. Identify valid windows (EVE or Custom Source)
         // We use identify_window directly so we can track them even if no thumbnail is created
-        let identity = match identify_window(ctx, w, state, &daemon_config.profile.custom_windows) {
+        let identity = match identify_window(ctx, w, &daemon_config.profile.custom_windows) {
             Ok(Some(id)) => id,
             Ok(None) => continue, // Not a relevant window
             Err(e) => {
@@ -601,10 +625,17 @@ pub fn scan_eve_windows<'a>(
             }
         };
 
-        // Register identified window with CycleState
-        let cycle_identity = (!identity.name.is_empty()).then(|| identity.source_identity());
-        cycle_state.add_window(cycle_identity, w);
+        // Register the identified window, even if no thumbnail is created. A rejected
+        // identity contradicts an earlier admission, so no preview may use it.
+        if !sources.register(w, identity.tracked_source()) {
+            continue;
+        }
+        detected_windows.push((w, identity));
+    }
 
+    // The whole initial population is registered before any preview can map, so the
+    // first preview already knows whether it is the only EVE client.
+    for (w, identity) in detected_windows {
         // 2. Try to create thumbnail
         match check_and_create_window(
             ctx,
@@ -613,8 +644,9 @@ pub fn scan_eve_windows<'a>(
             w,
             font_renderer,
             state,
+            sources,
             &eve_clients,
-            Some(identity.clone()),
+            identity.clone(),
         ) {
             Ok(Some(eve)) => {
                 // Save initial position and dimensions (important for first-time characters)
@@ -777,11 +809,15 @@ mod tests {
         font::FontRenderer,
         group_drag::GroupDragState,
         session_state::SessionState,
+        source_registry::{SourceRegistry, TrackedSource},
     };
     use crate::{
-        common::ipc::DaemonMessage,
+        common::{
+            ipc::DaemonMessage,
+            types::{SourceIdentity, SourceKind},
+        },
         config::{DaemonConfig, profile::Profile},
-        x11::{AppContext, CachedAtoms, CachedFormats},
+        x11::{AppContext, CachedAtoms, CachedFormats, CompositorState},
     };
     use ipc_channel::{
         TryRecvError,
@@ -790,7 +826,12 @@ mod tests {
     use std::collections::HashMap;
     use x11rb::{
         connection::Connection,
-        protocol::{Event, xproto::*},
+        protocol::{
+            Event,
+            damage::{ConnectionExt as _, NotifyEvent},
+            xproto::*,
+        },
+        rust_connection::RustConnection,
         wrapper::ConnectionExt as _,
     };
 
@@ -804,11 +845,13 @@ mod tests {
         let screen = &conn.setup().roots[screen_number];
         let atoms = CachedAtoms::new(&conn).unwrap();
         let formats = CachedFormats::new(&conn, screen).unwrap();
+        let compositor = crate::x11::CompositorState::new(&conn, screen_number).unwrap();
         let ctx = AppContext {
             conn: &conn,
             screen,
             atoms: &atoms,
             formats: &formats,
+            compositor: &compositor,
         };
         // All fixture windows are owned by this connection and die when it closes.
         test(&ctx);
@@ -842,7 +885,7 @@ mod tests {
             ]))
             .unwrap();
             assert!(
-                super::identify_window(ctx, helper, &mut SessionState::new(), &rules)
+                super::identify_window(ctx, helper, &rules)
                     .unwrap()
                     .is_none()
             );
@@ -862,6 +905,16 @@ mod tests {
         ctx: &AppContext<'_>,
         test: impl FnOnce(&mut EventContext<'_, '_>, &IpcReceiver<DaemonMessage>),
     ) {
+        with_sources_at(ctx, Profile::default().thumbnail_opacity, test);
+    }
+
+    /// Like [`with_sources`], with previews at `opacity` percent. 100 makes opaque windows;
+    /// anything less makes ARGB windows that carry their alpha in their pixels.
+    fn with_sources_at(
+        ctx: &AppContext<'_>,
+        opacity: u8,
+        test: impl FnOnce(&mut EventContext<'_, '_>, &IpcReceiver<DaemonMessage>),
+    ) {
         let rule = serde_json::from_value(serde_json::json!({
             "alias": "YouTube", "title_pattern": "YouTube", "limit": false
         }))
@@ -869,6 +922,7 @@ mod tests {
         let config = DaemonConfig {
             profile: Profile {
                 custom_windows: vec![rule],
+                thumbnail_opacity: opacity,
                 ..Profile::default()
             },
             character_thumbnails: HashMap::new(),
@@ -898,6 +952,7 @@ mod tests {
         let mut previews = HashMap::new();
         let mut session = SessionState::new();
         let mut cycle = CycleState::new(config.profile.cycle_groups.clone());
+        let mut sources = SourceRegistry::default();
         let mut drag = GroupDragState::default();
         let (tx, rx) = ipc::channel().unwrap();
         test(
@@ -907,6 +962,7 @@ mod tests {
                 eve_clients: &mut previews,
                 session_state: &mut session,
                 cycle_state: &mut cycle,
+                sources: &mut sources,
                 group_drag_state: &mut drag,
                 status_tx: &tx,
                 font_renderer: font,
@@ -1012,6 +1068,1579 @@ mod tests {
         panic!("too many source registration messages");
     }
 
+    fn take_damage(ctx: &AppContext<'_>, damage: u32) -> Vec<NotifyEvent> {
+        ctx.conn.get_input_focus().unwrap().reply().unwrap();
+        let mut notifications = Vec::new();
+        for _ in 0..1024 {
+            let Some(event) = ctx.conn.poll_for_event().unwrap() else {
+                return notifications;
+            };
+            match event {
+                Event::DamageNotify(event) if event.damage == damage => notifications.push(event),
+                Event::Error(error) => panic!("unexpected X11 error: {error:?}"),
+                _ => {}
+            }
+        }
+        panic!("damage fixture did not quiesce");
+    }
+
+    fn with_damage_source(
+        overlap: bool,
+        test: impl FnOnce(&mut EventContext<'_, '_>, &RustConnection, Window, Gcontext),
+    ) {
+        with_damage_source_at(overlap, Profile::default().thumbnail_opacity, test);
+    }
+
+    /// Like [`with_damage_source`], with the preview at `opacity` percent.
+    fn with_damage_source_at(
+        overlap: bool,
+        opacity: u8,
+        test: impl FnOnce(&mut EventContext<'_, '_>, &RustConnection, Window, Gcontext),
+    ) {
+        with_x11(|ctx| {
+            // Keep real DAMAGE negotiation local to these tests, away from focus fixtures.
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_sources_at(ctx, opacity, |events, _| {
+                let src = window(ctx, "YouTube", "browser");
+                handle_event(events, create_event(ctx, src)).unwrap();
+                if !overlap {
+                    events
+                        .eve_clients
+                        .get_mut(&src)
+                        .unwrap()
+                        .reposition(700, 0)
+                        .unwrap();
+                }
+                let damage = events.eve_clients[&src].damage();
+                ctx.conn
+                    .damage_subtract(damage, 0u32, 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                take_damage(ctx, damage);
+                let (drawer, _) = x11rb::connect(None).unwrap();
+                let gc = drawer.generate_id().unwrap();
+                drawer
+                    .create_gc(gc, src, &CreateGCAux::new())
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                test(events, &drawer, src, gc);
+                drawer.free_gc(gc).unwrap().check().unwrap();
+            });
+        });
+    }
+
+    fn draw_damage(drawer: &RustConnection, src: Window, gc: Gcontext, colors: &[u32]) {
+        for &color in colors {
+            drawer
+                .change_gc(gc, &ChangeGCAux::new().foreground(color))
+                .unwrap();
+            drawer
+                .poly_fill_rectangle(
+                    src,
+                    gc,
+                    &[Rectangle {
+                        x: 0,
+                        y: 0,
+                        width: 500,
+                        height: 400,
+                    }],
+                )
+                .unwrap();
+        }
+        drawer.get_input_focus().unwrap().reply().unwrap();
+    }
+
+    fn dispatch_damage(
+        events: &mut EventContext<'_, '_>,
+        event: NotifyEvent,
+    ) -> anyhow::Result<()> {
+        let result = handle_event(events, Event::DamageNotify(event));
+        // A flush alone does not order our subtract against the drawer's next request.
+        // Wait until it has been processed, even when a hidden/error path has no round trip.
+        events
+            .app_ctx
+            .conn
+            .get_input_focus()
+            .unwrap()
+            .reply()
+            .unwrap();
+        result
+    }
+
+    fn damage_preview_color(events: &EventContext<'_, '_>, src: Window) -> u32 {
+        let dimensions = events.eve_clients[&src].dimensions;
+        preview_pixel(
+            events,
+            src,
+            dimensions.width as i16 - 10,
+            dimensions.height as i16 - 10,
+        )
+    }
+
+    fn preview_pixel(events: &EventContext<'_, '_>, src: Window, x: i16, y: i16) -> u32 {
+        preview_raw_pixel(events, src, x, y) & 0xFFFFFF
+    }
+
+    /// The preview's pixel with its alpha byte, which [`preview_pixel`] masks off.
+    fn preview_raw_pixel(events: &EventContext<'_, '_>, src: Window, x: i16, y: i16) -> u32 {
+        let thumbnail = &events.eve_clients[&src];
+        let reply = events
+            .app_ctx
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                thumbnail.window(),
+                x,
+                y,
+                1,
+                1,
+                u32::MAX,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        pixel_from(events.app_ctx, reply.data.as_slice().try_into().unwrap())
+    }
+
+    /// A 32-bit Z-pixmap pixel in the server's byte order.
+    fn pixel_from(ctx: &AppContext<'_>, bytes: [u8; 4]) -> u32 {
+        if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    }
+
+    /// The raw pixel where [`damage_preview_color`] looks, alpha included.
+    fn damage_preview_raw(events: &EventContext<'_, '_>, src: Window) -> u32 {
+        let dimensions = events.eve_clients[&src].dimensions;
+        preview_raw_pixel(
+            events,
+            src,
+            dimensions.width as i16 - 10,
+            dimensions.height as i16 - 10,
+        )
+    }
+
+    /// Asserts a premultiplied ARGB pixel, allowing one step of rounding per channel.
+    fn assert_argb_near(actual: u32, expected: u32, what: &str) {
+        for shift in [24, 16, 8, 0] {
+            let (got, want) = ((actual >> shift) & 0xFF, (expected >> shift) & 0xFF);
+            assert!(
+                got.abs_diff(want) <= 1,
+                "{what}: got {actual:#010x}, expected {expected:#010x}"
+            );
+        }
+    }
+
+    /// Asserts that every pixel of the preview has `alpha` (±1).
+    fn assert_uniform_alpha(events: &EventContext<'_, '_>, src: Window, alpha: u32) {
+        let image = preview_image(events.app_ctx, &events.eve_clients[&src]);
+        for &bytes in image.as_chunks::<4>().0 {
+            let pixel = pixel_from(events.app_ctx, bytes);
+            assert!(
+                (pixel >> 24).abs_diff(alpha) <= 1,
+                "pixel {pixel:#010x} does not have alpha {alpha:#04x}"
+            );
+        }
+    }
+
+    fn opacity_property(ctx: &AppContext<'_>, window: Window) -> Option<u32> {
+        ctx.conn
+            .get_property(
+                false,
+                window,
+                ctx.atoms.net_wm_window_opacity,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .and_then(|mut values| values.next())
+    }
+
+    /// Stands in for a compositing manager by owning `_NET_WM_CM_S{n}` from its own connection.
+    /// Dropping it closes that connection, as a compositor that exits abruptly does.
+    struct FakeCompositor {
+        conn: RustConnection,
+        selection: Atom,
+    }
+
+    impl FakeCompositor {
+        fn start(ctx: &AppContext<'_>) -> Self {
+            let (conn, _) = x11rb::connect(None).unwrap();
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                ctx.screen.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            let selection = ctx.compositor.selection();
+            conn.set_selection_owner(window, selection, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            Self { conn, selection }
+        }
+
+        /// Gives the selection up without exiting.
+        fn release(self) {
+            self.conn
+                .set_selection_owner(x11rb::NONE, self.selection, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    }
+
+    /// Dispatches XFIXES selection events until the daemon sees the compositor as `active`.
+    ///
+    /// Damage and Expose events are not dispatched: repainting from them could hide a missing
+    /// presentation after the transition. Any X error fails the test, including one raised by
+    /// the transition itself.
+    fn follow_compositor(events: &mut EventContext<'_, '_>, active: bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while events.app_ctx.compositor.is_active() != active {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no compositor selection event arrived (want active={active})"
+            );
+            // The other client's request was checked, so its event is queued before this reply.
+            events
+                .app_ctx
+                .conn
+                .get_input_focus()
+                .unwrap()
+                .reply()
+                .unwrap();
+            while let Some(event) = events.app_ctx.conn.poll_for_event().unwrap() {
+                match event {
+                    Event::XfixesSelectionNotify(_) => handle_event(events, event).unwrap(),
+                    Event::Error(error) => {
+                        panic!("X error while following the compositor: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_no_x_errors(events.app_ctx);
+    }
+
+    /// Waits until the server has handled every request so far and fails on any X error.
+    /// Other events are dropped.
+    fn assert_no_x_errors(ctx: &AppContext<'_>) {
+        ctx.conn.get_input_focus().unwrap().reply().unwrap();
+        while let Some(event) = ctx.conn.poll_for_event().unwrap() {
+            assert!(
+                !matches!(event, Event::Error(_)),
+                "unexpected X error: {event:?}"
+            );
+        }
+    }
+
+    /// Fills the source green and repaints the preview from it.
+    fn paint_green(
+        events: &mut EventContext<'_, '_>,
+        drawer: &RustConnection,
+        src: Window,
+        gc: Gcontext,
+    ) {
+        draw_damage(drawer, src, gc, &[0x00FF00]);
+        let display = events.display_config.clone();
+        events
+            .eve_clients
+            .get_mut(&src)
+            .unwrap()
+            .update(&display, events.font_renderer)
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn damage_burst_coalesces_and_rearms() {
+        for (opacity, overlap) in [(75, false), (75, true), (100, false), (100, true)] {
+            with_damage_source_at(overlap, opacity, |events, drawer, src, gc| {
+                let damage = events.eve_clients[&src].damage();
+                draw_damage(
+                    drawer,
+                    src,
+                    gc,
+                    &[0xFF0000, 0x0000FF, 0xFF0000, 0x0000FF, 0x00FF00],
+                );
+                let mut pending = take_damage(events.app_ctx, damage);
+                assert_eq!(
+                    pending.len(),
+                    1,
+                    "five draws must coalesce, overlap={overlap}"
+                );
+                dispatch_damage(events, pending.remove(0)).unwrap();
+                assert_eq!(damage_preview_color(events, src), 0x00FF00);
+                draw_damage(drawer, src, gc, &[0x0000FF]);
+                let mut pending = take_damage(events.app_ctx, damage);
+                assert_eq!(pending.len(), 1, "later draw must re-notify");
+                dispatch_damage(events, pending.remove(0)).unwrap();
+                assert_eq!(damage_preview_color(events, src), 0x0000FF);
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn damage_hidden_preview_rearms_and_reveals() {
+        with_damage_source(false, |events, drawer, src, gc| {
+            let damage = events.eve_clients[&src].damage();
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .set_visibility_blocked(true, events.display_config, events.font_renderer)
+                .unwrap();
+            for color in [0xFF0000, 0x0000FF] {
+                draw_damage(drawer, src, gc, &[color]);
+                let mut pending = take_damage(events.app_ctx, damage);
+                assert_eq!(pending.len(), 1);
+                dispatch_damage(events, pending.remove(0)).unwrap();
+                assert!(!events.eve_clients[&src].is_visible());
+            }
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .set_visibility_blocked(false, events.display_config, events.font_renderer)
+                .unwrap();
+            assert_eq!(damage_preview_color(events, src), 0x0000FF);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn damage_static_preview_skips_invalid_color_and_rearms() {
+        with_damage_source(false, |events, drawer, src, gc| {
+            let damage = events.eve_clients[&src].damage();
+            draw_damage(drawer, src, gc, &[0x0000FF]);
+            let mut pending = take_damage(events.app_ctx, damage);
+            assert_eq!(pending.len(), 1);
+            let mut invalid = events.display_config.clone();
+            invalid
+                .custom_source_settings
+                .get_mut("YouTube")
+                .unwrap()
+                .preview_mode = crate::common::types::PreviewMode::Static {
+                color: "invalid".into(),
+            };
+            let mut failing = EventContext {
+                app_ctx: events.app_ctx,
+                daemon_config: &mut *events.daemon_config,
+                eve_clients: &mut *events.eve_clients,
+                session_state: &mut *events.session_state,
+                cycle_state: &mut *events.cycle_state,
+                sources: &mut *events.sources,
+                group_drag_state: &mut *events.group_drag_state,
+                status_tx: events.status_tx,
+                font_renderer: events.font_renderer,
+                display_config: &invalid,
+            };
+            dispatch_damage(&mut failing, pending.remove(0)).unwrap();
+            assert_eq!(
+                failing
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
+                    .update_for_damage(&invalid)
+                    .unwrap(),
+                crate::daemon::thumbnail::DamageUpdate::Static
+            );
+            assert!(events.eve_clients.contains_key(&src));
+            draw_damage(drawer, src, gc, &[0x00FF00]);
+            let mut pending = take_damage(events.app_ctx, damage);
+            assert_eq!(
+                pending.len(),
+                1,
+                "skipping a Static repaint must not stop damage notifications"
+            );
+            dispatch_damage(events, pending.remove(0)).unwrap();
+            assert_eq!(damage_preview_color(events, src), 0x00FF00);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn damage_id_is_authoritative_and_unknown_ids_are_ignored() {
+        with_damage_source(false, |events, drawer, src, gc| {
+            let damage = events.eve_clients[&src].damage();
+            draw_damage(drawer, src, gc, &[0x0000FF]);
+            let mut pending = take_damage(events.app_ctx, damage);
+            assert_eq!(pending.len(), 1);
+            let mut valid = pending.remove(0);
+            let mut unknown = valid;
+            unknown.damage = events.app_ctx.conn.generate_id().unwrap();
+            dispatch_damage(events, unknown).unwrap();
+            draw_damage(drawer, src, gc, &[0x00FF00]);
+            assert!(
+                take_damage(events.app_ctx, damage).is_empty(),
+                "unknown ID must not subtract live damage"
+            );
+            assert_eq!(events.eve_clients[&src].damage(), damage);
+            valid.drawable = events.app_ctx.conn.generate_id().unwrap();
+            dispatch_damage(events, valid).unwrap();
+            assert_eq!(damage_preview_color(events, src), 0x00FF00);
+            draw_damage(drawer, src, gc, &[0x0000FF]);
+            assert_eq!(take_damage(events.app_ctx, damage).len(), 1);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn damage_destroyed_source_cleans_tracking() {
+        with_damage_source(false, |events, drawer, src, gc| {
+            let damage = events.eve_clients[&src].damage();
+            events.session_state.update_window_position(src, 1, 2);
+            // Custom sources never carry EVE history; EVE cleanup is covered elsewhere.
+            assert_eq!(events.sources.remembered_character(src), None);
+            draw_damage(drawer, src, gc, &[0x0000FF]);
+            let mut pending = take_damage(events.app_ctx, damage);
+            assert_eq!(pending.len(), 1);
+            events
+                .app_ctx
+                .conn
+                .destroy_window(src)
+                .unwrap()
+                .check()
+                .unwrap();
+            dispatch_damage(events, pending.remove(0)).unwrap();
+            assert!(!events.eve_clients.contains_key(&src));
+            assert!(!events.sources.contains(src));
+            assert!(!events.session_state.window_positions.contains_key(&src));
+            assert_eq!(events.sources.remembered_character(src), None);
+            events
+                .app_ctx
+                .conn
+                .get_input_focus()
+                .unwrap()
+                .reply()
+                .unwrap();
+            while let Some(event) = events.app_ctx.conn.poll_for_event().unwrap() {
+                if let Event::Error(error) = event {
+                    // The server already freed these resources with the source window.
+                    // Neither pipelined core query may leak a stale-resource error here.
+                    assert!(
+                        matches!(
+                            (error.error_kind, error.minor_opcode),
+                            (x11rb::protocol::ErrorKind::DamageBadDamage, 2 | 3)
+                                | (x11rb::protocol::ErrorKind::RenderPicture, 7)
+                        ),
+                        "unexpected error after stale source cleanup: {error:?}"
+                    );
+                    assert!(![3, 14].contains(&error.major_opcode));
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn damage_unmapped_source_rearms_after_remap() {
+        with_damage_source(false, |events, drawer, src, gc| {
+            let damage = events.eve_clients[&src].damage();
+            draw_damage(drawer, src, gc, &[0x0000FF]);
+            let mut pending = take_damage(events.app_ctx, damage);
+            assert_eq!(pending.len(), 1);
+            events
+                .app_ctx
+                .conn
+                .unmap_window(src)
+                .unwrap()
+                .check()
+                .unwrap();
+            dispatch_damage(events, pending.remove(0)).unwrap();
+            assert!(events.eve_clients.contains_key(&src));
+            assert!(take_damage(events.app_ctx, damage).is_empty());
+            events
+                .app_ctx
+                .conn
+                .map_window(src)
+                .unwrap()
+                .check()
+                .unwrap();
+            draw_damage(drawer, src, gc, &[0x00FF00]);
+            let mut pending = take_damage(events.app_ctx, damage);
+            assert_eq!(pending.len(), 1);
+            dispatch_damage(events, pending.remove(0)).unwrap();
+            assert_eq!(damage_preview_color(events, src), 0x00FF00);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn damage_minimized_preserves_pixels_until_expose() {
+        with_damage_source(false, |events, drawer, src, gc| {
+            draw_damage(drawer, src, gc, &[0x0000FF]);
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+            thumbnail
+                .minimized(events.display_config, events.font_renderer)
+                .unwrap();
+            let minimized = preview_image(events.app_ctx, thumbnail);
+            let preview = thumbnail.window();
+            let damage = thumbnail.damage();
+            draw_damage(drawer, preview, gc, &[0xFF0000]);
+            let witness = preview_image(events.app_ctx, &events.eve_clients[&src]);
+            let pending = take_damage(events.app_ctx, damage);
+            assert_eq!(pending.len(), 1);
+            dispatch_damage(events, pending[0]).unwrap();
+            assert!(
+                preview_image(events.app_ctx, &events.eve_clients[&src]) == witness,
+                "source damage must not repaint the Minimized presentation"
+            );
+            handle_event(
+                events,
+                Event::Expose(ExposeEvent {
+                    response_type: EXPOSE_EVENT,
+                    window: preview,
+                    count: 0,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert!(
+                preview_image(events.app_ctx, &events.eve_clients[&src]) == minimized,
+                "Expose must still restore the full Minimized presentation"
+            );
+            draw_damage(drawer, src, gc, &[0x00FF00]);
+            assert_eq!(take_damage(events.app_ctx, damage).len(), 1);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn damage_unavailable_live_does_not_accumulate_overlay() {
+        for (opacity, unmapped) in [(75, false), (75, true), (100, false), (100, true)] {
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
+                draw_damage(drawer, src, gc, &[0x0000FF]);
+                let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                thumbnail
+                    .border(events.display_config, false, false, events.font_renderer)
+                    .unwrap();
+                let before = preview_image(events.app_ctx, thumbnail);
+                let pending = take_damage(events.app_ctx, thumbnail.damage());
+                assert_eq!(pending.len(), 1);
+                if unmapped {
+                    events
+                        .app_ctx
+                        .conn
+                        .unmap_window(src)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                } else {
+                    events
+                        .app_ctx
+                        .conn
+                        .configure_window(src, &ConfigureWindowAux::new().width(1).height(1))
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+                // Repeated queued notifications exercise the unavailable path without relying
+                // on whether a particular X server generates damage while a window is unmapped.
+                for _ in 0..20 {
+                    dispatch_damage(events, pending[0]).unwrap();
+                }
+                let thumbnail = &events.eve_clients[&src];
+                assert!(
+                    preview_image(events.app_ctx, thumbnail) == before,
+                    "opacity={opacity} unmapped={unmapped}: unchanged overlay must not accumulate alpha"
+                );
+                // Full updates (a reveal, a config change) skip the capture the same way and
+                // must not draw the unchanged overlay again either.
+                let display = events.display_config.clone();
+                for _ in 0..5 {
+                    events
+                        .eve_clients
+                        .get_mut(&src)
+                        .unwrap()
+                        .update(&display, events.font_renderer)
+                        .unwrap();
+                }
+                let thumbnail = &events.eve_clients[&src];
+                assert!(
+                    preview_image(events.app_ctx, thumbnail) == before,
+                    "opacity={opacity} unmapped={unmapped}: full updates must not accumulate alpha"
+                );
+                thumbnail
+                    .border(events.display_config, true, true, events.font_renderer)
+                    .unwrap();
+                assert!(
+                    preview_image(events.app_ctx, thumbnail) != before,
+                    "non-damage invalidation must still show a changed overlay on the frozen base"
+                );
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn revealed_preview_with_an_unavailable_source_gets_its_overlay_back() {
+        // With no compositor, Xvfb discards an unmapped window's contents. An opaque preview
+        // must draw its overlay again when shown, and a translucent one presents its canvas.
+        for (opacity, unmapped) in [(100, true), (100, false), (75, true), (75, false)] {
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
+                draw_damage(drawer, src, gc, &[0x0000FF]);
+                let display = events.display_config.clone();
+                let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                thumbnail
+                    .border(&display, true, false, events.font_renderer)
+                    .unwrap();
+                let preview = thumbnail.window();
+                let before = preview_image(events.app_ctx, thumbnail);
+                let border_bytes = usize::from(thumbnail.dimensions.width)
+                    * 4
+                    * usize::from(display.active_border_size);
+                if unmapped {
+                    events
+                        .app_ctx
+                        .conn
+                        .unmap_window(src)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                } else {
+                    events
+                        .app_ctx
+                        .conn
+                        .configure_window(src, &ConfigureWindowAux::new().width(1).height(1))
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+
+                let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                thumbnail
+                    .set_visibility_blocked(true, &display, events.font_renderer)
+                    .unwrap();
+                thumbnail
+                    .set_visibility_blocked(false, &display, events.font_renderer)
+                    .unwrap();
+                for expose in take_exposes(events.app_ctx, preview) {
+                    handle_event(events, Event::Expose(expose)).unwrap();
+                }
+                let shown = preview_image(events.app_ctx, &events.eve_clients[&src]);
+                if opacity < 100 {
+                    assert!(
+                        shown == before,
+                        "unmapped={unmapped}: a translucent preview must show its last frame"
+                    );
+                } else {
+                    assert!(
+                        shown[..border_bytes] == before[..border_bytes],
+                        "unmapped={unmapped}: an opaque preview must get its border back"
+                    );
+                }
+
+                // The restored overlay must not build up over further skipped updates.
+                for _ in 0..5 {
+                    events
+                        .eve_clients
+                        .get_mut(&src)
+                        .unwrap()
+                        .update(&display, events.font_renderer)
+                        .unwrap();
+                }
+                events
+                    .app_ctx
+                    .conn
+                    .clear_area(true, preview, 40, 40, 1, 1)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                for expose in take_exposes(events.app_ctx, preview) {
+                    handle_event(events, Event::Expose(expose)).unwrap();
+                }
+                let settled = preview_image(events.app_ctx, &events.eve_clients[&src]);
+                let compared = if opacity < 100 {
+                    // The canvas restores every pixel, including the cleared one.
+                    settled.len()
+                } else {
+                    // An opaque window can't restore the cleared pixel; compare the rows above.
+                    usize::from(events.eve_clients[&src].dimensions.width) * 4 * 30
+                };
+                assert!(
+                    settled[..compared] == shown[..compared],
+                    "opacity={opacity} unmapped={unmapped}: skipped updates must not build up the overlay"
+                );
+            });
+        }
+    }
+
+    fn preview_image(
+        ctx: &AppContext<'_>,
+        thumbnail: &crate::daemon::thumbnail::Thumbnail<'_>,
+    ) -> Vec<u8> {
+        ctx.conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                thumbnail.window(),
+                0,
+                0,
+                thumbnail.dimensions.width,
+                thumbnail.dimensions.height,
+                u32::MAX,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .data
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn first_eve_border_cleans_fleeting_source() {
+        with_x11(|ctx| {
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_sources(ctx, |events, _| {
+                let src = window(ctx, "EVE - Alice", "eve");
+                let identity = super::WindowIdentity::new_eve("Alice".into());
+                events.sources.register(src, identity.tracked_source());
+                let thumbnail = super::check_and_create_window(
+                    events.app_ctx,
+                    events.daemon_config,
+                    events.display_config,
+                    src,
+                    events.font_renderer,
+                    events.session_state,
+                    events.sources,
+                    events.eve_clients,
+                    identity,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(events.sources.remembered_character(src), Some("Alice"));
+                events.session_state.update_window_position(src, 1, 2);
+                events.eve_clients.insert(src, thumbnail);
+                ctx.conn.destroy_window(src).unwrap().check().unwrap();
+                crate::daemon::handlers::window::draw_initial_border(events, src).unwrap();
+                assert!(!events.eve_clients.contains_key(&src));
+                assert!(!events.sources.contains(src));
+                assert!(!events.session_state.window_positions.contains_key(&src));
+                assert_eq!(events.sources.remembered_character(src), None);
+                ctx.conn.get_input_focus().unwrap().reply().unwrap();
+                while let Some(event) = ctx.conn.poll_for_event().unwrap() {
+                    if let Event::Error(error) = event {
+                        assert!(
+                            matches!(
+                                (error.error_kind, error.minor_opcode),
+                                (x11rb::protocol::ErrorKind::DamageBadDamage, 2)
+                                    | (x11rb::protocol::ErrorKind::RenderPicture, 7)
+                            ),
+                            "unexpected first-border error: {error:?}"
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn border_changes_repaint_idle_bases() {
+        for mode in ["live", "static", "minimized", "hidden", "unmapped"] {
+            with_damage_source(false, |events, drawer, src, gc| {
+                let mut display = events.display_config.clone();
+                display.inactive_border_enabled = false;
+                display.active_border_size = 5;
+                display.minimized_overlay_enabled = true;
+                if mode == "static" {
+                    display
+                        .custom_source_settings
+                        .get_mut("YouTube")
+                        .unwrap()
+                        .preview_mode = crate::common::types::PreviewMode::Static {
+                        color: "#0000FF".into(),
+                    };
+                }
+                draw_damage(drawer, src, gc, &[0x0000FF]);
+                let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                thumbnail.update(&display, events.font_renderer).unwrap();
+                thumbnail
+                    .border(&display, true, true, events.font_renderer)
+                    .unwrap();
+                if mode == "minimized" {
+                    thumbnail.minimized(&display, events.font_renderer).unwrap();
+                    let before = preview_image(events.app_ctx, thumbnail);
+                    thumbnail
+                        .border(&display, true, true, events.font_renderer)
+                        .unwrap();
+                    assert!(
+                        preview_image(events.app_ctx, thumbnail) == before,
+                        "border requests must preserve minimized presentation"
+                    );
+                }
+                if mode == "hidden" {
+                    thumbnail
+                        .set_visibility_blocked(true, &display, events.font_renderer)
+                        .unwrap();
+                }
+                if mode == "unmapped" {
+                    events
+                        .app_ctx
+                        .conn
+                        .unmap_window(src)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+                thumbnail
+                    .border(&display, false, false, events.font_renderer)
+                    .unwrap();
+                if mode == "hidden" {
+                    thumbnail
+                        .set_visibility_blocked(false, &display, events.font_renderer)
+                        .unwrap();
+                }
+                let actual = preview_image(events.app_ctx, thumbnail);
+                if mode == "unmapped" {
+                    // No retained base exists: a removed opaque skip mark remains frozen.
+                    events
+                        .app_ctx
+                        .conn
+                        .map_window(src)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+                thumbnail.update(&display, events.font_renderer).unwrap();
+                let restored = preview_image(events.app_ctx, thumbnail);
+                if mode == "unmapped" {
+                    assert_ne!(actual, restored, "remap finally restores the frozen base");
+                } else {
+                    assert!(
+                        actual == restored,
+                        "{mode}: border must restore the base without damage"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn identity_changes_preserve_focus_and_current_skip_style() {
+        use crate::common::types::{SourceIdentity, ThumbnailState};
+        with_x11(|ctx| {
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_sources(ctx, |events, _| {
+                let src = window(ctx, "EVE - Alice", "eve");
+                handle_event(events, create_event(ctx, src)).unwrap();
+                let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                thumbnail.reposition(700, 0).unwrap();
+                thumbnail.state = ThumbnailState::Normal { focused: true };
+                events
+                    .cycle_state
+                    .toggle_skip(&SourceIdentity::eve("Alice"));
+                thumbnail
+                    .border(events.display_config, true, true, events.font_renderer)
+                    .unwrap();
+                swap_character(ctx, events, src, "Bob");
+                let thumbnail = &events.eve_clients[&src];
+                assert!(thumbnail.state.is_focused());
+                let actual = preview_image(ctx, thumbnail);
+                thumbnail
+                    .border(events.display_config, true, false, events.font_renderer)
+                    .unwrap();
+                assert!(
+                    preview_image(ctx, thumbnail) == actual,
+                    "login must remove Alice's skip mark and keep focus"
+                );
+
+                events.cycle_state.toggle_skip(&SourceIdentity::eve("Bob"));
+                thumbnail
+                    .border(events.display_config, true, true, events.font_renderer)
+                    .unwrap();
+                set_title(ctx, src, crate::common::constants::eve::LOGGED_OUT_TITLE);
+                handle_event(events, property_event(src, ctx.atoms.wm_name)).unwrap();
+                let thumbnail = &events.eve_clients[&src];
+                assert!(thumbnail.live_character_name().is_empty());
+                assert_eq!(thumbnail.effective_character_name(), "Bob");
+                assert!(thumbnail.state.is_focused());
+                let actual = preview_image(ctx, thumbnail);
+                thumbnail
+                    .border(events.display_config, true, true, events.font_renderer)
+                    .unwrap();
+                assert!(
+                    preview_image(ctx, thumbnail) == actual,
+                    "logout must keep remembered skip/focus styling"
+                );
+            });
+        });
+    }
+
+    fn take_exposes(ctx: &AppContext<'_>, preview: Window) -> Vec<ExposeEvent> {
+        ctx.conn.get_input_focus().unwrap().reply().unwrap();
+        let mut exposes = Vec::new();
+        while let Some(event) = ctx.conn.poll_for_event().unwrap() {
+            match event {
+                Event::Expose(event) if event.window == preview => exposes.push(event),
+                Event::Error(error) => panic!("unexpected X11 error: {error:?}"),
+                _ => {}
+            }
+        }
+        exposes
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn expose_preserves_unavailable_live_overlay() {
+        for (opacity, unmapped) in [(75, false), (75, true), (100, false), (100, true)] {
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
+                let mut display = events.display_config.clone();
+                display.active_border_size = 5;
+                display.text_offset = crate::common::types::TextOffset::from_border_edge(10, 10);
+                let settings = display.custom_source_settings.get_mut("YouTube").unwrap();
+                settings.override_active_border_color = Some("#80FF0000".into());
+                settings.override_text_color = Some("#80FFFFFF".into());
+                draw_damage(drawer, src, gc, &[0x0000FF]);
+                let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+                thumbnail
+                    .border(&display, true, false, events.font_renderer)
+                    .unwrap();
+                let preview = thumbnail.window();
+                // The border and label above the exposed rectangle must remain intact.
+                let intact_bytes = usize::from(thumbnail.dimensions.width) * 4 * 30;
+                let before = preview_image(events.app_ctx, thumbnail)[..intact_bytes].to_vec();
+                let cleared_before = preview_raw_pixel(events, src, 40, 40);
+                take_exposes(events.app_ctx, preview);
+                if unmapped {
+                    events
+                        .app_ctx
+                        .conn
+                        .unmap_window(src)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                } else {
+                    events
+                        .app_ctx
+                        .conn
+                        .configure_window(src, &ConfigureWindowAux::new().width(1).height(1))
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+                for _ in 0..3 {
+                    events
+                        .app_ctx
+                        .conn
+                        .clear_area(true, preview, 40, 40, 1, 1)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                    let exposes = take_exposes(events.app_ctx, preview);
+                    assert!(exposes.iter().any(|event| event.count == 0));
+                    for expose in exposes {
+                        handle_event(events, Event::Expose(expose)).unwrap();
+                    }
+                    let after = preview_image(events.app_ctx, &events.eve_clients[&src]);
+                    assert!(
+                        before == after[..intact_bytes],
+                        "opacity={opacity} unmapped={unmapped}: Expose must not accumulate an unchanged overlay"
+                    );
+                    // A translucent preview keeps its finished frame in the canvas and shows it
+                    // again; an opaque window has nothing to restore the cleared pixel from.
+                    if opacity < 100 {
+                        assert_eq!(
+                            preview_raw_pixel(events, src, 40, 40),
+                            cleared_before,
+                            "unmapped={unmapped}: Expose must restore the cleared pixel"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn expose_restores_covered_idle_previews() {
+        for (opacity, static_preview) in [(100, false), (100, true), (75, false), (75, true)] {
+            let opaque = opacity == 100;
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
+                let mut display = events.display_config.clone();
+                if static_preview {
+                    display
+                        .custom_source_settings
+                        .get_mut("YouTube")
+                        .unwrap()
+                        .preview_mode = crate::common::types::PreviewMode::Static {
+                        color: "#0000FF".into(),
+                    };
+                }
+                let mut events = EventContext {
+                    app_ctx: events.app_ctx,
+                    daemon_config: &mut *events.daemon_config,
+                    eve_clients: &mut *events.eve_clients,
+                    session_state: &mut *events.session_state,
+                    cycle_state: &mut *events.cycle_state,
+                    sources: &mut *events.sources,
+                    group_drag_state: &mut *events.group_drag_state,
+                    status_tx: events.status_tx,
+                    font_renderer: events.font_renderer,
+                    display_config: &display,
+                };
+                draw_damage(drawer, src, gc, &[0x00FF00]);
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
+                    .update(&display, events.font_renderer)
+                    .unwrap();
+                let preview = events.eve_clients[&src].window();
+                take_exposes(events.app_ctx, preview);
+                let expected = if static_preview { 0x0000FF } else { 0x00FF00 };
+                assert_eq!(damage_preview_color(&events, src), expected);
+                let geom = drawer.get_geometry(preview).unwrap().reply().unwrap();
+                assert_eq!(
+                    geom.depth,
+                    if opaque {
+                        events.app_ctx.screen.root_depth
+                    } else {
+                        32
+                    }
+                );
+                let cover = drawer.generate_id().unwrap();
+                drawer
+                    .create_window(
+                        // The root's depth and visual go together; a translucent preview's
+                        // depth (32) with the root visual is a BadMatch.
+                        events.app_ctx.screen.root_depth,
+                        cover,
+                        events.app_ctx.screen.root,
+                        geom.x,
+                        geom.y,
+                        geom.width,
+                        geom.height,
+                        0,
+                        WindowClass::INPUT_OUTPUT,
+                        events.app_ctx.screen.root_visual,
+                        &CreateWindowAux::new()
+                            .override_redirect(1)
+                            .background_pixel(0xFF0000),
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                drawer.map_window(cover).unwrap().check().unwrap();
+                drawer.unmap_window(cover).unwrap().check().unwrap();
+                let exposes = take_exposes(events.app_ctx, preview);
+                // No source damage is dispatched: this source is idle throughout uncovering.
+                if opaque {
+                    assert!(
+                        exposes.iter().any(|event| event.count == 0),
+                        "uncover must deliver a final Expose"
+                    );
+                    assert_ne!(
+                        damage_preview_color(&events, src),
+                        expected,
+                        "fixture must lose preview contents on uncover"
+                    );
+                } else {
+                    // The server redirects a window whose visual differs from its parent's
+                    // into its own pixmap, so covering an ARGB preview keeps its contents.
+                    assert_eq!(
+                        damage_preview_color(&events, src),
+                        expected,
+                        "an ARGB preview keeps its contents when uncovered"
+                    );
+                }
+                for event in exposes {
+                    handle_event(&mut events, Event::Expose(event)).unwrap();
+                }
+                assert_eq!(damage_preview_color(&events, src), expected);
+                drawer.destroy_window(cover).unwrap().check().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_preview_shows_its_alpha_only_while_a_compositor_runs() {
+        // 0% checks the low end of the alpha conversion.
+        for (opacity, alpha) in [(75u8, 0xBFu32), (0, 0)] {
+            with_damage_source_at(false, opacity, |events, drawer, src, gc| {
+                let ctx = events.app_ctx;
+                ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+                assert!(!ctx.compositor.is_active(), "Xvfb runs no compositor");
+                let preview = events.eve_clients[&src].window();
+                let argb = ctx.formats.argb_window.expect("Xvfb offers an ARGB visual");
+                let attrs = ctx
+                    .conn
+                    .get_window_attributes(preview)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                assert_eq!(attrs.visual, argb.visual);
+                let geometry = ctx.conn.get_geometry(preview).unwrap().reply().unwrap();
+                assert_eq!(geometry.depth, 32);
+                // KWin 6.8.4 hides windows with reduced window opacity over direct scanout.
+                assert_eq!(opacity_property(ctx, preview), None);
+
+                paint_green(events, drawer, src, gc);
+                let opaque_green = 0xFF00FF00;
+                let translucent_green = (alpha << 24) | (alpha << 8);
+                assert_argb_near(
+                    damage_preview_raw(events, src),
+                    opaque_green,
+                    "no compositor",
+                );
+                let before = preview_image(ctx, &events.eve_clients[&src]);
+
+                let compositor = FakeCompositor::start(ctx);
+                follow_compositor(events, true);
+                assert_argb_near(
+                    damage_preview_raw(events, src),
+                    translucent_green,
+                    "compositor running",
+                );
+                assert_uniform_alpha(events, src, alpha);
+                let composited = preview_image(ctx, &events.eve_clients[&src]);
+
+                // A compositor that exits without releasing the selection still counts.
+                drop(compositor);
+                follow_compositor(events, false);
+                assert_argb_near(
+                    damage_preview_raw(events, src),
+                    opaque_green,
+                    "compositor exited",
+                );
+
+                let compositor = FakeCompositor::start(ctx);
+                follow_compositor(events, true);
+                assert!(
+                    composited == preview_image(ctx, &events.eve_clients[&src]),
+                    "a transition shows the finished frame again, without another overlay pass"
+                );
+                compositor.release();
+                follow_compositor(events, false);
+                assert!(
+                    before == preview_image(ctx, &events.eve_clients[&src]),
+                    "repeated transitions leave the opaque frame unchanged"
+                );
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_made_under_a_running_compositor_starts_translucent() {
+        // The usual KDE case: the compositor runs before EPM starts, so no ownership change
+        // ever arrives to correct a preview that started opaque.
+        with_x11(|ctx| {
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            let _compositor = FakeCompositor::start(ctx);
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            assert!(ctx.compositor.is_active());
+            with_sources_at(ctx, 75, |events, _| {
+                let src = window(ctx, "YouTube", "browser");
+                let gc = ctx.conn.generate_id().unwrap();
+                ctx.conn
+                    .create_gc(gc, src, &CreateGCAux::new())
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                draw_damage(ctx.conn, src, gc, &[0x00FF00]);
+                handle_event(events, create_event(ctx, src)).unwrap();
+                let display = events.display_config.clone();
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
+                    .update(&display, events.font_renderer)
+                    .unwrap();
+                assert_argb_near(damage_preview_raw(events, src), 0xBF00BF00, "first frame");
+                assert_uniform_alpha(events, src, 0xBF);
+                assert_no_x_errors(ctx);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn opaque_preview_keeps_an_opaque_window_without_the_opacity_property() {
+        with_damage_source_at(false, 100, |events, drawer, src, gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            let preview = events.eve_clients[&src].window();
+            let attrs = ctx
+                .conn
+                .get_window_attributes(preview)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(attrs.visual, ctx.screen.root_visual);
+            let geometry = ctx.conn.get_geometry(preview).unwrap().reply().unwrap();
+            assert_eq!(geometry.depth, ctx.screen.root_depth);
+            assert_eq!(opacity_property(ctx, preview), None);
+            paint_green(events, drawer, src, gc);
+            assert_eq!(damage_preview_color(events, src), 0x00FF00);
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            assert_eq!(damage_preview_color(events, src), 0x00FF00);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_preview_without_an_argb_visual_falls_back_to_the_opacity_property() {
+        assert_eq!(
+            std::env::var("EPM_X11_TESTS").as_deref(),
+            Ok("1"),
+            "run display tests with EPM_X11_TESTS=1 under an isolated Xvfb server"
+        );
+        let (conn, screen_number) = x11rb::connect(None).expect("connect to isolated Xvfb");
+        let screen = &conn.setup().roots[screen_number];
+        let atoms = CachedAtoms::new(&conn).unwrap();
+        let mut formats = CachedFormats::new(&conn, screen).unwrap();
+        formats.argb_window = None;
+        let compositor = CompositorState::new(&conn, screen_number).unwrap();
+        let ctx = AppContext {
+            conn: &conn,
+            screen,
+            atoms: &atoms,
+            formats: &formats,
+            compositor: &compositor,
+        };
+        // Negotiated DAMAGE keeps preview creation free of errors, so any error is the test's.
+        conn.damage_query_version(1, 1).unwrap().reply().unwrap();
+        // 100% must read as exactly 0xFFFFFFFF if it is ever written; here it is left out.
+        for (opacity, expected) in [(75, Some(0xBFFF_FFFF)), (100, None)] {
+            with_sources_at(&ctx, opacity, |events, _| {
+                let src = window(&ctx, "YouTube", "browser");
+                handle_event(events, create_event(&ctx, src)).unwrap();
+                let preview = events.eve_clients[&src].window();
+                let geometry = conn.get_geometry(preview).unwrap().reply().unwrap();
+                assert_eq!(geometry.depth, screen.root_depth);
+                assert_eq!(opacity_property(&ctx, preview), expected);
+                assert_no_x_errors(&ctx);
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_static_and_minimized_frames_carry_the_preview_alpha() {
+        with_damage_source_at(false, 75, |events, _drawer, src, _gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            let mut display = events.display_config.clone();
+            display
+                .custom_source_settings
+                .get_mut("YouTube")
+                .unwrap()
+                .preview_mode = crate::common::types::PreviewMode::Static {
+                color: "#0000FF".into(),
+            };
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .update(&display, events.font_renderer)
+                .unwrap();
+            assert_argb_near(damage_preview_raw(events, src), 0xBF0000BF, "static colour");
+            assert_uniform_alpha(events, src, 0xBF);
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .minimized(&display, events.font_renderer)
+                .unwrap();
+            assert_argb_near(damage_preview_raw(events, src), 0xBF000000, "minimized");
+            assert_uniform_alpha(events, src, 0xBF);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_resize_with_an_unavailable_source_shows_black_not_garbage() {
+        with_damage_source_at(false, 75, |events, drawer, src, gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            paint_green(events, drawer, src, gc);
+            assert_argb_near(damage_preview_raw(events, src), 0xBF00BF00, "before resize");
+
+            // The capture is skipped while the source is unmapped, yet the frame is shown.
+            ctx.conn.unmap_window(src).unwrap().check().unwrap();
+            let display = events.display_config.clone();
+            let (width, height) = (120, 80);
+            assert_ne!(
+                events.eve_clients[&src].dimensions,
+                crate::common::types::Dimensions::new(width, height)
+            );
+            // Xvfb happens to hand out zeroed pixmap memory, so this checks the frame is shown
+            // at the new size with the preview alpha; it cannot catch a canvas left uncleared.
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
+            thumbnail.resize(width, height).unwrap();
+            thumbnail.update(&display, events.font_renderer).unwrap();
+            assert_eq!(
+                events.eve_clients[&src].dimensions,
+                crate::common::types::Dimensions::new(width, height)
+            );
+            assert_argb_near(damage_preview_raw(events, src), 0xBF000000, "new canvas");
+            assert_uniform_alpha(events, src, 0xBF);
+
+            // Once the source is back, the next capture fills the new size.
+            ctx.conn.map_window(src).unwrap().check().unwrap();
+            paint_green(events, drawer, src, gc);
+            assert_argb_near(damage_preview_raw(events, src), 0xBF00BF00, "after resize");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn junk_alpha_in_a_32_bit_source_does_not_reach_the_preview() {
+        with_x11(|ctx| {
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            with_sources_at(ctx, 75, |events, _| {
+                let argb = ctx.formats.argb_window.unwrap();
+                let src = ctx.conn.generate_id().unwrap();
+                ctx.conn
+                    .create_window(
+                        32,
+                        src,
+                        ctx.screen.root,
+                        0,
+                        0,
+                        500,
+                        400,
+                        0,
+                        WindowClass::INPUT_OUTPUT,
+                        argb.visual,
+                        &CreateWindowAux::new()
+                            .colormap(argb.colormap)
+                            .border_pixel(0),
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                set_title(ctx, src, "YouTube");
+                ctx.conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        src,
+                        ctx.atoms.wm_class,
+                        AtomEnum::STRING,
+                        b"instance\0browser\0",
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn.map_window(src).unwrap().check().unwrap();
+                handle_event(events, create_event(ctx, src)).unwrap();
+                // Green with an alpha of zero, as a client that ignores its alpha leaves it.
+                let gc = ctx.conn.generate_id().unwrap();
+                ctx.conn
+                    .create_gc(gc, src, &CreateGCAux::new())
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                draw_damage(ctx.conn, src, gc, &[0x0000FF00]);
+                let _compositor = FakeCompositor::start(ctx);
+                follow_compositor(events, true);
+                let display = events.display_config.clone();
+                events
+                    .eve_clients
+                    .get_mut(&src)
+                    .unwrap()
+                    .update(&display, events.font_renderer)
+                    .unwrap();
+                assert_argb_near(damage_preview_raw(events, src), 0xBF00BF00, "junk alpha");
+                assert_uniform_alpha(events, src, 0xBF);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn hidden_translucent_preview_takes_the_compositor_state_when_shown() {
+        with_damage_source_at(false, 75, |events, drawer, src, gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            paint_green(events, drawer, src, gc);
+            let display = events.display_config.clone();
+            let font = events.font_renderer;
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .set_visibility_blocked(true, &display, font)
+                .unwrap();
+            assert!(!events.eve_clients[&src].is_visible());
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            events
+                .eve_clients
+                .get_mut(&src)
+                .unwrap()
+                .set_visibility_blocked(false, &display, font)
+                .unwrap();
+            assert_argb_near(
+                damage_preview_raw(events, src),
+                0xBF00BF00,
+                "shown after the change",
+            );
+            assert_uniform_alpha(events, src, 0xBF);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn translucent_border_and_label_share_the_preview_alpha() {
+        with_damage_source_at(false, 75, |events, drawer, src, gc| {
+            let ctx = events.app_ctx;
+            ctx.compositor.watch(ctx.conn, ctx.screen.root).unwrap();
+            let _compositor = FakeCompositor::start(ctx);
+            follow_compositor(events, true);
+            draw_damage(drawer, src, gc, &[0x00FF00]);
+            let display = events.display_config.clone();
+            events.eve_clients[&src]
+                .border(&display, true, false, events.font_renderer)
+                .unwrap();
+            // The overlay is drawn before the alpha is applied, so border and label fade with
+            // the image instead of standing out more opaque.
+            assert_uniform_alpha(events, src, 0xBF);
+            let image = preview_image(ctx, &events.eve_clients[&src]);
+            let pixels: Vec<u32> = image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&bytes| pixel_from(ctx, bytes))
+                .collect();
+            let green = pixels
+                .iter()
+                .filter(|&&pixel| pixel & 0xFFFFFF == 0x00BF00)
+                .count();
+            assert!(green > 0, "the captured image must be shown");
+            assert!(green < pixels.len(), "the active border must be drawn");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn expose_ignores_intermediate_and_untracked_windows() {
+        with_damage_source(false, |events, drawer, src, gc| {
+            draw_damage(drawer, src, gc, &[0x00FF00]);
+            let preview = events.eve_clients[&src].window();
+            // A GC works only on drawables of its own depth, and a translucent preview is 32 bits.
+            let preview_gc = drawer.generate_id().unwrap();
+            drawer
+                .create_gc(preview_gc, preview, &CreateGCAux::new())
+                .unwrap()
+                .check()
+                .unwrap();
+            draw_damage(drawer, preview, preview_gc, &[0x0000FF]);
+            drawer.free_gc(preview_gc).unwrap().check().unwrap();
+            let mut expose = ExposeEvent {
+                response_type: EXPOSE_EVENT,
+                window: preview,
+                count: 1,
+                ..Default::default()
+            };
+            handle_event(events, Event::Expose(expose)).unwrap();
+            assert_eq!(damage_preview_color(events, src), 0x0000FF);
+            expose.count = 0;
+            expose.window = src;
+            handle_event(events, Event::Expose(expose)).unwrap();
+            assert_eq!(damage_preview_color(events, src), 0x0000FF);
+            expose.window = preview;
+            handle_event(events, Event::Expose(expose)).unwrap();
+            assert_eq!(damage_preview_color(events, src), 0x00FF00);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn expose_of_fleeting_source_cleans_tracking() {
+        with_x11(|ctx| {
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_sources(ctx, |events, _| {
+                let src = window(ctx, "EVE - Pilot", "eve");
+                handle_event(events, create_event(ctx, src)).unwrap();
+                // Log out so the source holds history rather than only a live name.
+                set_title(ctx, src, "EVE");
+                handle_event(events, property_event(src, ctx.atoms.wm_name)).unwrap();
+                assert_eq!(events.sources.remembered_character(src), Some("Pilot"));
+                let preview = events.eve_clients[&src].window();
+                events.session_state.update_window_position(src, 1, 2);
+                // Destroy before consuming the preview's original map Expose.
+                ctx.conn.destroy_window(src).unwrap().check().unwrap();
+                let exposes = take_exposes(ctx, preview);
+                assert!(exposes.iter().any(|event| event.count == 0));
+                for event in exposes {
+                    handle_event(events, Event::Expose(event)).unwrap();
+                }
+                assert!(!events.eve_clients.contains_key(&src));
+                assert!(!events.sources.contains(src));
+                assert!(!events.session_state.window_positions.contains_key(&src));
+                assert_eq!(events.sources.remembered_character(src), None);
+                ctx.conn.get_input_focus().unwrap().reply().unwrap();
+                while let Some(event) = ctx.conn.poll_for_event().unwrap() {
+                    if let Event::Error(error) = event {
+                        assert!(
+                            matches!(
+                                (error.error_kind, error.minor_opcode),
+                                (x11rb::protocol::ErrorKind::DamageBadDamage, 2)
+                                    | (x11rb::protocol::ErrorKind::RenderPicture, 7)
+                            ),
+                            "unexpected stale Expose error: {error:?}"
+                        );
+                    }
+                }
+            });
+        });
+    }
+
     #[test]
     #[ignore = "requires isolated Xvfb; see test module for command"]
     fn preview_events_do_not_create_recursive_sources() {
@@ -1022,9 +2651,8 @@ mod tests {
                 assert_eq!(events.eve_clients.len(), 1);
                 let preview = events.eve_clients[&src].window();
                 let config_before = serde_json::to_value(&*events.daemon_config).unwrap();
-                let sources_before = events.cycle_state.get_active_windows().clone();
+                let sources_before = events.sources.clone();
                 let positions_before = events.session_state.window_positions.clone();
-                let characters_before = events.session_state.window_last_character.clone();
                 drain_messages(rx);
 
                 // Fail on the first extra preview, rather than allowing runaway allocation.
@@ -1035,12 +2663,8 @@ mod tests {
                         assert_eq!(events.eve_clients.len(), 1, "preview became a source");
                     }
                 }
-                assert_eq!(*events.cycle_state.get_active_windows(), sources_before);
+                assert_eq!(*events.sources, sources_before);
                 assert_eq!(events.session_state.window_positions, positions_before);
-                assert_eq!(
-                    events.session_state.window_last_character,
-                    characters_before
-                );
                 assert_eq!(
                     serde_json::to_value(&*events.daemon_config).unwrap(),
                     config_before
@@ -1254,9 +2878,10 @@ mod tests {
                             .unwrap();
                         let pixels: Vec<u32> = reply
                             .data
-                            .chunks_exact(4)
-                            .map(|bytes| {
-                                let bytes = bytes.try_into().unwrap();
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&bytes| {
                                 if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
                                     u32::from_le_bytes(bytes)
                                 } else {
@@ -1583,6 +3208,13 @@ mod tests {
     }
 
     fn focus_in(events: &mut EventContext<'_, '_>, src: Window) {
+        events
+            .app_ctx
+            .conn
+            .set_input_focus(InputFocus::PARENT, src, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
         handle_event(
             events,
             Event::FocusIn(FocusInEvent {
@@ -1645,6 +3277,11 @@ mod tests {
                 focus_in(events, src);
                 toggle_previews(events);
                 assert_visible(ctx, events, src, false);
+                ctx.conn
+                    .set_input_focus(InputFocus::PARENT, ctx.screen.root, 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
                 handle_event(
                     events,
                     Event::FocusOut(FocusOutEvent {
@@ -1665,6 +3302,8 @@ mod tests {
                 toggle_previews(events);
                 assert!(!events.daemon_config.runtime_hidden);
                 assert_visible(ctx, events, src, false);
+                // Model real minimization: the focused source is unmapped by the WM.
+                ctx.conn.unmap_window(src).unwrap().check().unwrap();
                 events
                     .eve_clients
                     .get_mut(&src)
@@ -1721,7 +3360,7 @@ mod tests {
                                     events.font_renderer,
                                     events.daemon_config,
                                     events.session_state,
-                                    events.cycle_state,
+                                    events.sources,
                                     events.status_tx,
                                 )
                                 .unwrap();
@@ -1824,13 +3463,7 @@ mod tests {
                         events.session_state.focus_loss_deadline = Some(std::time::Instant::now());
                         // Activation can precede event subscription; no FocusIn is delivered.
                         ctx.conn
-                            .change_property32(
-                                PropMode::REPLACE,
-                                ctx.screen.root,
-                                ctx.atoms.net_active_window,
-                                AtomEnum::WINDOW,
-                                &[src],
-                            )
+                            .set_input_focus(InputFocus::PARENT, src, 0u32)
                             .unwrap()
                             .check()
                             .unwrap();
@@ -1874,6 +3507,2476 @@ mod tests {
                 );
                 after.reply().unwrap();
             })
+        });
+    }
+    #[test]
+    #[ignore = "requires isolated Xvfb; see test module for command"]
+    fn visibility_detection_uses_input_focus_even_when_wm_property_disagrees() {
+        with_x11(|ctx| {
+            with_config(ctx, visibility_config(), |events, _| {
+                let src = window(ctx, "EVE - Bob", "eve");
+                let outside = window(ctx, "Outside", "untracked");
+                ctx.conn
+                    .set_input_focus(InputFocus::PARENT, outside, 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        ctx.screen.root,
+                        ctx.atoms.net_active_window,
+                        AtomEnum::WINDOW,
+                        &[src],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                crate::daemon::handlers::state::hide_after_focus_loss(events);
+                handle_event(events, create_event(ctx, src)).unwrap();
+                assert!(events.session_state.focus_hidden);
+                assert_visible(ctx, events, src, false);
+                assert_eq!(events.cycle_state.get_current_window(), None);
+                ctx.conn
+                    .set_input_focus(InputFocus::PARENT, src, 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        ctx.screen.root,
+                        ctx.atoms.net_active_window,
+                        AtomEnum::WINDOW,
+                        &[outside],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                handle_event(events, create_event(ctx, src)).unwrap();
+                assert!(!events.session_state.focus_hidden);
+                assert_visible(ctx, events, src, true);
+                assert_eq!(events.cycle_state.get_current_window(), Some(src));
+            });
+        });
+    }
+
+    fn hiding_config(single: bool, active: bool) -> DaemonConfig {
+        DaemonConfig {
+            profile: Profile {
+                thumbnail_hide_when_single_client: single,
+                thumbnail_hide_active: active,
+                thumbnail_hide_not_focused: false,
+                thumbnail_default_width: 160,
+                thumbnail_default_height: 100,
+                custom_windows: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "alias": "Browser", "title_pattern": "Custom Browser", "limit": false
+                    }))
+                    .unwrap(),
+                ],
+                ..Profile::default()
+            },
+            character_thumbnails: HashMap::new(),
+            custom_source_thumbnails: HashMap::new(),
+            profile_hotkeys: HashMap::new(),
+            runtime_hidden: false,
+        }
+    }
+
+    fn destroy_event(window: Window) -> Event {
+        Event::DestroyNotify(DestroyNotifyEvent {
+            response_type: DESTROY_NOTIFY_EVENT,
+            event: window,
+            window,
+            ..Default::default()
+        })
+    }
+
+    fn destroy_source(ctx: &AppContext<'_>, events: &mut EventContext<'_, '_>, window: Window) {
+        ctx.conn.destroy_window(window).unwrap().check().unwrap();
+        handle_event(events, destroy_event(window)).unwrap();
+    }
+
+    /// Round-trip first so every event caused by earlier requests is queued, then drain.
+    fn queued_events(ctx: &AppContext<'_>) -> Vec<Event> {
+        ctx.conn.get_input_focus().unwrap().reply().unwrap();
+        let mut result = Vec::new();
+        for _ in 0..4096 {
+            let Some(event) = ctx.conn.poll_for_event().unwrap() else {
+                return result;
+            };
+            result.push(event);
+        }
+        panic!("event queue did not drain");
+    }
+
+    fn assert_never_mapped(ctx: &AppContext<'_>, previews: &[Window]) {
+        for event in queued_events(ctx) {
+            assert!(
+                !matches!(event, Event::MapNotify(event) if previews.contains(&event.window)),
+                "a blocked preview mapped"
+            );
+        }
+    }
+
+    fn watch_root_structure(ctx: &AppContext<'_>) {
+        ctx.conn
+            .change_window_attributes(
+                ctx.screen.root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn single_client_startup_never_maps_sole_eve_preview() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            for single in [false, true] {
+                for count in 0..=2 {
+                    for custom_first in [false, true] {
+                        let sources: Vec<_> = (0..count)
+                            .map(|i| window(ctx, &format!("EVE - Pilot{i}"), "eve"))
+                            .collect();
+                        let custom = window(ctx, "Custom Browser", "browser");
+                        let mut list = sources.clone();
+                        list.insert(if custom_first { 0 } else { list.len() }, custom);
+                        ctx.conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                ctx.screen.root,
+                                ctx.atoms.net_client_list,
+                                AtomEnum::WINDOW,
+                                &list,
+                            )
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                        queued_events(ctx);
+                        with_config(ctx, hiding_config(single, false), |events, _| {
+                            *events.eve_clients = super::scan_eve_windows(
+                                ctx,
+                                events.display_config,
+                                events.font_renderer,
+                                events.daemon_config,
+                                events.session_state,
+                                events.sources,
+                                events.status_tx,
+                            )
+                            .unwrap();
+                            assert_eq!(events.sources.eve_client_count(), count);
+                            let hidden = single && count == 1;
+                            for &source in &sources {
+                                assert_visible(ctx, events, source, !hidden);
+                            }
+                            assert_visible(ctx, events, custom, true);
+                            let blocked: Vec<_> = sources
+                                .iter()
+                                .filter(|_| hidden)
+                                .map(|source| events.eve_clients[source].window())
+                                .collect();
+                            assert_never_mapped(ctx, &blocked);
+                        });
+                        for source in list {
+                            ctx.conn.destroy_window(source).unwrap().check().unwrap();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn single_client_dynamic_counts_and_geometry() {
+        with_x11(|ctx| {
+            with_config(ctx, hiding_config(true, false), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                for event in detection_events(ctx, a) {
+                    handle_event(events, event).unwrap();
+                }
+                assert_eq!(events.sources.eve_client_count(), 1);
+                assert_visible(ctx, events, a, false);
+                events
+                    .eve_clients
+                    .get_mut(&a)
+                    .unwrap()
+                    .reposition(100, 100)
+                    .unwrap();
+                let preview = events.eve_clients[&a].window();
+                let dimensions = events.eve_clients[&a].dimensions;
+                // Custom sources never count as EVE clients.
+                let custom = window(ctx, "Custom Browser", "browser");
+                handle_event(events, create_event(ctx, custom)).unwrap();
+                assert_visible(ctx, events, custom, true);
+                assert_visible(ctx, events, a, false);
+                // A late-identified login screen counts once it is recognized.
+                let b = window(ctx, "Not identified yet", "eve");
+                handle_event(events, create_event(ctx, b)).unwrap();
+                assert_eq!(events.sources.eve_client_count(), 1);
+                set_title(ctx, b, "EVE");
+                handle_event(events, property_event(b, ctx.atoms.wm_name)).unwrap();
+                assert_eq!(events.sources.eve_client_count(), 2);
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, true);
+                // Login, logout, duplicate notifications, and minimizing keep the count.
+                swap_character(ctx, events, b, "B");
+                set_title(ctx, b, "EVE");
+                handle_event(events, property_event(b, ctx.atoms.wm_name)).unwrap();
+                for event in detection_events(ctx, b) {
+                    handle_event(events, event).unwrap();
+                }
+                ctx.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        b,
+                        ctx.atoms.net_wm_state,
+                        AtomEnum::ATOM,
+                        &[ctx.atoms.net_wm_state_hidden],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                handle_event(events, property_event(b, ctx.atoms.net_wm_state)).unwrap();
+                ctx.conn.unmap_window(b).unwrap().check().unwrap();
+                handle_event(
+                    events,
+                    Event::UnmapNotify(UnmapNotifyEvent {
+                        response_type: UNMAP_NOTIFY_EVENT,
+                        event: b,
+                        window: b,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                assert_eq!(events.sources.eve_client_count(), 2);
+                assert_visible(ctx, events, a, true);
+                // Closing the second client hides the survivor without any focus event;
+                // duplicate and preview-window destroy events are harmless.
+                destroy_source(ctx, events, b);
+                handle_event(events, destroy_event(b)).unwrap();
+                handle_event(events, destroy_event(preview)).unwrap();
+                assert_eq!(events.sources.eve_client_count(), 1);
+                assert_visible(ctx, events, a, false);
+                let c = window(ctx, "EVE - C", "eve");
+                handle_event(events, create_event(ctx, c)).unwrap();
+                assert_visible(ctx, events, a, true);
+                assert_eq!(events.eve_clients[&a].window(), preview);
+                assert_eq!(
+                    events.eve_clients[&a].current_position,
+                    crate::common::types::Position::new(100, 100)
+                );
+                assert_eq!(events.eve_clients[&a].dimensions, dimensions);
+                destroy_source(ctx, events, a);
+                destroy_source(ctx, events, c);
+                assert_eq!(events.sources.eve_client_count(), 0);
+                assert_visible(ctx, events, custom, true);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn single_client_counts_sources_without_thumbnails() {
+        with_x11(|ctx| {
+            let mut config = hiding_config(true, false);
+            config.profile.thumbnail_enabled = false;
+            config.profile.character_thumbnails.insert(
+                "A".into(),
+                crate::common::types::CharacterSettings {
+                    override_render_preview: Some(true),
+                    ..crate::common::types::CharacterSettings::new(100, 100, 160, 100)
+                },
+            );
+            with_config(ctx, config, |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE", "eve");
+                handle_event(events, create_event(ctx, a)).unwrap();
+                assert_visible(ctx, events, a, false);
+                handle_event(events, create_event(ctx, b)).unwrap();
+                assert!(!events.eve_clients.contains_key(&b));
+                assert_eq!(events.sources.eve_client_count(), 2);
+                assert_visible(ctx, events, a, true);
+                destroy_source(ctx, events, b);
+                assert_visible(ctx, events, a, false);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn single_client_stale_render_cleanup_hides_survivor() {
+        with_x11(|ctx| {
+            for via_expose in [false, true] {
+                with_config(ctx, hiding_config(true, false), |events, _| {
+                    let a = window(ctx, "EVE - A", "eve");
+                    let b = window(ctx, "EVE - B", "eve");
+                    for source in [a, b] {
+                        handle_event(events, create_event(ctx, source)).unwrap();
+                    }
+                    assert_visible(ctx, events, a, true);
+                    let damage = events.eve_clients[&b].damage();
+                    let preview = events.eve_clients[&b].window();
+                    ctx.conn.destroy_window(b).unwrap().check().unwrap();
+                    // The render error, not DestroyNotify, is the first removal signal.
+                    let event = if via_expose {
+                        Event::Expose(ExposeEvent {
+                            response_type: EXPOSE_EVENT,
+                            window: preview,
+                            width: 10,
+                            height: 10,
+                            ..Default::default()
+                        })
+                    } else {
+                        Event::DamageNotify(NotifyEvent {
+                            damage,
+                            drawable: b,
+                            ..Default::default()
+                        })
+                    };
+                    handle_event(events, event).unwrap();
+                    assert!(!events.sources.contains(b));
+                    assert_eq!(events.sources.eve_client_count(), 1);
+                    assert_visible(ctx, events, a, false);
+                    handle_event(events, destroy_event(b)).unwrap();
+                    assert_visible(ctx, events, a, false);
+                    queued_events(ctx);
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn single_client_parent_destruction_updates_count() {
+        with_x11(|ctx| {
+            with_config(ctx, hiding_config(true, false), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let frame = window(ctx, "Frame", "wm");
+                let b = window(ctx, "EVE - B", "eve");
+                ctx.conn
+                    .reparent_window(b, frame, 0, 0)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                for source in [a, b] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                }
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, true);
+                // Only the WM frame reports destruction; the parent match removes B.
+                destroy_source(ctx, events, frame);
+                assert_eq!(events.sources.eve_client_count(), 1);
+                assert_visible(ctx, events, a, false);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn single_client_composes_with_manual_toggle() {
+        use crate::daemon::handlers::state::toggle_previews;
+        with_x11(|ctx| {
+            with_config(ctx, hiding_config(true, false), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                handle_event(events, create_event(ctx, a)).unwrap();
+                toggle_previews(events);
+                // Opening a second client cannot bypass the manual block.
+                let b = window(ctx, "EVE - B", "eve");
+                handle_event(events, create_event(ctx, b)).unwrap();
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, false);
+                toggle_previews(events);
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, true);
+                // Clearing the manual block cannot reveal a sole client.
+                toggle_previews(events);
+                destroy_source(ctx, events, b);
+                toggle_previews(events);
+                assert!(!events.daemon_config.runtime_hidden);
+                assert_visible(ctx, events, a, false);
+            })
+        });
+    }
+
+    fn child_window(ctx: &AppContext<'_>, parent: Window) -> Window {
+        let window = ctx.conn.generate_id().unwrap();
+        ctx.conn
+            .create_window(
+                ctx.screen.root_depth,
+                window,
+                parent,
+                0,
+                0,
+                10,
+                10,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                ctx.screen.root_visual,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        ctx.conn.map_window(window).unwrap().check().unwrap();
+        window
+    }
+
+    /// Move real X input focus, as a window manager would, then observe it.
+    fn focus_window(events: &mut EventContext<'_, '_>, window: Window) {
+        events
+            .app_ctx
+            .conn
+            .set_input_focus(InputFocus::PARENT, window, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        crate::daemon::activation::reconcile(events, std::time::Instant::now());
+    }
+
+    fn activation_requests(ctx: &AppContext<'_>) -> Vec<Window> {
+        queued_events(ctx)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ClientMessage(event) if event.type_ == ctx.atoms.net_active_window => {
+                    Some(event.window)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pointer_event(preview: Window, button: u8, pressed: bool, state: KeyButMask) -> Event {
+        let event = ButtonPressEvent {
+            response_type: if pressed {
+                BUTTON_PRESS_EVENT
+            } else {
+                BUTTON_RELEASE_EVENT
+            },
+            event: preview,
+            detail: button,
+            root_x: 110,
+            root_y: 110,
+            event_x: 10,
+            event_y: 10,
+            same_screen: true,
+            state,
+            ..Default::default()
+        };
+        if pressed {
+            Event::ButtonPress(event)
+        } else {
+            Event::ButtonRelease(event)
+        }
+    }
+
+    fn drag_motion(preview: Window, state: KeyButMask) -> Event {
+        Event::MotionNotify(MotionNotifyEvent {
+            response_type: MOTION_NOTIFY_EVENT,
+            event: preview,
+            root_x: 310,
+            root_y: 330,
+            state,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_preview_follows_input_focus_not_the_wm_property() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, true), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE - B", "eve");
+                let custom = window(ctx, "Custom Browser", "browser");
+                let outside = window(ctx, "Outside", "untracked");
+                focus_window(events, outside);
+                for source in [a, b, custom] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    assert_visible(ctx, events, source, true);
+                }
+                focus_window(events, a);
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, true);
+                let (pa, pb) = (
+                    events.eve_clients[&a].window(),
+                    events.eve_clients[&b].window(),
+                );
+                // A stale WM property naming A cannot override real input focus on B,
+                // and the swap hides B's preview before revealing A's.
+                ctx.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        ctx.screen.root,
+                        ctx.atoms.net_active_window,
+                        AtomEnum::WINDOW,
+                        &[a],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                queued_events(ctx);
+                focus_window(events, b);
+                let order: Vec<_> = queued_events(ctx)
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        Event::UnmapNotify(event) if event.window == pb => Some("hide"),
+                        Event::MapNotify(event) if event.window == pa => Some("reveal"),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(order, ["hide", "reveal"]);
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, false);
+                // Custom sources are current clients too.
+                focus_window(events, custom);
+                assert_visible(ctx, events, custom, false);
+                assert_visible(ctx, events, b, true);
+                // Focus on a preview overlay keeps the current block.
+                focus_window(events, pb);
+                assert_eq!(
+                    events.session_state.preview_visibility.active_source(),
+                    Some(custom)
+                );
+                assert_visible(ctx, events, custom, false);
+                // Outside focus reveals everything while focus-loss hiding is off.
+                focus_window(events, outside);
+                for source in [a, b, custom] {
+                    assert_visible(ctx, events, source, true);
+                }
+                ctx.conn
+                    .delete_property(ctx.screen.root, ctx.atoms.net_active_window)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_new_focused_client_never_maps_its_preview() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, true), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                handle_event(events, create_event(ctx, a)).unwrap();
+                focus_window(events, a);
+                assert_visible(ctx, events, a, false);
+                // A newly launched client usually owns focus before it is detected.
+                let b = window(ctx, "EVE - B", "eve");
+                ctx.conn
+                    .set_input_focus(InputFocus::PARENT, b, 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                queued_events(ctx);
+                for event in detection_events(ctx, b) {
+                    handle_event(events, event).unwrap();
+                }
+                assert_visible(ctx, events, b, false);
+                assert_visible(ctx, events, a, true);
+                assert_never_mapped(ctx, &[events.eve_clients[&b].window()]);
+                // An unfocused newcomer appears as soon as focus is observed elsewhere.
+                let c = window(ctx, "EVE - C", "eve");
+                handle_event(events, create_event(ctx, c)).unwrap();
+                assert_visible(ctx, events, c, true);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_hiding_startup_never_maps_focused_framed_or_sole_previews() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            for framed in [false, true] {
+                for single in [false, true] {
+                    for active in [false, true] {
+                        for count in 0..=2 {
+                            let sources: Vec<_> = (0..count)
+                                .map(|i| window(ctx, &format!("EVE - Pilot{i}"), "eve"))
+                                .collect();
+                            let custom = window(ctx, "Custom Browser", "browser");
+                            let frame = window(ctx, "Frame", "wm");
+                            let mut list = sources.clone();
+                            list.push(custom);
+                            let focused = sources.first().copied().unwrap_or(custom);
+                            if framed {
+                                ctx.conn
+                                    .reparent_window(focused, frame, 0, 0)
+                                    .unwrap()
+                                    .check()
+                                    .unwrap();
+                            }
+                            ctx.conn
+                                .change_property32(
+                                    PropMode::REPLACE,
+                                    ctx.screen.root,
+                                    ctx.atoms.net_client_list,
+                                    AtomEnum::WINDOW,
+                                    &list,
+                                )
+                                .unwrap()
+                                .check()
+                                .unwrap();
+                            ctx.conn
+                                .set_input_focus(
+                                    InputFocus::PARENT,
+                                    if framed { frame } else { focused },
+                                    0u32,
+                                )
+                                .unwrap()
+                                .check()
+                                .unwrap();
+                            queued_events(ctx);
+                            with_config(ctx, hiding_config(single, active), |events, _| {
+                                *events.eve_clients = super::scan_eve_windows(
+                                    ctx,
+                                    events.display_config,
+                                    events.font_renderer,
+                                    events.daemon_config,
+                                    events.session_state,
+                                    events.sources,
+                                    events.status_tx,
+                                )
+                                .unwrap();
+                                // The event loop observes focus before handling any event.
+                                crate::daemon::activation::reconcile(
+                                    events,
+                                    std::time::Instant::now(),
+                                );
+                                let hidden = |source: Window| {
+                                    (active && source == focused)
+                                        || (single && count == 1 && source != custom)
+                                };
+                                for &source in &list {
+                                    assert_visible(ctx, events, source, !hidden(source));
+                                }
+                                let blocked: Vec<_> = list
+                                    .iter()
+                                    .filter(|&&source| hidden(source))
+                                    .map(|source| events.eve_clients[source].window())
+                                    .collect();
+                                assert_never_mapped(ctx, &blocked);
+                            });
+                            for window in list.into_iter().chain([frame]) {
+                                ctx.conn.destroy_window(window).unwrap().check().unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_block_survives_pending_focus_loss_hide() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            let mut config = hiding_config(false, true);
+            config.profile.thumbnail_hide_not_focused = true;
+            with_config(ctx, config, |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE - B", "eve");
+                let outside = window(ctx, "Outside", "untracked");
+                focus_window(events, a);
+                for source in [a, b] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                }
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, true);
+                let pa = events.eve_clients[&a].window();
+                queued_events(ctx);
+                // Leaving EVE schedules the focus-loss hide; A must not flash meanwhile.
+                focus_window(events, outside);
+                let deadline = events.session_state.focus_loss_deadline.unwrap();
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, true);
+                crate::daemon::activation::reconcile(events, deadline);
+                assert!(events.session_state.focus_hidden);
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, false);
+                assert_never_mapped(ctx, &[pa]);
+                focus_window(events, b);
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, false);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_observation_errors_preserve_blocks_and_deadlines() {
+        use crate::daemon::handlers::state::toggle_previews;
+        with_x11(|ctx| {
+            let mut config = hiding_config(false, true);
+            config.profile.thumbnail_hide_not_focused = true;
+            with_config(ctx, config, |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE - B", "eve");
+                for source in [a, b] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                }
+                focus_window(events, a);
+                // Focus deeper than the ancestry bound below an untracked window is unknown.
+                let mut deep = window(ctx, "Outside", "untracked");
+                for _ in 0..12 {
+                    deep = child_window(ctx, deep);
+                }
+                let expired = std::time::Instant::now();
+                events.session_state.focus_loss_deadline = Some(expired);
+                focus_window(events, deep);
+                assert!(!events.session_state.focus_hidden);
+                assert_eq!(events.session_state.focus_loss_deadline, Some(expired));
+                assert_eq!(
+                    events.session_state.preview_visibility.active_source(),
+                    Some(a)
+                );
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, true);
+                // A client detected meanwhile stays hidden until focus is observed, even
+                // through unrelated reconciliation such as a manual toggle round trip.
+                watch_root_structure(ctx);
+                queued_events(ctx);
+                let c = window(ctx, "EVE - C", "eve");
+                handle_event(events, create_event(ctx, c)).unwrap();
+                toggle_previews(events);
+                toggle_previews(events);
+                assert_visible(ctx, events, c, false);
+                assert_never_mapped(ctx, &[events.eve_clients[&c].window()]);
+                focus_window(events, b);
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, false);
+                assert_visible(ctx, events, c, true);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_hiding_reasons_compose_without_clearing_each_other() {
+        use crate::daemon::handlers::state::toggle_previews;
+        with_x11(|ctx| {
+            with_config(ctx, hiding_config(true, true), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let outside = window(ctx, "Outside", "untracked");
+                focus_window(events, outside);
+                handle_event(events, create_event(ctx, a)).unwrap();
+                assert_visible(ctx, events, a, false);
+                focus_window(events, a);
+                let b = window(ctx, "EVE - B", "eve");
+                handle_event(events, create_event(ctx, b)).unwrap();
+                // Two clients: only the current client's preview is hidden.
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, true);
+                destroy_source(ctx, events, b);
+                focus_window(events, outside);
+                // No longer current, but still the sole client.
+                assert_visible(ctx, events, a, false);
+                let b = window(ctx, "EVE - B", "eve");
+                handle_event(events, create_event(ctx, b)).unwrap();
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, true);
+                toggle_previews(events);
+                focus_window(events, b);
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, false);
+                toggle_previews(events);
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, false);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_hiding_clicks_use_the_pressed_source() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, true), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE - B", "eve");
+                for source in [a, b] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    events
+                        .eve_clients
+                        .get_mut(&source)
+                        .unwrap()
+                        .reposition(100, 100)
+                        .unwrap();
+                }
+                focus_window(events, a);
+                let pa = events.eve_clients[&a].window();
+                let pb = events.eve_clients[&b].window();
+                queued_events(ctx);
+                handle_event(events, pointer_event(pb, 1, true, KeyButMask::default())).unwrap();
+                handle_event(events, pointer_event(pb, 1, false, KeyButMask::BUTTON1)).unwrap();
+                assert_eq!(activation_requests(ctx), [b]);
+                // A request alone is not confirmation.
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, true);
+                focus_window(events, b);
+                assert_visible(ctx, events, b, false);
+                assert_visible(ctx, events, a, true);
+                // Hiding the pressed preview ends its click.
+                handle_event(events, pointer_event(pa, 1, true, KeyButMask::default())).unwrap();
+                focus_window(events, a);
+                assert!(events.session_state.pressed_preview_source.is_none());
+                // Queued events for the hidden preview cannot target the one revealed below.
+                queued_events(ctx);
+                handle_event(events, pointer_event(pa, 1, true, KeyButMask::default())).unwrap();
+                assert!(events.session_state.pressed_preview_source.is_none());
+                for preview in [pa, pb, pb] {
+                    handle_event(
+                        events,
+                        pointer_event(preview, 1, false, KeyButMask::BUTTON1),
+                    )
+                    .unwrap();
+                }
+                assert!(activation_requests(ctx).is_empty());
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_hiding_cancels_single_and_group_drags_without_saving() {
+        with_x11(|ctx| {
+            with_config(ctx, hiding_config(false, true), |events, rx| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE - B", "eve");
+                let outside = window(ctx, "Outside", "untracked");
+                for source in [a, b] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    events
+                        .eve_clients
+                        .get_mut(&source)
+                        .unwrap()
+                        .reposition(100, 100)
+                        .unwrap();
+                }
+                let pa = events.eve_clients[&a].window();
+                for group in [false, true] {
+                    focus_window(events, outside);
+                    handle_event(events, pointer_event(pa, 3, true, KeyButMask::default()))
+                        .unwrap();
+                    let mut buttons = KeyButMask::BUTTON3;
+                    if group {
+                        handle_event(events, pointer_event(pa, 1, true, KeyButMask::BUTTON3))
+                            .unwrap();
+                        assert!(events.group_drag_state.is_active());
+                        buttons |= KeyButMask::BUTTON1;
+                    }
+                    handle_event(events, drag_motion(pa, buttons)).unwrap();
+                    let moving: &[Window] = if group { &[a, b] } else { &[a] };
+                    for source in moving {
+                        assert_ne!(
+                            events.eve_clients[source].current_position,
+                            crate::common::types::Position::new(100, 100)
+                        );
+                    }
+                    drain_messages(rx);
+                    focus_window(events, a);
+                    assert!(!events.group_drag_state.is_active());
+                    assert!(!events.eve_clients[&a].input_state.dragging);
+                    for source in moving {
+                        assert_eq!(
+                            events.eve_clients[source].current_position,
+                            crate::common::types::Position::new(100, 100)
+                        );
+                    }
+                    handle_event(events, pointer_event(pa, 3, false, KeyButMask::BUTTON3)).unwrap();
+                    if group {
+                        handle_event(events, pointer_event(pa, 1, false, KeyButMask::BUTTON1))
+                            .unwrap();
+                    }
+                    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+                }
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_hiding_completed_drags_save_without_activation() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, true), |events, rx| {
+                let outside = window(ctx, "Outside", "untracked");
+                focus_window(events, outside);
+                let a = window(ctx, "EVE - A", "eve");
+                handle_event(events, create_event(ctx, a)).unwrap();
+                let preview = events.eve_clients[&a].window();
+                for group in [false, true] {
+                    events
+                        .eve_clients
+                        .get_mut(&a)
+                        .unwrap()
+                        .reposition(100, 100)
+                        .unwrap();
+                    drain_messages(rx);
+                    queued_events(ctx);
+                    handle_event(
+                        events,
+                        pointer_event(preview, 3, true, KeyButMask::default()),
+                    )
+                    .unwrap();
+                    if group {
+                        handle_event(events, pointer_event(preview, 1, true, KeyButMask::BUTTON3))
+                            .unwrap();
+                    }
+                    handle_event(events, drag_motion(preview, KeyButMask::BUTTON3)).unwrap();
+                    handle_event(
+                        events,
+                        pointer_event(preview, 3, false, KeyButMask::BUTTON3),
+                    )
+                    .unwrap();
+                    if group {
+                        handle_event(
+                            events,
+                            pointer_event(preview, 1, false, KeyButMask::BUTTON1),
+                        )
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        events.eve_clients[&a].current_position,
+                        crate::common::types::Position::new(300, 320)
+                    );
+                    let DaemonMessage::PositionsChanged { updates } = rx.try_recv().unwrap() else {
+                        panic!("expected spatial update");
+                    };
+                    assert_eq!(updates.len(), 1);
+                    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+                    assert!(activation_requests(ctx).is_empty());
+                }
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn destroyed_preview_cannot_retarget_queued_press() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, true), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE - B", "eve");
+                for source in [a, b] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    events
+                        .eve_clients
+                        .get_mut(&source)
+                        .unwrap()
+                        .reposition(100, 100)
+                        .unwrap();
+                }
+                let old_preview = events.eve_clients[&b].window();
+                let survivor = events.eve_clients[&a].window();
+                destroy_source(ctx, events, b);
+                queued_events(ctx);
+                handle_event(
+                    events,
+                    pointer_event(old_preview, 1, true, KeyButMask::default()),
+                )
+                .unwrap();
+                assert!(events.session_state.pressed_preview_source.is_none());
+                handle_event(
+                    events,
+                    pointer_event(survivor, 1, false, KeyButMask::BUTTON1),
+                )
+                .unwrap();
+                assert!(activation_requests(ctx).is_empty());
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn single_client_count_change_cancels_drags_without_saving() {
+        with_x11(|ctx| {
+            with_config(ctx, hiding_config(true, false), |events, rx| {
+                for group in [false, true] {
+                    let a = window(ctx, "EVE - A", "eve");
+                    let b = window(ctx, "EVE - B", "eve");
+                    for source in [a, b] {
+                        handle_event(events, create_event(ctx, source)).unwrap();
+                        events
+                            .eve_clients
+                            .get_mut(&source)
+                            .unwrap()
+                            .reposition(100, 100)
+                            .unwrap();
+                    }
+                    let pa = events.eve_clients[&a].window();
+                    handle_event(events, pointer_event(pa, 3, true, KeyButMask::default()))
+                        .unwrap();
+                    let mut buttons = KeyButMask::BUTTON3;
+                    if group {
+                        handle_event(events, pointer_event(pa, 1, true, KeyButMask::BUTTON3))
+                            .unwrap();
+                        assert!(events.group_drag_state.is_active());
+                        buttons |= KeyButMask::BUTTON1;
+                    }
+                    handle_event(events, drag_motion(pa, buttons)).unwrap();
+                    drain_messages(rx);
+                    // The second client closes mid-drag, so the dragged preview hides.
+                    destroy_source(ctx, events, b);
+                    assert_visible(ctx, events, a, false);
+                    assert!(!events.group_drag_state.is_active());
+                    assert!(!events.eve_clients[&a].input_state.dragging);
+                    assert_eq!(
+                        events.eve_clients[&a].current_position,
+                        crate::common::types::Position::new(100, 100)
+                    );
+                    handle_event(events, pointer_event(pa, 3, false, KeyButMask::BUTTON3)).unwrap();
+                    if group {
+                        handle_event(events, pointer_event(pa, 1, false, KeyButMask::BUTTON1))
+                            .unwrap();
+                    }
+                    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+                    destroy_source(ctx, events, a);
+                }
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_focus_on_unrendered_source_keeps_manual_block() {
+        use crate::daemon::handlers::state::toggle_previews;
+        with_x11(|ctx| {
+            let mut config = hiding_config(false, true);
+            config.profile.thumbnail_enabled = false;
+            config.profile.character_thumbnails.insert(
+                "A".into(),
+                crate::common::types::CharacterSettings {
+                    override_render_preview: Some(true),
+                    ..crate::common::types::CharacterSettings::new(100, 100, 160, 100)
+                },
+            );
+            with_config(ctx, config, |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE - B", "eve");
+                let outside = window(ctx, "Outside", "untracked");
+                focus_window(events, outside);
+                for source in [a, b] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                }
+                assert!(!events.eve_clients.contains_key(&b));
+                assert_visible(ctx, events, a, true);
+                toggle_previews(events);
+                focus_window(events, b);
+                assert_eq!(
+                    events.session_state.preview_visibility.active_source(),
+                    Some(b)
+                );
+                assert_visible(ctx, events, a, false);
+                toggle_previews(events);
+                assert_visible(ctx, events, a, true);
+                focus_window(events, a);
+                assert_visible(ctx, events, a, false);
+                focus_window(events, b);
+                assert_visible(ctx, events, a, true);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn active_hiding_follows_pointer_root_focus() {
+        with_x11(|ctx| {
+            with_config(ctx, hiding_config(false, true), |events, _| {
+                let a = window(ctx, "EVE - A", "eve");
+                let b = window(ctx, "EVE - B", "eve");
+                for (source, x) in [(a, 0), (b, 600)] {
+                    ctx.conn
+                        .configure_window(
+                            source,
+                            &ConfigureWindowAux::new().x(x).y(0).width(300).height(300),
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+                let outside = window(ctx, "Outside", "untracked");
+                focus_window(events, outside);
+                for (source, y) in [(a, 450), (b, 600)] {
+                    handle_event(events, create_event(ctx, source)).unwrap();
+                    events
+                        .eve_clients
+                        .get_mut(&source)
+                        .unwrap()
+                        .reposition(1000, y)
+                        .unwrap();
+                }
+                ctx.conn.destroy_window(outside).unwrap().check().unwrap();
+                let point = |events: &mut EventContext<'_, '_>, x: i16, y: i16| {
+                    events
+                        .app_ctx
+                        .conn
+                        .warp_pointer(x11rb::NONE, events.app_ctx.screen.root, 0, 0, 0, 0, x, y)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                    crate::daemon::activation::reconcile(events, std::time::Instant::now());
+                };
+                // PointerRoot: keyboard input goes to whatever window is under the pointer.
+                ctx.conn
+                    .set_input_focus(InputFocus::POINTER_ROOT, 1u32, 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                point(events, 100, 100);
+                assert_visible(ctx, events, a, false);
+                assert_visible(ctx, events, b, true);
+                point(events, 700, 100);
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, false);
+                // Passing over another preview keeps the current block.
+                point(events, 1010, 460);
+                assert_eq!(
+                    events.session_state.preview_visibility.active_source(),
+                    Some(b)
+                );
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, false);
+                // Bare desktop owns no client.
+                point(events, 100, 700);
+                assert_visible(ctx, events, a, true);
+                assert_visible(ctx, events, b, true);
+                point(events, 640, 400);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_click_release_respects_pixel_bounds() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, false), |events, _| {
+                let source = window(ctx, "EVE - Edge", "eve");
+                handle_event(events, create_event(ctx, source)).unwrap();
+                let preview = events.eve_clients.get_mut(&source).unwrap();
+                preview.reposition(100, 100).unwrap();
+                let xid = preview.window();
+                let right = 100 + preview.dimensions.width as i16;
+                let bottom = 100 + preview.dimensions.height as i16;
+                for (x, y, inside) in [
+                    (100, 100, true),
+                    (right - 1, bottom - 1, true),
+                    (right, 110, false),
+                    (110, bottom, false),
+                    (99, 110, false),
+                    (110, 99, false),
+                ] {
+                    queued_events(ctx);
+                    handle_event(events, pointer_event(xid, 1, true, KeyButMask::default()))
+                        .unwrap();
+                    let Event::ButtonRelease(mut release) =
+                        pointer_event(xid, 1, false, KeyButMask::BUTTON1)
+                    else {
+                        unreachable!()
+                    };
+                    release.root_x = x;
+                    release.root_y = y;
+                    handle_event(events, Event::ButtonRelease(release)).unwrap();
+                    assert_eq!(
+                        activation_requests(ctx),
+                        if inside { vec![source] } else { vec![] },
+                        "release at {x},{y}"
+                    );
+                }
+                // A grab can deliver a press outside the preview. Returning inside for the
+                // release must not turn that outside press into a preview click.
+                let Event::ButtonPress(mut press) =
+                    pointer_event(xid, 1, true, KeyButMask::default())
+                else {
+                    unreachable!()
+                };
+                press.root_x = right;
+                handle_event(events, Event::ButtonPress(press)).unwrap();
+                handle_event(events, pointer_event(xid, 1, false, KeyButMask::BUTTON1)).unwrap();
+                assert!(activation_requests(ctx).is_empty());
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_input_rejects_other_screen_coordinates() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, false), |events, _| {
+                let source = window(ctx, "EVE - Click", "eve");
+                handle_event(events, create_event(ctx, source)).unwrap();
+                let preview = events.eve_clients.get_mut(&source).unwrap();
+                preview.reposition(100, 100).unwrap();
+                let xid = preview.window();
+                queued_events(ctx);
+                handle_event(events, pointer_event(xid, 1, true, KeyButMask::default())).unwrap();
+                let Event::ButtonRelease(mut release) =
+                    pointer_event(xid, 1, false, KeyButMask::BUTTON1)
+                else {
+                    unreachable!()
+                };
+                release.same_screen = false;
+                handle_event(events, Event::ButtonRelease(release)).unwrap();
+                assert!(activation_requests(ctx).is_empty());
+                assert!(events.session_state.pressed_preview_source.is_none());
+
+                // Root fallback is allowed only for coordinates on our actual root.
+                for (event_window, root, same_screen, accepted) in [
+                    (ctx.screen.root, ctx.screen.root, false, false),
+                    (ctx.screen.root, source, true, false),
+                    (xid, ctx.screen.root, false, false),
+                    (ctx.screen.root, ctx.screen.root, true, true),
+                ] {
+                    let Event::ButtonPress(mut press) =
+                        pointer_event(event_window, 1, true, KeyButMask::default())
+                    else {
+                        unreachable!()
+                    };
+                    press.root = root;
+                    press.same_screen = same_screen;
+                    handle_event(events, Event::ButtonPress(press)).unwrap();
+                    assert_eq!(
+                        events.session_state.pressed_preview_source,
+                        accepted.then_some(source)
+                    );
+                }
+                handle_event(events, pointer_event(xid, 1, false, KeyButMask::BUTTON1)).unwrap();
+                assert_eq!(activation_requests(ctx), [source]);
+            });
+        });
+    }
+
+    /// The regular one-screen suite skips this body; CI explicitly enables it on two screens.
+    #[test]
+    #[ignore = "requires isolated two-screen Xvfb and EPM_X11_MULTISCREEN=1"]
+    fn preview_cross_screen_release_does_not_activate() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+
+        struct RestorePointer<'a> {
+            conn: &'a RustConnection,
+            root: Window,
+            x: i16,
+            y: i16,
+        }
+        impl Drop for RestorePointer<'_> {
+            fn drop(&mut self) {
+                // X server pointer/button state outlives this test's connection. Restore
+                // it even if an assertion fails, before another input test uses the server.
+                if let Ok(cookie) =
+                    self.conn
+                        .xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, self.root, 0, 0, 0)
+                {
+                    let _ = cookie.check();
+                }
+                if let Ok(cookie) =
+                    self.conn
+                        .warp_pointer(x11rb::NONE, self.root, 0, 0, 0, 0, self.x, self.y)
+                {
+                    let _ = cookie.check();
+                }
+            }
+        }
+
+        if std::env::var("EPM_X11_MULTISCREEN").as_deref() != Ok("1") {
+            return;
+        }
+        with_x11(|ctx| {
+            let _restore = ctx
+                .conn
+                .setup()
+                .roots
+                .iter()
+                .find_map(|screen| {
+                    let pointer = ctx
+                        .conn
+                        .query_pointer(screen.root)
+                        .unwrap()
+                        .reply()
+                        .unwrap();
+                    if pointer.same_screen {
+                        Some(RestorePointer {
+                            conn: ctx.conn,
+                            root: screen.root,
+                            x: pointer.root_x,
+                            y: pointer.root_y,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .expect("pointer is on a known X screen");
+            let other_root = ctx
+                .conn
+                .setup()
+                .roots
+                .iter()
+                .find(|screen| screen.root != ctx.screen.root)
+                .expect("multiscreen test requires a second X screen")
+                .root;
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, false), |events, _| {
+                let source = window(ctx, "EVE - Click", "eve");
+                handle_event(events, create_event(ctx, source)).unwrap();
+                let preview = events.eve_clients.get_mut(&source).unwrap();
+                preview.reposition(100, 100).unwrap();
+                let xid = preview.window();
+                ctx.conn
+                    .warp_pointer(x11rb::NONE, xid, 0, 0, 0, 0, 10, 10)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                queued_events(ctx);
+                ctx.conn
+                    .xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, ctx.screen.root, 0, 0, 0)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                let press = queued_events(ctx)
+                    .into_iter()
+                    .find_map(|event| {
+                        if let Event::ButtonPress(press) = event {
+                            Some(press)
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("real button press");
+                assert_eq!(press.event, xid);
+                assert!(press.same_screen);
+                handle_event(events, Event::ButtonPress(press)).unwrap();
+                ctx.conn
+                    .warp_pointer(x11rb::NONE, other_root, 0, 0, 0, 0, 110, 110)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn
+                    .xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, other_root, 0, 0, 0)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                let release = queued_events(ctx)
+                    .into_iter()
+                    .find_map(|event| {
+                        if let Event::ButtonRelease(release) = event {
+                            Some(release)
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("real button release");
+                assert_eq!(release.event, xid);
+                assert_eq!(release.root, other_root);
+                assert!(!release.same_screen);
+                assert_eq!((release.root_x, release.root_y), (110, 110));
+                handle_event(events, Event::ButtonRelease(release)).unwrap();
+                assert!(activation_requests(ctx).is_empty());
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn identity_changes_cancel_input_before_saving_or_hiding() {
+        with_x11(|ctx| {
+            // A changing identity can be either the group anchor or another group member.
+            for (group, other_anchor) in [(false, false), (true, false), (true, true)] {
+                let mut config = visibility_config();
+                config.profile.thumbnail_hide_not_focused = false;
+                with_config(ctx, config, |events, rx| {
+                    let source = window(ctx, "EVE - Bob", "eve");
+                    let other = window(ctx, "Custom Alice", "browser");
+                    for source in [source, other] {
+                        handle_event(events, create_event(ctx, source)).unwrap();
+                        events
+                            .eve_clients
+                            .get_mut(&source)
+                            .unwrap()
+                            .reposition(100, 100)
+                            .unwrap();
+                    }
+                    let anchor = if other_anchor { other } else { source };
+                    let preview = events.eve_clients[&anchor].window();
+                    handle_event(
+                        events,
+                        pointer_event(preview, 3, true, KeyButMask::default()),
+                    )
+                    .unwrap();
+                    let mut buttons = KeyButMask::BUTTON3;
+                    if group {
+                        handle_event(events, pointer_event(preview, 1, true, KeyButMask::BUTTON3))
+                            .unwrap();
+                        buttons |= KeyButMask::BUTTON1;
+                    }
+                    handle_event(events, drag_motion(preview, buttons)).unwrap();
+                    let moved = events.eve_clients[&source].current_position;
+                    assert_ne!(moved, crate::common::types::Position::new(100, 100));
+                    // Same-name notifications do not interrupt the current gesture.
+                    swap_character(ctx, events, source, "Bob");
+                    assert_eq!(events.eve_clients[&source].current_position, moved);
+                    assert_eq!(events.group_drag_state.is_active(), group);
+                    assert_eq!(events.eve_clients[&source].input_state.dragging, !group);
+                    swap_character(ctx, events, source, "Alice");
+                    assert_visible(ctx, events, source, false);
+                    assert!(!events.eve_clients[&source].input_state.dragging);
+                    assert!(!events.group_drag_state.is_active());
+                    assert_eq!(
+                        events.daemon_config.character_thumbnails["Bob"].position(),
+                        crate::common::types::Position::new(100, 100)
+                    );
+                    // Alice's saved position still takes precedence after Bob's drag is cancelled.
+                    assert_eq!(
+                        events.eve_clients[&source].current_position,
+                        crate::common::types::Position::new(10, 20)
+                    );
+                    assert_eq!(
+                        events.eve_clients[&other].current_position,
+                        crate::common::types::Position::new(100, 100)
+                    );
+                    drain_messages(rx);
+                    handle_event(
+                        events,
+                        pointer_event(preview, 3, false, KeyButMask::BUTTON3),
+                    )
+                    .unwrap();
+                    if group {
+                        handle_event(
+                            events,
+                            pointer_event(preview, 1, false, KeyButMask::BUTTON1),
+                        )
+                        .unwrap();
+                    }
+                    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn identity_change_cancels_click_even_when_the_new_preview_stays_visible() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, false), |events, _| {
+                let source = window(ctx, "EVE - Bob", "eve");
+                handle_event(events, create_event(ctx, source)).unwrap();
+                events
+                    .eve_clients
+                    .get_mut(&source)
+                    .unwrap()
+                    .reposition(100, 100)
+                    .unwrap();
+                let preview = events.eve_clients[&source].window();
+                queued_events(ctx);
+                handle_event(
+                    events,
+                    pointer_event(preview, 1, true, KeyButMask::default()),
+                )
+                .unwrap();
+                swap_character(ctx, events, source, "Bob");
+                assert_eq!(events.session_state.pressed_preview_source, Some(source));
+                swap_character(ctx, events, source, "Alice");
+                assert_visible(ctx, events, source, true);
+                assert!(events.session_state.pressed_preview_source.is_none());
+                handle_event(
+                    events,
+                    pointer_event(preview, 1, false, KeyButMask::BUTTON1),
+                )
+                .unwrap();
+                assert!(activation_requests(ctx).is_empty());
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn provisional_startup_reveal_preserves_minimized_rendering() {
+        with_x11(|ctx| {
+            watch_root_structure(ctx);
+            with_config(ctx, hiding_config(false, true), |events, _| {
+                let active = window(ctx, "EVE - Active", "eve");
+                let minimized = window(ctx, "EVE - Minimized", "eve");
+                ctx.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        minimized,
+                        ctx.atoms.net_wm_state,
+                        AtomEnum::ATOM,
+                        &[ctx.atoms.net_wm_state_hidden],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn.unmap_window(minimized).unwrap().check().unwrap();
+                ctx.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        ctx.screen.root,
+                        ctx.atoms.net_client_list,
+                        AtomEnum::WINDOW,
+                        &[active, minimized],
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                ctx.conn
+                    .set_input_focus(InputFocus::PARENT, active, 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                queued_events(ctx);
+                *events.eve_clients = super::scan_eve_windows(
+                    ctx,
+                    events.display_config,
+                    events.font_renderer,
+                    events.daemon_config,
+                    events.session_state,
+                    events.sources,
+                    events.status_tx,
+                )
+                .unwrap();
+                assert_visible(ctx, events, active, false);
+                assert_visible(ctx, events, minimized, false);
+                assert_never_mapped(
+                    ctx,
+                    &[
+                        events.eve_clients[&active].window(),
+                        events.eve_clients[&minimized].window(),
+                    ],
+                );
+                crate::daemon::activation::reconcile(events, std::time::Instant::now());
+                assert_visible(ctx, events, active, false);
+                assert_visible(ctx, events, minimized, true);
+                let thumbnail = events.eve_clients.get_mut(&minimized).unwrap();
+                assert!(thumbnail.state.is_minimized());
+                assert_eq!(
+                    thumbnail.update_for_damage(events.display_config).unwrap(),
+                    crate::daemon::thumbnail::DamageUpdate::Minimized
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn failed_creation_drops_provisional_visibility_registration() {
+        with_x11(|ctx| {
+            let mut config = hiding_config(false, true);
+            config.profile.thumbnail_default_width = 0;
+            with_config(ctx, config, |events, _| {
+                let source = window(ctx, "EVE - Failed", "eve");
+                let identity = super::WindowIdentity::new_eve("Failed".into());
+                events.sources.register(source, identity.tracked_source());
+                let result = super::check_and_create_window(
+                    ctx,
+                    events.daemon_config,
+                    events.display_config,
+                    source,
+                    events.font_renderer,
+                    events.session_state,
+                    events.sources,
+                    events.eve_clients,
+                    identity,
+                );
+                assert!(result.is_err());
+                let visibility = super::VisibilityContext::new(
+                    events.display_config,
+                    events.daemon_config,
+                    events.session_state,
+                    1,
+                );
+                assert!(!events.session_state.preview_visibility.blocked(
+                    source,
+                    crate::common::types::SourceKind::Eve,
+                    &visibility
+                ));
+            });
+        });
+    }
+
+    fn map_event(ctx: &AppContext<'_>, window: Window) -> Event {
+        Event::MapNotify(MapNotifyEvent {
+            response_type: MAP_NOTIFY_EVENT,
+            event: ctx.screen.root,
+            window,
+            ..Default::default()
+        })
+    }
+
+    /// Fail if the Manager was told about an EVE character, then drain the rest.
+    fn assert_no_eve_detected(rx: &IpcReceiver<DaemonMessage>) {
+        for _ in 0..32 {
+            match rx.try_recv() {
+                Ok(DaemonMessage::CharacterDetected { name, is_custom }) => {
+                    assert!(is_custom, "unexpected EVE character detection for {name}")
+                }
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return,
+                Err(error) => panic!("unexpected IPC error: {error}"),
+            }
+        }
+        panic!("too many source registration messages");
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn eve_like_title_cannot_reclassify_custom_source() {
+        // "Pilot" also covers a custom alias shared with a real EVE character.
+        for alias in ["YouTube", "Pilot"] {
+            with_x11(|ctx| {
+                with_sources(ctx, |events, rx| {
+                    events.daemon_config.profile.custom_windows[0].alias = alias.into();
+                    let eve = window(ctx, "EVE - Pilot", "eve");
+                    let custom = window(ctx, "YouTube", "browser");
+                    handle_event(events, create_event(ctx, eve)).unwrap();
+                    handle_event(events, create_event(ctx, custom)).unwrap();
+                    drain_messages(rx);
+                    let pilot = events.daemon_config.character_thumbnails["Pilot"].clone();
+                    events
+                        .eve_clients
+                        .get_mut(&custom)
+                        .unwrap()
+                        .reposition(471, 251)
+                        .unwrap();
+
+                    set_title(ctx, custom, "EVE - Impostor");
+                    handle_event(events, property_event(custom, ctx.atoms.wm_name)).unwrap();
+                    handle_event(events, map_event(ctx, custom)).unwrap();
+
+                    assert_eq!(events.sources.eve_client_count(), 1, "{alias}");
+                    assert_eq!(
+                        events
+                            .sources
+                            .get(custom)
+                            .and_then(TrackedSource::live_identity),
+                        Some(SourceIdentity::custom(alias))
+                    );
+                    let preview = &events.eve_clients[&custom];
+                    assert_eq!(preview.source_kind(), SourceKind::Custom);
+                    assert_eq!(preview.character_name, alias);
+                    let saved = &events.daemon_config.character_thumbnails;
+                    assert!(!saved.contains_key("Impostor") && !saved.contains_key("YouTube"));
+                    assert_eq!((saved["Pilot"].x, saved["Pilot"].y), (pilot.x, pilot.y));
+                    assert_eq!(events.sources.remembered_character(custom), None);
+                    assert_no_eve_detected(rx);
+                });
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn custom_rule_title_cannot_reclassify_eve_client() {
+        with_x11(|ctx| {
+            with_sources(ctx, |events, _| {
+                let eve = window(ctx, "EVE - Pilot", "eve");
+                handle_event(events, create_event(ctx, eve)).unwrap();
+
+                set_title(ctx, eve, "YouTube");
+                handle_event(events, property_event(eve, ctx.atoms.wm_name)).unwrap();
+                ctx.conn.unmap_window(eve).unwrap().check().unwrap();
+                ctx.conn.map_window(eve).unwrap().check().unwrap();
+                handle_event(events, map_event(ctx, eve)).unwrap();
+
+                assert_eq!(events.sources.eve_client_count(), 1);
+                assert_eq!(
+                    events
+                        .sources
+                        .get(eve)
+                        .and_then(TrackedSource::live_identity),
+                    Some(SourceIdentity::eve("Pilot"))
+                );
+                let preview = &events.eve_clients[&eve];
+                assert_eq!(preview.source_kind(), SourceKind::Eve);
+                assert_eq!(preview.character_name, "Pilot");
+                let custom = &events.daemon_config.custom_source_thumbnails;
+                assert!(!custom.contains_key("Pilot") && !custom.contains_key("YouTube"));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn map_applies_eve_rename_to_registry_and_preview() {
+        with_x11(|ctx| {
+            with_sources(ctx, |events, _| {
+                let eve = window(ctx, "EVE - Pilot", "eve");
+                handle_event(events, create_event(ctx, eve)).unwrap();
+
+                // The WM_NAME notification has not been handled when the source maps.
+                set_title(ctx, eve, "EVE - Other");
+                handle_event(events, map_event(ctx, eve)).unwrap();
+
+                let other = Some(SourceIdentity::eve("Other"));
+                assert_eq!(
+                    events
+                        .sources
+                        .get(eve)
+                        .and_then(TrackedSource::live_identity),
+                    other
+                );
+                assert_eq!(events.eve_clients[&eve].effective_source_identity(), other);
+                assert!(
+                    events
+                        .daemon_config
+                        .character_thumbnails
+                        .contains_key("Other")
+                );
+                assert_eq!(events.sources.remembered_character(eve), Some("Other"));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn unrendered_sources_keep_admitted_kind_but_eve_names_update() {
+        with_x11(|ctx| {
+            with_sources(ctx, |events, rx| {
+                let mut display = events.display_config.clone();
+                display.enabled = false;
+                let events = &mut EventContext {
+                    display_config: &display,
+                    app_ctx: events.app_ctx,
+                    daemon_config: &mut *events.daemon_config,
+                    eve_clients: &mut *events.eve_clients,
+                    session_state: &mut *events.session_state,
+                    cycle_state: &mut *events.cycle_state,
+                    sources: &mut *events.sources,
+                    group_drag_state: &mut *events.group_drag_state,
+                    status_tx: events.status_tx,
+                    font_renderer: events.font_renderer,
+                };
+                let eve = window(ctx, "EVE - Pilot", "eve");
+                let custom = window(ctx, "YouTube", "browser");
+                handle_event(events, create_event(ctx, eve)).unwrap();
+                handle_event(events, create_event(ctx, custom)).unwrap();
+                assert!(events.eve_clients.is_empty());
+                drain_messages(rx);
+
+                set_title(ctx, custom, "EVE - Impostor");
+                set_title(ctx, eve, "EVE - Other");
+                for source in [custom, eve] {
+                    handle_event(events, property_event(source, ctx.atoms.wm_name)).unwrap();
+                    handle_event(events, map_event(ctx, source)).unwrap();
+                }
+
+                assert_eq!(events.sources.eve_client_count(), 1);
+                let registry = &events.sources;
+                assert_eq!(
+                    registry.get(custom),
+                    Some(&TrackedSource::custom("YouTube"))
+                );
+                assert_eq!(registry.get(eve), Some(&TrackedSource::eve("Other")));
+                assert_eq!(registry.remembered_character(custom), None);
+                assert_eq!(registry.remembered_character(eve), Some("Other"));
+                assert!(
+                    !events
+                        .daemon_config
+                        .character_thumbnails
+                        .contains_key("Impostor")
+                );
+            });
+        });
+    }
+
+    /// Accept a source rename that the preview cannot follow: its window is gone, so the
+    /// geometry query fails after the registry has recorded the observation.
+    fn fail_preview_rename(
+        ctx: &AppContext<'_>,
+        events: &mut EventContext<'_, '_>,
+        source: Window,
+        title: &str,
+    ) {
+        let preview = events.eve_clients[&source].window();
+        ctx.conn.destroy_window(preview).unwrap().check().unwrap();
+        set_title(ctx, source, title);
+        assert!(handle_event(events, property_event(source, ctx.atoms.wm_name)).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn failed_preview_rename_leaves_registry_on_the_source_observation() {
+        // Follow-ups: back to the preview's name, a non-EVE title then remap, and logout.
+        for follow_up in ["EVE - Alice", "Not EVE", "EVE"] {
+            with_x11(|ctx| {
+                with_sources(ctx, |events, _| {
+                    let eve = window(ctx, "EVE - Alice", "eve");
+                    handle_event(events, create_event(ctx, eve)).unwrap();
+
+                    fail_preview_rename(ctx, events, eve, "EVE - Bob");
+                    assert_eq!(events.sources.get(eve), Some(&TrackedSource::eve("Bob")));
+                    assert_eq!(events.eve_clients[&eve].character_name, "Alice");
+                    assert_eq!(
+                        events.eve_clients[&eve].remembered_character_name(),
+                        Some("Bob")
+                    );
+
+                    set_title(ctx, eve, follow_up);
+                    let observed = handle_event(events, property_event(eve, ctx.atoms.wm_name));
+                    let expected = match follow_up {
+                        // The preview already shows Alice: record it without touching input.
+                        "EVE - Alice" => {
+                            observed.unwrap();
+                            TrackedSource::eve("Alice")
+                        }
+                        // No EVE observation: refreshing from the lagging preview must not
+                        // roll the registry back. The gone preview may fail to refresh.
+                        "Not EVE" => {
+                            observed.unwrap();
+                            let _ = handle_event(events, map_event(ctx, eve));
+                            TrackedSource::eve("Bob")
+                        }
+                        // Logout remembers the last observed character, not the preview's.
+                        _ => {
+                            assert!(observed.is_err());
+                            TrackedSource::logged_out_after("Bob")
+                        }
+                    };
+                    assert_eq!(events.sources.get(eve), Some(&expected), "{follow_up}");
+                    if follow_up == "EVE" {
+                        // The logged-out preview's skip state uses this identity.
+                        assert_eq!(
+                            events.sources.effective_identity(eve),
+                            Some(SourceIdentity::eve("Bob"))
+                        );
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn failed_preview_rename_still_refreshes_a_remapped_source() {
+        with_x11(|ctx| {
+            with_sources(ctx, |events, _| {
+                let eve = window(ctx, "EVE - Alice", "eve");
+                handle_event(events, create_event(ctx, eve)).unwrap();
+                // Model real minimization, then a swap the preview cannot follow.
+                ctx.conn.unmap_window(eve).unwrap().check().unwrap();
+                events
+                    .eve_clients
+                    .get_mut(&eve)
+                    .unwrap()
+                    .minimized(events.display_config, events.font_renderer)
+                    .unwrap();
+                fail_preview_rename(ctx, events, eve, "EVE - Bob");
+
+                // Restoring retries the rename, which fails again, yet the refresh must still
+                // leave minimized rendering. The gone preview may fail to repaint.
+                ctx.conn.map_window(eve).unwrap().check().unwrap();
+                let _ = handle_event(events, map_event(ctx, eve));
+                assert!(!events.eve_clients[&eve].state.is_minimized());
+                assert_eq!(events.eve_clients[&eve].character_name, "Alice");
+                assert_eq!(events.sources.get(eve), Some(&TrackedSource::eve("Bob")));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn rejected_identity_never_reaches_the_preview() {
+        with_x11(|ctx| {
+            with_sources(ctx, |events, _| {
+                let custom = window(ctx, "YouTube", "browser");
+                handle_event(events, create_event(ctx, custom)).unwrap();
+                assert!(events.eve_clients.contains_key(&custom));
+
+                // An identity that contradicts the admission must not refresh the preview
+                // as EVE, which would save EVE settings under the custom alias.
+                crate::daemon::handlers::window::process_detected_window(
+                    events,
+                    custom,
+                    super::WindowIdentity::new_eve("Impostor".into()),
+                )
+                .unwrap();
+                assert_eq!(
+                    events.sources.get(custom),
+                    Some(&TrackedSource::custom("YouTube"))
+                );
+                assert!(events.daemon_config.character_thumbnails.is_empty());
+            });
+        });
+    }
+
+    // Frame offsets: Xvfb renders through fb, which applies a window's offset inside its
+    // backing pixmap correctly, so these check the offset math and rebinds, not the glamor bug.
+    // Each step paints new colors and checks the damage-driven repaint, so a stale image fails.
+    const RED: u32 = 0xFF0000;
+    const GREEN: u32 = 0x00FF00;
+    const BLUE: u32 = 0x0000FF;
+    const YELLOW: u32 = 0xFFFF00;
+    const CYAN: u32 = 0x00FFFF;
+    const MAGENTA: u32 = 0xFF00FF;
+    const WHITE: u32 = 0xFFFFFF;
+    const TITLE_BAR: i16 = 32;
+
+    /// A 500x280 custom source and the child window that covers its top half.
+    struct Halves {
+        src: Window,
+        top: Window,
+    }
+
+    fn with_frame_fixture(test: impl FnOnce(&mut EventContext<'_, '_>)) {
+        with_frame_fixture_at(Profile::default().thumbnail_opacity, test);
+    }
+
+    /// Like [`with_frame_fixture`], with previews at `opacity` percent.
+    fn with_frame_fixture_at(opacity: u8, test: impl FnOnce(&mut EventContext<'_, '_>)) {
+        with_x11(|ctx| {
+            // Negotiated DAMAGE keeps its requests valid, so every async error is the test's.
+            ctx.conn
+                .damage_query_version(1, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            with_sources_at(ctx, opacity, |events, _| test(events));
+        });
+    }
+
+    fn halves_source(ctx: &AppContext<'_>) -> Halves {
+        let halves = Halves {
+            src: ctx.conn.generate_id().unwrap(),
+            top: ctx.conn.generate_id().unwrap(),
+        };
+        for (window, parent, height) in [
+            (halves.src, ctx.screen.root, 280),
+            (halves.top, halves.src, 140),
+        ] {
+            ctx.conn
+                .create_window(
+                    ctx.screen.root_depth,
+                    window,
+                    parent,
+                    0,
+                    0,
+                    500,
+                    height,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    ctx.screen.root_visual,
+                    &CreateWindowAux::new().background_pixel(WHITE),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        set_title(ctx, halves.src, "YouTube");
+        ctx.conn
+            .change_property8(
+                PropMode::REPLACE,
+                halves.src,
+                ctx.atoms.wm_class,
+                AtomEnum::STRING,
+                b"instance\0browser\0",
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        ctx.conn.map_window(halves.top).unwrap().check().unwrap();
+        ctx.conn.map_window(halves.src).unwrap().check().unwrap();
+        halves
+    }
+
+    /// Repaints both halves; clearing the source's own area reports damage on it.
+    fn paint(ctx: &AppContext<'_>, halves: &Halves, top: u32, bottom: u32) {
+        for (window, color) in [(halves.top, top), (halves.src, bottom)] {
+            ctx.conn
+                .change_window_attributes(
+                    window,
+                    &ChangeWindowAttributesAux::new().background_pixel(color),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            ctx.conn
+                .clear_area(false, window, 0, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    }
+
+    /// Creates and maps a red window. A depth unlike the parent's needs its own colormap and
+    /// border, so both are always given.
+    fn create_red_window(
+        ctx: &AppContext<'_>,
+        window: Window,
+        parent: Window,
+        (x, y, width, height): (i16, i16, u16, u16),
+        argb: bool,
+    ) {
+        let (depth, visual, colormap, background) = if argb {
+            let visual = ctx
+                .screen
+                .allowed_depths
+                .iter()
+                .find(|depth| depth.depth == 32)
+                .and_then(|depth| depth.visuals.first())
+                .expect("the X server should offer a 32-bit visual")
+                .visual_id;
+            let colormap = ctx.conn.generate_id().unwrap();
+            ctx.conn
+                .create_colormap(ColormapAlloc::NONE, colormap, ctx.screen.root, visual)
+                .unwrap()
+                .check()
+                .unwrap();
+            (32, visual, colormap, 0xFF00_0000 | RED)
+        } else {
+            let screen = ctx.screen;
+            (
+                screen.root_depth,
+                screen.root_visual,
+                screen.default_colormap,
+                RED,
+            )
+        };
+        ctx.conn
+            .create_window(
+                depth,
+                window,
+                parent,
+                x,
+                y,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                visual,
+                &CreateWindowAux::new()
+                    .colormap(colormap)
+                    .border_pixel(0)
+                    .background_pixel(background),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        ctx.conn.map_window(window).unwrap().check().unwrap();
+    }
+
+    /// Creates a WM-style frame at the origin with a red title bar above the source.
+    fn create_frame(ctx: &AppContext<'_>, frame: Window, argb: bool) {
+        let size = (0, 0, 500, 280 + TITLE_BAR as u16);
+        create_red_window(ctx, frame, ctx.screen.root, size, argb);
+    }
+
+    fn test_frame(ctx: &AppContext<'_>, argb: bool) -> Window {
+        let frame = ctx.conn.generate_id().unwrap();
+        create_frame(ctx, frame, argb);
+        frame
+    }
+
+    fn reparent(ctx: &AppContext<'_>, window: Window, parent: Window, y: i16) {
+        ctx.conn
+            .reparent_window(window, parent, 0, y)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    fn sync(ctx: &AppContext<'_>) {
+        ctx.conn.get_input_focus().unwrap().reply().unwrap();
+    }
+
+    fn dispatch_all(
+        events: &mut EventContext<'_, '_>,
+        queued: impl IntoIterator<Item = Event>,
+    ) -> Vec<x11rb::x11_utils::X11Error> {
+        let mut errors = Vec::new();
+        for event in queued {
+            if let Event::Error(error) = &event {
+                errors.push(error.clone());
+            }
+            handle_event(events, event).unwrap();
+        }
+        errors
+    }
+
+    fn take_queued(ctx: &AppContext<'_>) -> Vec<Event> {
+        sync(ctx);
+        let mut queued = Vec::new();
+        while let Some(event) = ctx.conn.poll_for_event().unwrap() {
+            queued.push(event);
+            assert!(queued.len() < 1024, "frame fixture events did not quiesce");
+        }
+        queued
+    }
+
+    /// Dispatches queued events like the main loop and returns the async errors among them.
+    fn pump(events: &mut EventContext<'_, '_>) -> Vec<x11rb::x11_utils::X11Error> {
+        let mut errors = Vec::new();
+        loop {
+            let queued = take_queued(events.app_ctx);
+            if queued.is_empty() {
+                return errors;
+            }
+            errors.extend(dispatch_all(events, queued));
+        }
+    }
+
+    /// Like `pump`, but dispatches queued damage ahead of the reparent events queued before it,
+    /// as when the daemon reads damage from before a WM unframed the source. `after_damage`
+    /// runs before the rest, whose MapNotify refreshes the preview after the rebind.
+    fn pump_damage_first(
+        events: &mut EventContext<'_, '_>,
+        after_damage: impl FnOnce(&EventContext<'_, '_>),
+    ) -> Vec<x11rb::x11_utils::X11Error> {
+        let (damage, rest): (Vec<_>, Vec<_>) = take_queued(events.app_ctx)
+            .into_iter()
+            .partition(|event| matches!(event, Event::DamageNotify(_)));
+        assert!(!damage.is_empty(), "the fixture should have queued damage");
+        let mut errors = dispatch_all(events, damage);
+        sync(events.app_ctx);
+        after_damage(events);
+        errors.extend(dispatch_all(events, rest));
+        errors.extend(pump(events));
+        errors
+    }
+
+    /// Detects the source and moves its 250x140 preview clear of the fixture windows.
+    fn detect_halves(events: &mut EventContext<'_, '_>, halves: &Halves) {
+        handle_event(events, create_event(events.app_ctx, halves.src)).unwrap();
+        let thumbnail = events.eve_clients.get_mut(&halves.src).unwrap();
+        assert_eq!(
+            (thumbnail.dimensions.width, thumbnail.dimensions.height),
+            (250, 140)
+        );
+        thumbnail.reposition(700, 0).unwrap();
+    }
+
+    /// The preview scales the 500x280 source by exactly 2, so row 8 reads source row 17 (red
+    /// if the title bar offset is lost) and row 131 reads row 263 (black past the frame if the
+    /// offset is applied twice). Column 240 stays clear of the name text.
+    fn preview_halves(events: &EventContext<'_, '_>, src: Window) -> (u32, u32) {
+        (
+            preview_pixel(events, src, 240, 8),
+            preview_pixel(events, src, 240, 131),
+        )
+    }
+
+    /// Paints new colors and checks that the damage-driven repaint shows them.
+    fn assert_repainted(
+        events: &mut EventContext<'_, '_>,
+        halves: &Halves,
+        colors: (u32, u32),
+        case: &str,
+    ) -> Vec<x11rb::x11_utils::X11Error> {
+        paint(events.app_ctx, halves, colors.0, colors.1);
+        let errors = pump(events);
+        assert_eq!(preview_halves(events, halves.src), colors, "{case}");
+        errors
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn framed_source_preview_reads_through_its_same_depth_frame() {
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            assert_eq!(events.eve_clients[&halves.src].parent(), Some(frame));
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), frame);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+            errors.extend(assert_repainted(events, &halves, (YELLOW, CYAN), "repaint"));
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn source_in_an_argb_frame_is_read_directly() {
+        // A 24-bit client in a 32-bit frame (KWin) has its own pixmap, so the preview reads the
+        // client directly. A painted sibling stacked over the client inside the frame must not show.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, true);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            let sibling = ctx.conn.generate_id().unwrap();
+            ctx.conn
+                .create_window(
+                    ctx.screen.root_depth,
+                    sibling,
+                    frame,
+                    400,
+                    TITLE_BAR,
+                    100,
+                    280,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    ctx.screen.root_visual,
+                    // A depth unlike the frame's needs its own colormap and border.
+                    &CreateWindowAux::new()
+                        .background_pixel(MAGENTA)
+                        .border_pixel(0)
+                        .colormap(ctx.screen.default_colormap),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            ctx.conn.map_window(sibling).unwrap().check().unwrap();
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            assert_eq!(events.eve_clients[&halves.src].parent(), Some(frame));
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), halves.src);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (BLUE, GREEN),
+                "ARGB frame",
+            ));
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn preview_follows_source_reparents() {
+        for opacity in [75, 100] {
+            preview_follows_source_reparents_at(opacity);
+        }
+    }
+
+    fn preview_follows_source_reparents_at(opacity: u8) {
+        with_frame_fixture_at(opacity, |events| {
+            let ctx = events.app_ctx;
+            let halves = halves_source(ctx);
+            let src = halves.src;
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            assert_eq!(events.eve_clients[&src].capture_window(), src);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "unframed"));
+
+            let frame = test_frame(ctx, false);
+            reparent(ctx, src, frame, TITLE_BAR);
+            errors.extend(pump(events));
+            assert_eq!(events.eve_clients[&src].parent(), Some(frame));
+            assert_eq!(events.eve_clients[&src].capture_window(), frame);
+            errors.extend(assert_repainted(events, &halves, (YELLOW, CYAN), "framed"));
+
+            let argb_frame = test_frame(ctx, true);
+            reparent(ctx, src, argb_frame, TITLE_BAR);
+            errors.extend(pump(events));
+            assert_eq!(events.eve_clients[&src].parent(), Some(argb_frame));
+            assert_eq!(events.eve_clients[&src].capture_window(), src);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (GREEN, BLUE),
+                "ARGB frame swap",
+            ));
+
+            let second_frame = test_frame(ctx, false);
+            reparent(ctx, src, second_frame, TITLE_BAR);
+            errors.extend(pump(events));
+            assert_eq!(events.eve_clients[&src].capture_window(), second_frame);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (CYAN, YELLOW),
+                "frame swap",
+            ));
+
+            reparent(ctx, src, ctx.screen.root, 0);
+            errors.extend(pump(events));
+            assert_eq!(events.eve_clients[&src].parent(), None);
+            assert_eq!(events.eve_clients[&src].capture_window(), src);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (BLUE, GREEN),
+                "unframed again",
+            ));
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn destroyed_frame_does_not_drop_the_source() {
+        // The WM unframes the source and destroys the frame, and the daemon reads damage from
+        // before the ReparentNotify. The capture's BadWindow names the frame, not the source.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+            assert!(errors.is_empty(), "{errors:?}");
+
+            reparent(ctx, halves.src, ctx.screen.root, 0);
+            ctx.conn.destroy_window(frame).unwrap().check().unwrap();
+            paint(ctx, &halves, YELLOW, CYAN);
+            let errors = pump_damage_first(events, |events| {
+                assert!(events.sources.contains(halves.src));
+                assert!(events.eve_clients.contains_key(&halves.src));
+                assert_eq!(events.eve_clients[&halves.src].capture_window(), frame);
+            });
+            assert!(events.sources.contains(halves.src));
+            assert!(events.eve_clients.contains_key(&halves.src));
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), halves.src);
+            // The picture the server freed with the frame is freed again without an error.
+            assert!(errors.is_empty(), "{errors:?}");
+            let errors = assert_repainted(events, &halves, (GREEN, BLUE), "after the rebind");
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn unmapped_stale_frame_is_not_read() {
+        // After unframing, the old frame can be unmapped but alive when damage from before the
+        // ReparentNotify is read. Composites from unmapped windows are what the map-state
+        // guard prevents, so the capture must skip and keep the previous image.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+
+            reparent(ctx, halves.src, ctx.screen.root, 0);
+            ctx.conn.unmap_window(frame).unwrap().check().unwrap();
+            paint(ctx, &halves, YELLOW, CYAN);
+            errors.extend(pump_damage_first(events, |events| {
+                assert_eq!(
+                    preview_halves(events, halves.src),
+                    (BLUE, GREEN),
+                    "the stale capture must be skipped"
+                );
+            }));
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), halves.src);
+            errors.extend(assert_repainted(
+                events,
+                &halves,
+                (GREEN, BLUE),
+                "after the rebind",
+            ));
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn frame_recreated_with_the_same_id_rebinds() {
+        // The WM destroys the frame and creates a new one with the same ID before the daemon
+        // reads either ReparentNotify. The old picture died with the old frame.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+            assert!(errors.is_empty(), "{errors:?}");
+
+            reparent(ctx, halves.src, ctx.screen.root, 0);
+            ctx.conn.destroy_window(frame).unwrap().check().unwrap();
+            create_frame(ctx, frame, false);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            let errors = pump(events);
+            assert_eq!(events.eve_clients[&halves.src].capture_window(), frame);
+            assert!(errors.is_empty(), "{errors:?}");
+            let errors = assert_repainted(events, &halves, (YELLOW, CYAN), "after the new frame");
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn nested_frames_read_through_the_window_that_owns_the_pixmap() {
+        // A frame holding a wrapper holding the client, offset on both axes, as KWin X11
+        // frames and wraps clients. A same-depth wrapper shares the frame's pixmap, so the
+        // preview reads the frame; a 24-bit wrapper in a 32-bit frame has its own pixmap.
+        for argb in [false, true] {
+            with_frame_fixture(|events| {
+                let ctx = events.app_ctx;
+                let frame = ctx.conn.generate_id().unwrap();
+                let wrapper = ctx.conn.generate_id().unwrap();
+                create_red_window(ctx, frame, ctx.screen.root, (0, 0, 600, 400), argb);
+                create_red_window(ctx, wrapper, frame, (40, TITLE_BAR, 540, 340), false);
+                let halves = halves_source(ctx);
+                ctx.conn
+                    .reparent_window(halves.src, wrapper, 8, 4)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                detect_halves(events, &halves);
+                let mut errors = pump(events);
+                let thumbnail = &events.eve_clients[&halves.src];
+                assert_eq!(thumbnail.parent(), Some(wrapper));
+                let expected = if argb { wrapper } else { frame };
+                assert_eq!(thumbnail.capture_window(), expected, "argb={argb}");
+                let case = format!("nested, argb={argb}");
+                errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), &case));
+                // Column 12 reads source column 25, which is the frame's red at x = 25 if the
+                // x offset is lost. Column 240 and row 131 hit the wrapper's red if doubled.
+                assert_eq!(preview_pixel(events, halves.src, 12, 131), GREEN, "{case}");
+                assert!(errors.is_empty(), "{errors:?}");
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+    fn one_pixel_frame_is_not_read() {
+        // A 1×1 frame can hold a viewable source, and the frame is the drawable read, so the
+        // size guard must apply to it as well. The preview keeps its last image.
+        with_frame_fixture(|events| {
+            let ctx = events.app_ctx;
+            let frame = test_frame(ctx, false);
+            let halves = halves_source(ctx);
+            reparent(ctx, halves.src, frame, TITLE_BAR);
+            detect_halves(events, &halves);
+            let mut errors = pump(events);
+            errors.extend(assert_repainted(events, &halves, (BLUE, GREEN), "framed"));
+
+            ctx.conn
+                .configure_window(frame, &ConfigureWindowAux::new().width(1).height(1))
+                .unwrap()
+                .check()
+                .unwrap();
+            paint(ctx, &halves, YELLOW, CYAN);
+            errors.extend(pump(events));
+            let attrs = ctx
+                .conn
+                .get_window_attributes(halves.src)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(attrs.map_state, MapState::VIEWABLE);
+            let (display, font) = (events.display_config, events.font_renderer);
+            events
+                .eve_clients
+                .get_mut(&halves.src)
+                .unwrap()
+                .update(display, font)
+                .unwrap();
+            assert_eq!(
+                preview_halves(events, halves.src),
+                (BLUE, GREEN),
+                "the 1×1 frame must not be read"
+            );
+            assert!(errors.is_empty(), "{errors:?}");
         });
     }
 }

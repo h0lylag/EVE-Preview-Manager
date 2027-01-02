@@ -4,8 +4,8 @@ use crate::common::constants::manager_ui::*;
 use crate::config::backup::BackupManager;
 use crate::config::profile::{GlobalSettings, LoggedOutUnidentifiedCycleMode, Profile};
 
-use chrono::{DateTime, Local};
 use eframe::egui;
+use jiff::ZonedDateTime;
 
 #[derive(PartialEq)]
 pub enum BehaviorSettingsAction {
@@ -42,12 +42,11 @@ impl BehaviorSettingsState {
                 self.backup_list = backups
                     .into_iter()
                     .map(|b| {
-                        let datetime: DateTime<Local> = b.timestamp.into();
-                        let display = format!(
-                            "{} ({})",
-                            datetime.format("%Y-%m-%d %H:%M:%S"),
-                            if b.is_manual { "Manual" } else { "Auto" }
-                        );
+                        let kind = if b.is_manual { "Manual" } else { "Auto" };
+                        let display = match ZonedDateTime::try_from(b.timestamp) {
+                            Ok(time) => format!("{} ({kind})", time.strftime("%Y-%m-%d %H:%M:%S")),
+                            Err(_) => format!("{} ({kind})", b.filename),
+                        };
                         (b.filename, display)
                     })
                     .collect();
@@ -164,6 +163,22 @@ fn behavior_settings(
         &mut profile.thumbnail_hide_not_focused,
         "Hide thumbnails when EVE loses focus",
         "When enabled, thumbnails disappear when no EVE window is focused",
+        action,
+    );
+
+    setting_row(
+        ui,
+        &mut profile.thumbnail_hide_when_single_client,
+        "Hide preview when only one EVE client is running",
+        "Hide the EVE preview while only one EVE client is running. Minimized and logged-out clients still count. Custom sources are unaffected.",
+        action,
+    );
+
+    setting_row(
+        ui,
+        &mut profile.thumbnail_hide_active,
+        "Hide preview of the active window",
+        "Hide the preview of the focused EVE client or custom source. Other hiding settings still apply.",
         action,
     );
 

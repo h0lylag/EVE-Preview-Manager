@@ -151,7 +151,7 @@ impl SourcesTab {
                                 .show(ui, |ui| {
                                     // Alias
                                     ui.label("Display Name:");
-                                    let id = egui::Id::new(("source_alias", &profile.profile_name, idx, &rule.alias));
+                                    let id = egui::Id::unique(("source_alias", &profile.profile_name, idx, &rule.alias));
                                     if let Some(alias_text) = edit_source_alias(ui, id, &rule.alias) {
                                         pending_alias_rename = Some((idx, alias_text));
                                     }
@@ -613,7 +613,7 @@ impl SourcesTab {
                 }
 
                 if let Some((idx, alias)) = pending_alias_rename {
-                    let id = egui::Id::new(("source_alias", &profile.profile_name, idx, &profile.custom_windows[idx].alias));
+                    let id = egui::Id::unique(("source_alias", &profile.profile_name, idx, &profile.custom_windows[idx].alias));
                     match profile.rename_custom_source_alias(idx, &alias) {
                         Ok(alias_changed) => {
                             ui.data_mut(|data| data.remove::<String>(id));
@@ -871,7 +871,7 @@ mod tests {
         profile.cycle_groups[0].cycle_list = vec![CycleSlot::Source("Browser".to_string())];
         tab.expanded_rows.insert(0);
         let mut hotkeys = HotkeySettingsState::new();
-        let id = egui::Id::new(("source_alias", &profile.profile_name, 0_usize, "Browser"));
+        let id = egui::Id::unique(("source_alias", &profile.profile_name, 0_usize, "Browser"));
         let mut frame = |events| {
             let input = RawInput {
                 events,
