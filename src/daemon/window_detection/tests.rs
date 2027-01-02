@@ -3963,6 +3963,108 @@ fn cancelling_a_drag_that_became_a_group_drag_undoes_all_of_it() {
     });
 }
 
+/// Two previews where a drag moves them only on release, as on xwayland-satellite.
+fn with_moves_on_release(
+    b_x: i16,
+    test: impl FnOnce(&mut EventContext<'_, '_>, &IpcReceiver<DaemonMessage>, [Window; 2], Window),
+) {
+    with_x11(|ctx| {
+        watch_root_structure(ctx);
+        let mut config = hiding_config(false, true);
+        config.profile.thumbnail_snap_threshold = 10;
+        with_config(ctx, config, |events, rx| {
+            events.session_state.preview_parent = Some(Default::default());
+            let sources = ["EVE - A", "EVE - B"].map(|title| window(ctx, title, "eve"));
+            focus_window(events, window(ctx, "Outside", "untracked"));
+            for (source, x) in sources.into_iter().zip([100, b_x]) {
+                handle_event(events, create_event(ctx, source)).unwrap();
+                let preview = events.eve_clients.get_mut(&source).unwrap();
+                preview.reposition(x, 100).unwrap();
+            }
+            let preview = events.eve_clients[&sources[0]].window();
+            drain_messages(rx);
+            let press = pointer_event(preview, 3, true, KeyButMask::default());
+            handle_event(events, press).unwrap();
+            test(events, rx, sources, preview);
+        });
+    });
+}
+
+/// A button event of a drag from (110, 110), at another place on the screen.
+fn pointer_event_at(preview: Window, button: u8, press: bool, at: (i16, i16)) -> Event {
+    let held = if press {
+        KeyButMask::BUTTON3
+    } else {
+        KeyButMask::BUTTON1 | KeyButMask::BUTTON3
+    };
+    let mut event = pointer_event(preview, button, press, held);
+    match &mut event {
+        Event::ButtonPress(event) | Event::ButtonRelease(event) => {
+            (event.root_x, event.root_y) = at;
+        }
+        _ => unreachable!(),
+    }
+    event
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn a_drag_that_moves_on_release_keeps_its_movement_when_it_becomes_a_group_drag() {
+    for released_first in [1, 3] {
+        for moved in [0, 40, -200] {
+            with_moves_on_release(500, |events, rx, sources, preview| {
+                handle_event(events, drag_motion(preview, KeyButMask::BUTTON3)).unwrap();
+                handle_event(events, pointer_event_at(preview, 1, true, (310, 330))).unwrap();
+                assert_eq!(positions(events, sources), [(100, 100), (500, 100)]);
+                for button in [released_first, 4 - released_first] {
+                    let release = pointer_event_at(preview, button, false, (310 + moved, 330));
+                    handle_event(events, release).unwrap();
+                }
+                let after = [(300 + moved, 320), (500 + moved, 100)];
+                assert_eq!(positions(events, sources), after, "{released_first} first");
+                let updates = published_updates(rx);
+                assert_eq!(updates.len(), if moved == 0 { 1 } else { 2 });
+                assert!(activation_requests(events.app_ctx).is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn cancelling_a_group_drag_that_moves_on_release_undoes_all_of_it() {
+    with_moves_on_release(500, |events, rx, sources, preview| {
+        handle_event(events, pointer_event_at(preview, 1, true, (310, 330))).unwrap();
+        // Focus hides the dragged preview, which ends the drag.
+        focus_window(events, sources[0]);
+        assert!(!events.group_drag_state.is_active());
+        for button in [1, 3] {
+            let release = pointer_event_at(preview, button, false, (350, 330));
+            handle_event(events, release).unwrap();
+        }
+        assert_eq!(positions(events, sources), [(100, 100), (500, 100)]);
+        assert!(published_updates(rx).is_empty());
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
+fn a_right_click_snaps_nothing_where_drags_move_on_release() {
+    // The gap to B is 5 pixels, within the snapping distance.
+    for (released_at, a) in [((110, 110), (100, 100)), ((109, 110), (105, 100))] {
+        with_moves_on_release(265, |events, rx, sources, preview| {
+            handle_event(events, pointer_event_at(preview, 3, false, released_at)).unwrap();
+            assert_eq!(positions(events, sources), [a, (265, 100)]);
+            assert!(!events.eve_clients[&sources[0]].input_state.dragging);
+            let saved: Vec<_> = published_updates(rx)
+                .iter()
+                .map(|update| update.position.as_tuple())
+                .collect();
+            assert!(saved.iter().all(|position| *position == a), "{saved:?}");
+        });
+    }
+}
+
 #[test]
 #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
 fn destroyed_preview_cannot_retarget_queued_press() {

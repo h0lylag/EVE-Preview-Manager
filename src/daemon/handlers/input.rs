@@ -67,11 +67,18 @@ fn dragging_window(ctx: &EventContext<'_, '_>) -> Option<Window> {
 }
 
 fn start_group_drag(ctx: &mut EventContext<'_, '_>, anchor: Window, pointer_start: Position) {
+    let moves_on_release = moves_on_release(ctx);
+    let snap_threshold = ctx.daemon_config.profile.thumbnail_snap_threshold;
     let members = ctx
         .eve_clients
         .iter_mut()
         .filter_map(|(&source_window, thumbnail)| {
-            let start_position = thumbnail.current_position;
+            // A drag that moves on release has not moved its preview yet.
+            let start_position = if moves_on_release && has_moved(thumbnail, pointer_start) {
+                dragged_position(thumbnail, pointer_start, snap_threshold)
+            } else {
+                thumbnail.current_position
+            };
             // Nothing has been saved of the drag that this one takes over.
             let settled_position = if thumbnail.input_state.dragging {
                 thumbnail.input_state.win_start
@@ -435,8 +442,12 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         return Ok(());
     };
 
-    if event.detail == mouse::BUTTON_RIGHT && moves_on_release(ctx) {
-        move_dragged_previews(ctx, Position::new(event.root_x, event.root_y))?;
+    let pointer = Position::new(event.root_x, event.root_y);
+    if event.detail == mouse::BUTTON_RIGHT
+        && moves_on_release(ctx)
+        && has_moved(&ctx.eve_clients[&clicked_key], pointer)
+    {
+        move_dragged_previews(ctx, pointer)?;
     }
 
     let mut clicked_src: Option<Window> = None;
@@ -486,6 +497,12 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
 /// twice, and the preview would run away from the pointer.
 fn moves_on_release(ctx: &EventContext<'_, '_>) -> bool {
     ctx.session_state.preview_parent.is_some()
+}
+
+/// Whether the pointer has left the place where the drag of `thumbnail` started. Without that
+/// it is a click, which must not snap the preview to another one.
+fn has_moved(thumbnail: &Thumbnail, pointer: Position) -> bool {
+    thumbnail.input_state.dragging && thumbnail.input_state.drag_start != pointer
 }
 
 /// Follow the pointer with the dragged previews.
@@ -551,70 +568,39 @@ fn move_dragged_previews(ctx: &mut EventContext<'_, '_>, pointer_now: Position) 
         .eve_clients
         .get_mut(&dragging_window)
         .context("Dragging window not found in clients map")?;
-    let snap_targets = thumbnail.input_state.snap_targets.clone();
+    let position = dragged_position(thumbnail, pointer_now, snap_threshold);
 
-    handle_drag_motion(
-        thumbnail,
-        pointer_now,
-        &snap_targets,
-        thumbnail.dimensions.width,
-        thumbnail.dimensions.height,
-        snap_threshold,
-    )
-    .with_context(|| {
-        format!(
-            "Failed to handle drag motion for '{}'",
-            thumbnail.character_name
-        )
-    })?;
-
-    Ok(())
-}
-
-/// Handle drag motion for a single thumbnail with snapping
-fn handle_drag_motion(
-    thumbnail: &mut Thumbnail,
-    pointer: Position,
-    snap_targets: &[Rect],
-    _config_width: u16,
-    _config_height: u16,
-    snap_threshold: u16,
-) -> Result<()> {
-    use tracing::trace;
-
-    if !thumbnail.input_state.dragging {
-        return Ok(());
-    }
-
-    let dx = pointer.x - thumbnail.input_state.drag_start.x;
-    let dy = pointer.y - thumbnail.input_state.drag_start.y;
-    let new_x = thumbnail.input_state.win_start.x + dx;
-    let new_y = thumbnail.input_state.win_start.y + dy;
-
-    let dragged_rect = Rect {
-        x: new_x,
-        y: new_y,
-        width: thumbnail.dimensions.width,
-        height: thumbnail.dimensions.height,
-    };
-
-    let Position {
-        x: final_x,
-        y: final_y,
-    } = snapping::find_snap_position(dragged_rect, snap_targets, snap_threshold)
-        .unwrap_or_else(|| Position::new(new_x, new_y));
-
-    trace!(
+    tracing::trace!(
         window = thumbnail.window(),
         from_x = thumbnail.input_state.win_start.x,
         from_y = thumbnail.input_state.win_start.y,
-        to_x = final_x,
-        to_y = final_y,
+        to_x = position.x,
+        to_y = position.y,
         "Dragging thumbnail to new position"
     );
 
     // Always reposition (let X11 handle no-op if position unchanged)
-    thumbnail.reposition(final_x, final_y)?;
+    thumbnail
+        .reposition(position.x, position.y)
+        .with_context(|| {
+            format!(
+                "Failed to handle drag motion for '{}'",
+                thumbnail.character_name
+            )
+        })
+}
 
-    Ok(())
+/// Where a single drag puts its preview for a pointer position, with snapping.
+fn dragged_position(thumbnail: &Thumbnail, pointer: Position, snap_threshold: u16) -> Position {
+    let drag = &thumbnail.input_state;
+    let x = drag.win_start.x + (pointer.x - drag.drag_start.x);
+    let y = drag.win_start.y + (pointer.y - drag.drag_start.y);
+    let dragged_rect = Rect {
+        x,
+        y,
+        width: thumbnail.dimensions.width,
+        height: thumbnail.dimensions.height,
+    };
+    snapping::find_snap_position(dragged_rect, &drag.snap_targets, snap_threshold)
+        .unwrap_or_else(|| Position::new(x, y))
 }

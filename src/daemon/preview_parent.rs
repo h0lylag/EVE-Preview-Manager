@@ -30,11 +30,11 @@ pub(super) struct PreviewParent {
     focused: Option<Window>,
     /// The source the pointer entered last.
     hovered: Option<Window>,
-    /// The source the previews are believed to belong to.
+    /// The source the previews are believed to belong to. None while they are unmapped.
     attached: Option<Window>,
     /// When to unmap the previews.
     due: Option<Instant>,
-    /// When to map them again.
+    /// When to map them again. Nothing else is due until then.
     map_at: Option<Instant>,
 }
 
@@ -62,11 +62,11 @@ impl PreviewParent {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        [self.due, self.map_at].into_iter().flatten().min()
+        self.map_at.or(self.due)
     }
 
     fn is_due(&self, now: Instant) -> bool {
-        self.due.is_some_and(|due| now >= due)
+        self.map_at.is_none() && self.due.is_some_and(|due| now >= due)
     }
 
     fn postpone(&mut self, now: Instant) {
@@ -75,12 +75,18 @@ impl PreviewParent {
 
     fn detached(&mut self, now: Instant) {
         self.due = None;
+        self.attached = None;
         self.map_at = Some(now + UNMAPPED);
     }
 
-    fn reattached(&mut self) {
+    fn reattached(&mut self, now: Instant) {
         self.map_at = None;
         self.attached = self.hovered.or(self.focused);
+        // The focus may have moved on meanwhile, to a client the pointer has yet to reach.
+        self.due = self
+            .due
+            .filter(|_| self.attached != self.focused)
+            .map(|_| now + POINTER_GRACE);
     }
 }
 
@@ -90,7 +96,7 @@ pub(super) fn follow_focus(ctx: &mut EventContext<'_, '_>, now: Instant) {
         return;
     };
     if parent.map_at.is_some_and(|map_at| now >= map_at) {
-        parent.reattached();
+        parent.reattached(now);
         debug!(?parent, "Mapping the previews again to follow the focus");
         // Popups stack in the order they are mapped; keep to the one the previews were made in.
         let mut previews: Vec<_> = ctx.eve_clients.values().collect();
@@ -114,12 +120,13 @@ pub(super) fn follow_focus(ctx: &mut EventContext<'_, '_>, now: Instant) {
         parent.postpone(now);
         return;
     }
-    parent.detached(now);
     for thumbnail in ctx.eve_clients.values() {
         if let Err(error) = thumbnail.detach() {
             warn!(character = %thumbnail.character_name, %error, "Failed to unmap a preview");
         }
     }
+    // Each unmap waits for the X server, and the last preview needs the whole gap as well.
+    parent.detached(now.max(Instant::now()));
 }
 
 #[cfg(test)]
@@ -135,7 +142,7 @@ mod tests {
         parent.focus(A, now);
         assert!(parent.is_due(now));
         parent.detached(now);
-        parent.reattached();
+        parent.reattached(now);
         assert_eq!(parent.attached, Some(A));
         parent
     }
@@ -150,7 +157,7 @@ mod tests {
         parent.pointer_entered(B, now);
         assert!(parent.is_due(now));
         parent.detached(now);
-        parent.reattached();
+        parent.reattached(now);
         assert_eq!(parent.deadline(), None);
 
         parent.focus(B, now);
@@ -166,7 +173,7 @@ mod tests {
         parent.focus(B, now);
         assert!(parent.is_due(now + POINTER_GRACE));
         parent.detached(now);
-        parent.reattached();
+        parent.reattached(now);
         assert_eq!(parent.attached, Some(A), "the pointer decides");
 
         parent.pointer_entered(B, now);
@@ -195,7 +202,23 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_while_the_previews_are_unmapped_still_maps_them() {
+    fn a_pointer_that_arrives_while_the_previews_are_unmapped_does_not_unmap_them_again() {
+        let now = Instant::now();
+        let mut parent = attached_to_a(now);
+
+        parent.focus(B, now);
+        let due = now + POINTER_GRACE;
+        parent.detached(due);
+        parent.pointer_entered(B, due + UNMAPPED / 2);
+        assert_eq!(parent.deadline(), Some(due + UNMAPPED));
+        assert!(!parent.is_due(due + UNMAPPED));
+        parent.reattached(due + UNMAPPED);
+        assert_eq!(parent.attached, Some(B));
+        assert_eq!(parent.deadline(), None);
+    }
+
+    #[test]
+    fn a_switch_back_while_the_previews_are_unmapped_moves_them_back() {
         let now = Instant::now();
         let mut parent = attached_to_a(now);
 
@@ -204,9 +227,11 @@ mod tests {
         parent.detached(now);
         parent.focus(A, now);
         assert_eq!(parent.deadline(), Some(now + UNMAPPED));
-        parent.reattached();
+        let mapped = now + UNMAPPED;
+        parent.reattached(mapped);
         assert_eq!(parent.attached, Some(B), "the pointer is still there");
-        parent.pointer_entered(A, now);
-        assert!(parent.is_due(now));
+        assert_eq!(parent.deadline(), Some(mapped + POINTER_GRACE));
+        parent.pointer_entered(A, mapped);
+        assert!(parent.is_due(mapped));
     }
 }
