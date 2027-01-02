@@ -637,9 +637,10 @@ impl<'a> OverlayRenderer<'a> {
         config: &DisplayConfig,
         identity: OverlayIdentity<'_>,
         dimensions: Dimensions,
+        skipped: bool,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
-        self.draw_border(config, identity, dimensions, false, false, font_renderer)
+        self.draw_border(config, identity, dimensions, false, skipped, font_renderer)
             .context(format!(
                 "Failed to clear border for minimized window '{}'",
                 identity.style

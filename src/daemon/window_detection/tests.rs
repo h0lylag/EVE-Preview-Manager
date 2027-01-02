@@ -918,7 +918,7 @@ fn damage_unavailable_live_does_not_accumulate_overlay() {
                     .update(&display, events.font_renderer)
                     .unwrap();
             }
-            let thumbnail = &events.eve_clients[&src];
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
             assert!(
                 preview_image(events.app_ctx, thumbnail) == before,
                 "opacity={opacity} unmapped={unmapped}: full updates must not accumulate alpha"
@@ -1189,7 +1189,7 @@ fn identity_changes_preserve_focus_and_current_skip_style() {
                 .toggle_skip(&SourceIdentity::eve("Alice"));
             focus_window(events, src);
             swap_character(ctx, events, src, "Bob");
-            let thumbnail = &events.eve_clients[&src];
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
             assert!(thumbnail.state.is_focused());
             let actual = preview_image(ctx, thumbnail);
             thumbnail
@@ -1206,7 +1206,7 @@ fn identity_changes_preserve_focus_and_current_skip_style() {
                 .unwrap();
             set_title(ctx, src, crate::common::constants::eve::LOGGED_OUT_TITLE);
             handle_event(events, property_event(src, ctx.atoms.wm_name)).unwrap();
-            let thumbnail = &events.eve_clients[&src];
+            let thumbnail = events.eve_clients.get_mut(&src).unwrap();
             assert!(thumbnail.live_character_name().is_empty());
             assert_eq!(thumbnail.effective_character_name(), "Bob");
             assert!(thumbnail.state.is_focused());
@@ -1305,11 +1305,12 @@ fn check_character_resize(mode: crate::common::types::PreviewMode, minimized: bo
                     PreviewMode::Live => 0x0000FF,
                     PreviewMode::Static { .. } => 0x00FFFF,
                 };
-                let marked = marked && !minimized;
+                // A minimized preview shows the skip mark, but no border.
+                let bordered = marked && !minimized;
                 assert_eq!(pixel(w / 2, h / 4), base, "{case}: interior");
                 assert_eq!(
-                    pixel(1, 1),
-                    if marked { 0x00FF00 } else { base },
+                    pixel(w / 2, 1),
+                    if bordered { 0x00FF00 } else { base },
                     "{case}: border"
                 );
                 assert_eq!(
@@ -1327,7 +1328,12 @@ fn check_character_resize(mode: crate::common::types::PreviewMode, minimized: bo
 
                 // The whole frame matches an explicit repaint at the new size.
                 thumbnail
-                    .border(events.display_config, marked, marked, events.font_renderer)
+                    .border(
+                        events.display_config,
+                        bordered,
+                        marked,
+                        events.font_renderer,
+                    )
                     .unwrap();
                 assert!(preview_image(ctx, thumbnail) == image, "{case}: repaint");
 
@@ -1897,7 +1903,10 @@ fn translucent_border_and_label_share_the_preview_alpha() {
         follow_compositor(events, true);
         draw_damage(drawer, src, gc, &[0x00FF00]);
         let display = events.display_config.clone();
-        events.eve_clients[&src]
+        events
+            .eve_clients
+            .get_mut(&src)
+            .unwrap()
             .border(&display, true, false, events.font_renderer)
             .unwrap();
         // The overlay is drawn before the alpha is applied, so border and label fade with

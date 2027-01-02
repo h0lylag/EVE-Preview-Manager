@@ -1210,11 +1210,17 @@ impl<'a> ThumbnailRenderer<'a> {
         identity: OverlayIdentity<'_>,
         dimensions: Dimensions,
         background: HexColor,
+        skipped: bool,
         font_renderer: &FontRenderer,
     ) -> Result<()> {
         self.overlay_changed.set(true);
-        self.overlay
-            .draw_minimized(display_config, identity, dimensions, font_renderer)?;
+        self.overlay.draw_minimized(
+            display_config,
+            identity,
+            dimensions,
+            skipped,
+            font_renderer,
+        )?;
 
         // Explicitly replace the background using fill_static.
         // We cannot use self.update() here because it calls capture(), which correctly skips
