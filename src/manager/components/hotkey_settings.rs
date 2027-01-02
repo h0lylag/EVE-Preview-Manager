@@ -2,7 +2,7 @@
 
 use crate::common::constants::manager_ui::*;
 use crate::config::HotkeyBackendType;
-use crate::config::profile::Profile;
+use crate::config::profile::{PreviewClick, Profile};
 use crate::manager::key_capture::{self, CaptureResult, CaptureState};
 use eframe::egui;
 use std::sync::mpsc::Receiver;
@@ -452,11 +452,12 @@ pub fn ui(ui: &mut egui::Ui, profile: &mut Profile, state: &mut HotkeySettingsSt
                  ui.separator();
                  ui.add_space(ITEM_SPACING);
 
-                 // Toggle Skip Hotkey
-                 ui.label("Toggle Skip Hotkey:");
+                 // Toggle Skip: a key for the focused source, a click for any preview
+                 ui.label("Toggle Skip:");
                  ui.add_space(ITEM_SPACING / 2.0);
 
                  ui.horizontal(|ui| {
+                    ui.label("Hotkey:");
                     let binding_text = profile.hotkey_toggle_skip.as_ref()
                         .map(|b| b.display_name())
                         .unwrap_or_else(|| "Not set".to_string());
@@ -479,9 +480,28 @@ pub fn ui(ui: &mut egui::Ui, profile: &mut Profile, state: &mut HotkeySettingsSt
                         changed = true;
                     }
                  });
-                 ui.add_space(ITEM_SPACING);
-                 ui.label(egui::RichText::new("Temporarily skip the current source from cycling.").weak().small());
+            });
 
+            // Clicks don't come from the evdev device, so they can be set without one.
+            ui.horizontal(|ui| {
+                ui.label("Click on a preview:");
+                let name = |click: Option<PreviewClick>| {
+                    click.map_or("Not set", PreviewClick::display_name)
+                };
+                let previous = profile.click_toggle_skip;
+                egui::ComboBox::from_id_salt("toggle_skip_click")
+                    .selected_text(name(previous))
+                    .show_ui(ui, |ui| {
+                        for click in std::iter::once(None).chain(PreviewClick::ALL.map(Some)) {
+                            ui.selectable_value(&mut profile.click_toggle_skip, click, name(click));
+                        }
+                    });
+                changed |= profile.click_toggle_skip != previous;
+            });
+            ui.add_space(ITEM_SPACING);
+            ui.label(egui::RichText::new("Temporarily leave a source out of cycling. The hotkey acts on the focused source, the click on the preview you click. Set either or both.").weak().small());
+
+            ui.add_enabled_ui(device_selected, |ui| {
                  ui.add_space(ITEM_SPACING);
                  ui.separator();
                  ui.add_space(ITEM_SPACING);

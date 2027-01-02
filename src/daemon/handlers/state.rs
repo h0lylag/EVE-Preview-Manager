@@ -1,7 +1,7 @@
 use super::super::dispatcher::EventContext;
 use super::super::preview_visibility::VisibilityContext;
 use anyhow::{Context, Result};
-use tracing::debug;
+use tracing::{debug, info, warn};
 use x11rb::protocol::xproto::*;
 
 /// Every focus event is a hint to query current ownership, including grab and pointer events.
@@ -110,6 +110,33 @@ pub(in crate::daemon) fn reconcile_previews(ctx: &mut EventContext) {
             {
                 tracing::warn!(source = %thumbnail.character_name, error = %error, "Failed to reconcile preview visibility");
             }
+        }
+    }
+}
+
+/// Skip the source of `window` when cycling, or include it again.
+pub fn toggle_skip(ctx: &mut EventContext, window: Window) {
+    // Remembered identity remains usable even when logged-out cycling is disabled.
+    let Some(identity) = ctx
+        .sources
+        .effective_identity(window)
+        .filter(|identity| !identity.name.is_empty())
+    else {
+        warn!("Nothing to skip: this client has not shown a character yet");
+        return;
+    };
+    let is_skipped = ctx.cycle_state.toggle_skip(&identity);
+    if is_skipped {
+        info!("Skipping {} when cycling", identity.name);
+    } else {
+        info!("Including {} when cycling again", identity.name);
+    }
+
+    if let Some(thumbnail) = ctx.eve_clients.get_mut(&window) {
+        let focused = thumbnail.state.is_focused();
+        if let Err(e) = thumbnail.border(ctx.display_config, focused, is_skipped, ctx.font_renderer)
+        {
+            warn!(identity = ?identity, error = %e, "Failed to update border after toggle skip");
         }
     }
 }

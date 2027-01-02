@@ -615,30 +615,7 @@ fn handle_command(
                 warn!("Nothing to skip: no EVE client or custom source has the focus");
                 return None;
             };
-            // Remembered identity remains usable even when logged-out cycling is disabled.
-            let Some(identity) = ctx
-                .sources
-                .effective_identity(window)
-                .filter(|identity| !identity.name.is_empty())
-            else {
-                warn!("Nothing to skip: this client has not shown a character yet");
-                return None;
-            };
-            let is_skipped = ctx.cycle_state.toggle_skip(&identity);
-            if is_skipped {
-                info!("Skipping {} when cycling", identity.name);
-            } else {
-                info!("Including {} when cycling again", identity.name);
-            }
-
-            if let Some(thumbnail) = ctx.eve_clients.get_mut(&window) {
-                let focused = thumbnail.state.is_focused();
-                if let Err(e) =
-                    thumbnail.border(ctx.display_config, focused, is_skipped, ctx.font_renderer)
-                {
-                    warn!(identity = ?identity, error = %e, "Failed to update border after toggle skip");
-                }
-            }
+            super::handlers::state::toggle_skip(ctx, window);
             None
         }
         HotkeyCommand::TogglePreviews => {

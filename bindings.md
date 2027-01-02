@@ -8,6 +8,7 @@ Use previews to switch between clients and arrange your layout, or assign hotkey
 | --- | --- |
 | **Left-click a preview** | Switch to its client or custom source window. Cycling then continues from the selected window. |
 | **Press and hold the right mouse button on a preview, then move your mouse** | Drag the preview to a new position. Keep holding the button while moving, then release it when the preview is in place. No keyboard modifier is needed. |
+| **Ctrl, Alt, or both + left-click or right-click a preview** | Toggle Skip for its character or custom source, if you choose this click under **Toggle Skip** in the hotkey settings. It is off by default. |
 
 Previews snap to other visible previews as you move them. Adjust the snap distance in the behavior settings; the default is **15 pixels**. Set it to **0** to turn snapping off.
 
@@ -33,7 +34,7 @@ Use the exact modifier combination you assigned. For example, a binding for **Ct
 | **Character hotkey** | Switch directly to a character. Assign the same binding to multiple characters to cycle between them. |
 | **Custom-source hotkey** | Switch to a configured custom source window. |
 | **Load Profile Hotkey** | Switch to the associated profile. |
-| **Toggle Skip Hotkey** | Temporarily skip the focused EVE character or custom source when cycling. Press again to include it. It stays skipped until you do, or until EPM exits. This also works while its preview is hidden or turned off. |
+| **Toggle Skip** | Temporarily skip the focused EVE character or custom source when cycling. Press again to include it. It stays skipped until you do, or until EPM exits. This also works while its preview is hidden or turned off. |
 | **Toggle Previews Hotkey** | Temporarily hide or show previews. Previews you have individually disabled stay hidden. |
 
 For characters sharing a hotkey, those in the group named **Default** come first in that group's order; the remaining characters follow alphabetically.
@@ -49,13 +50,15 @@ Enable **Include logged-out characters** to include client windows whose charact
 
 Left-click, right-click, and scroll-wheel movement cannot be assigned in the binding dialog. Moving a preview with right-click works independently of your hotkey backend.
 
+The click for **Toggle Skip** is chosen from a list instead, and works with either backend. The chosen combination only toggles Skip: it doesn't switch to the client or move the preview. Hold exactly the modifiers you chose.
+
 With X11, a key you press while still holding a hotkey may not reach the game. Release the hotkey first.
 
 ### When hotkeys work
 
 **Require EVE window focus** is enabled by default. With this setting on, focus an EVE client or a configured custom source before using hotkeys. This applies to cycling, direct switching, profile switching, and preview visibility.
 
-Turn this setting off if you want hotkeys to work while other applications are focused. **Toggle Skip** still needs a focused EVE client or custom source, so that it knows which one to skip.
+Turn this setting off if you want hotkeys to work while other applications are focused. The **Toggle Skip** hotkey still needs a focused EVE client or custom source, so that it knows which one to skip. Clicking a preview to skip it works whatever is focused.
 
 ## Manager controls
 

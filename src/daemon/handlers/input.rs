@@ -8,11 +8,27 @@ use super::super::group_drag::{
     ChordButtons, GroupDragMember, GroupDragState, is_group_chord_press, shared_delta,
     translated_position,
 };
+use super::super::session_state::PreviewPress;
 use super::super::snapping::{self, Rect};
 use super::super::thumbnail::Thumbnail;
 use crate::common::constants::mouse;
 use crate::common::ipc::{DaemonMessage, ThumbnailSpatialUpdate};
 use crate::common::types::{Position, SourceIdentity};
+use crate::config::profile::PreviewClick;
+
+/// Whether a press with exactly these modifiers held, lock keys aside, is the configured click.
+fn is_preview_click(click: PreviewClick, button: u8, state: KeyButMask) -> bool {
+    let (modifiers, expected_button) = match click {
+        PreviewClick::CtrlLeft => (KeyButMask::CONTROL, mouse::BUTTON_LEFT),
+        PreviewClick::AltLeft => (KeyButMask::MOD1, mouse::BUTTON_LEFT),
+        PreviewClick::CtrlAltLeft => (KeyButMask::CONTROL | KeyButMask::MOD1, mouse::BUTTON_LEFT),
+        PreviewClick::CtrlRight => (KeyButMask::CONTROL, mouse::BUTTON_RIGHT),
+        PreviewClick::AltRight => (KeyButMask::MOD1, mouse::BUTTON_RIGHT),
+        PreviewClick::CtrlAltRight => (KeyButMask::CONTROL | KeyButMask::MOD1, mouse::BUTTON_RIGHT),
+    };
+    let relevant = KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::SHIFT | KeyButMask::MOD4;
+    button == expected_button && state & relevant == modifiers
+}
 
 fn source_window_for_pointer(
     ctx: &EventContext<'_, '_>,
@@ -189,9 +205,7 @@ pub(in crate::daemon) fn cancel_group_drag(
 
 /// End input before hiding a preview or changing the identity and geometry it represents.
 pub(super) fn cancel_preview_input(ctx: &mut EventContext<'_, '_>, source: Window) {
-    if ctx.session_state.pressed_preview_source == Some(source) {
-        ctx.session_state.pressed_preview_source = None;
-    }
+    ctx.session_state.cancel_preview_press(source);
     let member = matches!(&*ctx.group_drag_state,
         GroupDragState::Active { members, .. } if members.iter().any(|m| m.source_window == source));
     if member && let Err(error) = cancel_group_drag(ctx, None) {
@@ -249,8 +263,8 @@ pub fn handle_button_press(ctx: &mut EventContext, event: ButtonPressEvent) -> R
         "ButtonPress received"
     );
 
-    if event.detail == mouse::BUTTON_LEFT {
-        ctx.session_state.pressed_preview_source = None;
+    if matches!(event.detail, mouse::BUTTON_LEFT | mouse::BUTTON_RIGHT) {
+        ctx.session_state.preview_press = None;
     }
     if ctx
         .group_drag_state
@@ -269,7 +283,6 @@ pub fn handle_button_press(ctx: &mut EventContext, event: ButtonPressEvent) -> R
     );
 
     if is_group_chord_press(event.detail, event.state) {
-        ctx.session_state.pressed_preview_source = None;
         // If RMB started a normal drag, promote that exact preview even when X11 reports
         // the second button over a different window under the active pointer grab.
         let visible_drag_owner = dragging_window(ctx).filter(|source_window| {
@@ -288,13 +301,21 @@ pub fn handle_button_press(ctx: &mut EventContext, event: ButtonPressEvent) -> R
         return Ok(()); // No thumbnail was clicked
     };
 
-    if event.detail == mouse::BUTTON_LEFT {
-        ctx.session_state.pressed_preview_source = event
-            .same_screen
-            .then_some(clicked_window)
-            .filter(|source| ctx.eve_clients[source].is_hovered(event.root_x, event.root_y));
+    let toggles_skip = ctx
+        .daemon_config
+        .profile
+        .click_toggle_skip
+        .is_some_and(|click| is_preview_click(click, event.detail, event.state));
+    if toggles_skip || event.detail == mouse::BUTTON_LEFT {
+        let on_preview = event.same_screen
+            && ctx.eve_clients[&clicked_window].is_hovered(event.root_x, event.root_y);
+        ctx.session_state.preview_press = on_preview.then_some(PreviewPress {
+            source: clicked_window,
+            button: event.detail,
+            toggles_skip,
+        });
     }
-    if event.detail != mouse::BUTTON_RIGHT {
+    if toggles_skip || event.detail != mouse::BUTTON_RIGHT {
         return Ok(());
     }
 
@@ -355,11 +376,10 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         "ButtonRelease received"
     );
 
-    let pressed_source = if event.detail == mouse::BUTTON_LEFT {
-        ctx.session_state.pressed_preview_source.take()
-    } else {
-        None
-    };
+    let press = ctx
+        .session_state
+        .preview_press
+        .take_if(|press| press.button == event.detail);
     if ctx
         .group_drag_state
         .consume_suppressed_release(event.detail)
@@ -372,6 +392,20 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         && matches!(event.detail, mouse::BUTTON_LEFT | mouse::BUTTON_RIGHT)
     {
         finish_group_drag(ctx, event.detail);
+        return Ok(());
+    }
+
+    // A click counts only if the button is released over the preview it was pressed on.
+    let click = press.filter(|press| {
+        event.same_screen
+            && ctx.eve_clients.get(&press.source).is_some_and(|thumbnail| {
+                thumbnail.is_visible() && thumbnail.is_hovered(event.root_x, event.root_y)
+            })
+    });
+    if press.is_some_and(|press| press.toggles_skip) {
+        if let Some(click) = click {
+            super::state::toggle_skip(ctx, click.source);
+        }
         return Ok(());
     }
 
@@ -388,12 +422,7 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         // released outside it or over another preview.
         dragging_window(ctx).or(pointer_window)
     } else if event.detail == mouse::BUTTON_LEFT {
-        pressed_source.filter(|source| {
-            event.same_screen
-                && ctx.eve_clients.get(source).is_some_and(|thumbnail| {
-                    thumbnail.is_visible() && thumbnail.is_hovered(event.root_x, event.root_y)
-                })
-        })
+        click.map(|click| click.source)
     } else {
         pointer_window
     };

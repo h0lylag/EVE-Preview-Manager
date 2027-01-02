@@ -838,6 +838,28 @@ fn test_logged_out_unidentified_cycle_missing_fields_default() {
 }
 
 #[test]
+fn the_skip_click_is_off_in_older_files_and_keeps_an_existing_skip_hotkey() {
+    use super::PreviewClick;
+    let hotkey = crate::config::HotkeyBinding::new(59, true, false, false, false);
+    let mut profile = Profile {
+        hotkey_toggle_skip: Some(hotkey.clone()),
+        ..Profile::default()
+    };
+    let mut older = serde_json::to_value(&profile).unwrap();
+    older.as_object_mut().unwrap().remove("click_toggle_skip");
+    let loaded: Profile = serde_json::from_value(older).unwrap();
+    assert_eq!(loaded.click_toggle_skip, None);
+    assert_eq!(loaded.hotkey_toggle_skip, Some(hotkey));
+
+    for click in PreviewClick::ALL {
+        profile.click_toggle_skip = Some(click);
+        let saved = serde_json::to_string(&profile).unwrap();
+        let loaded: Profile = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.click_toggle_skip, Some(click));
+    }
+}
+
+#[test]
 fn test_profile_cycle_group() {
     let mut profile = Profile::default_with_name("Cycle Test".to_string(), String::new());
     // Populate the default group
