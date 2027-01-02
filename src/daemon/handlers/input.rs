@@ -442,51 +442,50 @@ pub fn handle_button_release(ctx: &mut EventContext, event: ButtonReleaseEvent) 
         return Ok(());
     };
 
-    let pointer = Position::new(event.root_x, event.root_y);
-    if event.detail == mouse::BUTTON_RIGHT
-        && moves_on_release(ctx)
-        && has_moved(&ctx.eve_clients[&clicked_key], pointer)
+    if event.detail == mouse::BUTTON_RIGHT {
+        return finish_single_drag(ctx, clicked_key, Position::new(event.root_x, event.root_y));
+    }
+    if event.detail == mouse::BUTTON_LEFT
+        && let Some(thumbnail) = ctx.eve_clients.get(&clicked_key)
     {
-        move_dragged_previews(ctx, pointer)?;
-    }
-
-    let mut clicked_src: Option<Window> = None;
-    let mut clicked_identity = None;
-    let mut finished_single_drag = false;
-    let is_left_click = event.detail == mouse::BUTTON_LEFT;
-
-    if let Some(thumbnail) = ctx.eve_clients.get_mut(&clicked_key) {
-        debug!(window = thumbnail.window(), source = %thumbnail.character_name, "ButtonRelease on thumbnail");
-        let src = thumbnail.src();
-        clicked_src = Some(src);
-
-        // Collect data we need for border updates before the mutable borrow
-        clicked_identity = thumbnail.effective_source_identity();
-
-        if event.detail == mouse::BUTTON_RIGHT {
-            finished_single_drag = thumbnail.input_state.dragging;
-            thumbnail.input_state.dragging = false;
-            thumbnail.input_state.snap_targets.clear();
-        }
-    }
-
-    if finished_single_drag {
-        commit_thumbnail_positions(ctx, &[clicked_key]);
-    }
-
-    if is_left_click && let Some(target) = clicked_src {
-        if clicked_identity.is_none() {
-            clicked_identity = remembered_eve_identity(ctx, clicked_key);
-        }
+        let identity = thumbnail
+            .effective_source_identity()
+            .or_else(|| remembered_eve_identity(ctx, clicked_key));
         super::super::activation::begin(
             ctx,
-            target,
-            clicked_identity.as_ref(),
+            thumbnail.src(),
+            identity.as_ref(),
             event.time,
             super::super::activation::ActivationOrigin::Click,
         );
     }
+    Ok(())
+}
 
+fn finish_single_drag(ctx: &mut EventContext, source: Window, pointer: Position) -> Result<()> {
+    let Some(thumbnail) = ctx
+        .eve_clients
+        .get(&source)
+        .filter(|t| t.input_state.dragging)
+    else {
+        return Ok(());
+    };
+    let deferred = moves_on_release(ctx);
+    let moved = has_moved(thumbnail, pointer);
+    if deferred && moved {
+        move_dragged_previews(ctx, pointer)?;
+    }
+    let thumbnail = ctx
+        .eve_clients
+        .get_mut(&source)
+        .context("Missing drag owner")?;
+    let drag = &mut thumbnail.input_state;
+    drag.dragging = false;
+    drag.snap_targets.clear();
+    // Live drags already moved on motion. A deferred drag may snap back to its origin.
+    if !deferred || (moved && thumbnail.current_position != drag.win_start) {
+        commit_thumbnail_positions(ctx, &[source]);
+    }
     Ok(())
 }
 

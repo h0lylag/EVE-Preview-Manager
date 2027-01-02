@@ -4060,7 +4060,11 @@ fn a_right_click_snaps_nothing_where_drags_move_on_release() {
                 .iter()
                 .map(|update| update.position.as_tuple())
                 .collect();
-            assert!(saved.iter().all(|position| *position == a), "{saved:?}");
+            if released_at == (110, 110) {
+                assert!(saved.is_empty(), "{saved:?}");
+            } else {
+                assert_eq!(saved, [a]);
+            }
         });
     }
 }
